@@ -40,6 +40,7 @@ static void usage(void) {
         "  --seed N              random seed\n"
         "  --guiding             practical path guiding (pt only)\n"
         "  --sms                 SMS caustic seed sampling (biased, off by default)\n"
+        "  --sky ELEV,AZIM[,TURB] Nishita-style analytic sky environment\n"
         "  --medium SS,SA,G      homogeneous medium scattering, absorption, HG g\n"
         "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
@@ -109,7 +110,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL, *aov_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -119,7 +120,7 @@ int main(int argc, char **argv) {
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f;
     int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0;
-    float medium_ss = 0, medium_sa = 0, medium_g = 0;
+    float medium_ss = 0, medium_sa = 0, medium_g = 0, sky_el = 45, sky_az = 0, sky_turb = 2;
     nora_tonemap tm = NORA_TONEMAP_CLAMP;
     int have_env = 0;
     v3 env = { 0, 0, 0 };
@@ -174,6 +175,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--material")) material = NEXT();
         else if (!strcmp(a, "--guiding")) have_guiding = 1;
         else if (!strcmp(a, "--sms")) have_sms = 1;
+        else if (!strcmp(a, "--sky")) { const char *e = NEXT(); have_sky = 1; sscanf(e, "%f,%f,%f", &sky_el, &sky_az, &sky_turb); }
         else if (!strcmp(a, "--dump-osl")) dump_osl = 1;
         else if (!strcmp(a, "--fov")) fov = (float)atof(NEXT());
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
@@ -250,6 +252,7 @@ int main(int argc, char **argv) {
     if (focus > 0.0f) s->cam.focus_dist = focus;
     if (have_env) s->env_color = env;
     if (have_medium) { s->medium_ss = medium_ss; s->medium_sa = medium_sa; s->medium_g = medium_g; }
+    if (have_sky) { if (nora_scene_set_sky(s, sky_el, sky_az, sky_turb) != 0) { fprintf(stderr, "nora-cli: sky failed\n"); return 1; } if (!have_env) s->env_color = v3_make(0, 0, 0); }
     if (env_map) {
         if (nora_scene_set_env_map(s, env_map, env_intensity, env_rotation) != 0) {
             fprintf(stderr, "nora-cli: cannot load environment map %s\n", env_map);

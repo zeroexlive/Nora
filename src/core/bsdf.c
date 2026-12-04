@@ -117,7 +117,15 @@ static v3 sample_cosine(float u1, float u2) {
 static sp4 cond_fresnel(const nora_lobe *l, float c) {
     sp4 f;
     int i;
-    for (i = 0; i < NORA_NWL; i++) f.v[i] = nora_fresnel_conductor(c, l->cond_n.v[i], l->cond_k.v[i]);
+    for (i = 0; i < NORA_NWL; i++) {
+        f.v[i] = nora_fresnel_conductor(c, l->cond_n.v[i], l->cond_k.v[i]);
+        if (l->film_nm > 0.0f) {
+            /* thin-film interference: phase 4 pi n d cos(theta) / lambda */
+            float lam = l->film_lambda[i] > 0.0f ? l->film_lambda[i] : 550.0f;
+            float phase = 4.0f * NORA_PI * 1.4f * l->film_nm * fabsf(c) / lam;
+            f.v[i] *= 0.25f + 0.75f * (0.5f + 0.5f * cosf(phase));
+        }
+    }
     return f;
 }
 
@@ -533,6 +541,11 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
             sp4 r = sp_from_rgb(w, base), g = sp_from_rgb(w, m->edge_tint);
             for (i = 0; i < NORA_NWL; i++) nora_gulbrandsen(r.v[i], g.v[i], &l.cond_n.v[i], &l.cond_k.v[i]);
         }
+        l.film_nm = m->film_thickness;
+        l.film_lambda[0] = w->spectral ? w->lambda[0] : 650.0f;
+        l.film_lambda[1] = w->spectral ? w->lambda[1] : 550.0f;
+        l.film_lambda[2] = w->spectral ? w->lambda[2] : 450.0f;
+        l.film_lambda[3] = w->spectral ? w->lambda[3] : 550.0f;
         push_lobe(out, &l);
         break;
     }
@@ -579,6 +592,11 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
             sp4 r = sp_from_rgb(w, f0), g = sp_from_rgb(w, edge);
             for (i = 0; i < NORA_NWL; i++) nora_gulbrandsen(r.v[i], g.v[i], &sp.cond_n.v[i], &sp.cond_k.v[i]);
         }
+        sp.film_nm = m->film_thickness;
+        sp.film_lambda[0] = w->spectral ? w->lambda[0] : 650.0f;
+        sp.film_lambda[1] = w->spectral ? w->lambda[1] : 550.0f;
+        sp.film_lambda[2] = w->spectral ? w->lambda[2] : 450.0f;
+        sp.film_lambda[3] = w->spectral ? w->lambda[3] : 550.0f;
         push_lobe(out, &sp);
         if (m->clearcoat > 0.0f) {
             memset(&cc, 0, sizeof cc);

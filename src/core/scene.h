@@ -30,6 +30,7 @@ typedef struct nora_material {
     float metallic;            /* Disney: 0 dielectric, 1 metal */
     float specular;            /* Disney: dielectric F0 scale (0.5 = F0 0.04) */
     float clearcoat;           /* Disney: clearcoat lobe weight */
+    float film_thickness;      /* thin-film interference thickness, nm; 0 = none */
     v3 emission;               /* emitted radiance colour */
     float emission_strength;
     int two_sided;             /* emission from both faces */
@@ -231,6 +232,9 @@ v3 nora_texture_sample(const nora_texture *t, float s, float tt);
  * pdf for MIS. Load a map (HDR/PNG/JPEG, relative to base_dir like textures)
  * with nora_scene_set_env_map; it returns 0 on success. */
 int nora_scene_set_env_map(nora_scene *s, const char *path, float intensity, float rotation_deg);
+/* Nishita-style analytic sky baked into an equirectangular environment map
+ * (single-scattering Rayleigh+Mie approximation, sun disc included). */
+int nora_scene_set_sky(nora_scene *s, float sun_elevation_deg, float sun_azimuth_deg, float turbidity);
 int nora_scene_has_env(const nora_scene *s);
 v3 nora_scene_env_radiance(const nora_scene *s, v3 dir);
 float nora_scene_env_pdf(const nora_scene *s, v3 dir);   /* directional pdf, without env_prob */

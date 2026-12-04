@@ -633,4 +633,43 @@ void test_env(void) {
         }
         free(a);
     }
+
+    /* Nishita sky: sun direction brighter than zenith, finite power */
+    s = plane_scene();
+    CHECK(nora_scene_set_sky(s, 45.0f, 0.0f, 2.0f) == 0);
+    CHECK(nora_scene_build(s) == 0);
+    CHECK(s->env_power > 0.0f);
+    {
+        v3 sun = v3_norm(v3_make(0.0f, 0.70710678f, 0.70710678f));
+        float ls = nlum(nora_scene_env_radiance(s, sun));
+        float lz = nlum(nora_scene_env_radiance(s, v3_make(0, 1, 0)));
+        printf("  sky radiance sun %.3f zenith %.3f power %.3f\n", ls, lz, s->env_power);
+        CHECK(ls > lz);
+        CHECK(lz > 0.0f);
+    }
+    nora_scene_destroy(s);
+    /* thin film modulates conductor furnace without breaking energy */
+    {
+        float *a = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+        nora_settings st;
+        double lum;
+        nora_settings_default(&st);
+        st.width = 32; st.height = 32; st.threads = 2; st.spp = 256;
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB;
+        s = plane_scene();
+        s->mats[0].type = NORA_MAT_CONDUCTOR;
+        s->mats[0].color = v3_make(1, 1, 1);
+        s->mats[0].roughness = 0.3f;
+        s->mats[0].film_thickness = 400.0f;
+        s->env_color = v3_make(1, 1, 1);
+        CHECK(nora_scene_build(s) == 0);
+        CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
+        lum = mean_lum(a, 32 * 32);
+        printf("  furnace thin-film conductor mean luminance: %.4f\n", lum);
+        CHECK(lum > 0.4 && lum < 1.05);
+        CHECK(!has_nan(a, 32 * 32));
+        nora_scene_destroy(s);
+        free(a);
+    }
+
 }
