@@ -242,7 +242,10 @@ transmittance. Scene `medium {sigma_s, sigma_a, g}` and CLI
 `--medium SS,SA,G`. Cornell fog (sigma_s 0.002, sigma_a 0.0005, g 0.3)
 mean channel value PT 0.0220 vs MLT 0.0210; pure absorption matches
 Beer-Lambert scaling. Grey scalar coefficients in spectral mode.
-Not yet: heterogeneous media, spectral tracking, medium in BDPT/MMLT,
+Heterogeneous density (value-noise fbm, delta tracking, ratio-style
+transmittance; `--medium-hetero`) implemented: mean agrees with
+homogeneous half-sigma (0.0224 vs 0.0212). Not yet: spectral tracking,
+medium in BDPT/MMLT,
 measured spectral data, anisotropic filtering. AOVs (first-hit albedo/normal/depth, `--aov
 PREFIX`) and furnace tests (diffuse 0.999, conductor 0.980 in a unit
 environment) implemented. Disney principled material implemented

@@ -136,7 +136,8 @@ typedef struct nora_scene {
     int env_tex;                         /* equirectangular environment map texture index, or -1 */
     float env_intensity;                 /* environment map multiplier (default 1) */
     float env_rotation;                  /* environment map yaw around +Y, degrees */
-    float medium_ss, medium_sa, medium_g; /* homogeneous medium: scattering/absorption coefficients, HG asymmetry */
+    float medium_ss, medium_sa, medium_g; /* medium: scattering/absorption coefficients, HG asymmetry */
+    float medium_hetero; /* >0: heterogeneous density noise scale (delta tracking); 0 = homogeneous */
     char name[128];
     char base_dir[512];                  /* for relative texture paths */
 

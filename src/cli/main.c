@@ -45,7 +45,8 @@ static void usage(void) {
         "  --adaptive            variance-guided adaptive sampling (pt)\n"
         "  --restir              ReSTIR/RIS direct-light resampling preview (pt)\n"
         "  --gradient LAMBDA     gradient-domain screened-Poisson reconstruction\n"
-        "  --medium SS,SA,G      homogeneous medium scattering, absorption, HG g\n"
+        "  --medium SS,SA,G      medium scattering, absorption, HG g\n"
+        "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
         "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
@@ -123,8 +124,8 @@ int main(int argc, char **argv) {
     int nout = 0, i, quiet = 0, dump_osl = 0;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f;
-    int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0;
-    float medium_ss = 0, medium_sa = 0, medium_g = 0, sky_el = 45, sky_az = 0, sky_turb = 2;
+    int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0, have_hetero = 0;
+    float medium_ss = 0, medium_sa = 0, medium_g = 0, medium_hetero = 0, sky_el = 45, sky_az = 0, sky_turb = 2;
     nora_tonemap tm = NORA_TONEMAP_CLAMP;
     int have_env = 0;
     v3 env = { 0, 0, 0 };
@@ -190,6 +191,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
         else if (!strcmp(a, "--aov")) aov_prefix = NEXT();
+        else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
         else if (!strcmp(a, "--env-intensity")) { env_intensity = (float)atof(NEXT()); have_env_intensity = 1; }
@@ -263,6 +265,7 @@ int main(int argc, char **argv) {
     if (focus > 0.0f) s->cam.focus_dist = focus;
     if (have_env) s->env_color = env;
     if (have_medium) { s->medium_ss = medium_ss; s->medium_sa = medium_sa; s->medium_g = medium_g; }
+    if (have_hetero) s->medium_hetero = medium_hetero;
     if (have_sky) { if (nora_scene_set_sky(s, sky_el, sky_az, sky_turb) != 0) { fprintf(stderr, "nora-cli: sky failed\n"); return 1; } if (!have_env) s->env_color = v3_make(0, 0, 0); }
     if (env_map) {
         if (nora_scene_set_env_map(s, env_map, env_intensity, env_rotation) != 0) {
