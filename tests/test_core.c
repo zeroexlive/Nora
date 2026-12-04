@@ -605,6 +605,26 @@ void test_env(void) {
         printf("  furnace conductor mean luminance: %.4f\n", lum);
         CHECK(lum > 0.90 && lum < 1.05);
         nora_scene_destroy(s);
+        /* Disney principled furnace, dielectric and metallic */
+        {
+            int mi;
+            for (mi = 0; mi < 2; mi++) {
+                s = plane_scene();
+                s->mats[0].type = NORA_MAT_DISNEY;
+                s->mats[0].color = v3_make(1, 1, 1);
+                s->mats[0].roughness = 0.4f;
+                s->mats[0].metallic = (float)mi;
+                s->mats[0].clearcoat = mi ? 0.0f : 0.5f;
+                s->env_color = v3_make(1, 1, 1);
+                CHECK(nora_scene_build(s) == 0);
+                CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
+                lum = mean_lum(a, 32 * 32);
+                printf("  furnace disney metallic %.0f mean luminance: %.4f\n", (double)mi, lum);
+                CHECK(lum > 0.88 && lum < 1.06);
+                CHECK(!has_nan(a, 32 * 32));
+                nora_scene_destroy(s);
+            }
+        }
         free(a);
     }
 }

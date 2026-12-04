@@ -548,6 +548,48 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
         }
         push_lobe(out, &l);
         break;
+    case NORA_MAT_DISNEY: {
+        /* Principled (Burley 2012) layered approximation: Lambert diffuse
+         * scaled by (1-metallic), GGX specular with F0 blended from
+         * dielectric 0.08*specular to base colour by metallic (Gulbrandsen
+         * artist-friendly Fresnel), optional clearcoat dielectric lobe. */
+        nora_lobe sp, cc;
+        float metallic = nclampf(m->metallic, 0.0f, 1.0f);
+        float f0d = 0.08f * nclampf(m->specular, 0.0f, 1.0f);
+        v3 f0 = v3_make(f0d + (base.x - f0d) * metallic,
+                        f0d + (base.y - f0d) * metallic,
+                        f0d + (base.z - f0d) * metallic);
+        v3 edge = v3_make(1.0f + (base.x - 1.0f) * metallic,
+                          1.0f + (base.y - 1.0f) * metallic,
+                          1.0f + (base.z - 1.0f) * metallic);
+        int i;
+        if (metallic < 1.0f) {
+            l.type = LOBE_DIFFUSE; l.two_sided = 1;
+            l.w = sp_scale(sp_from_rgb(w, base), (1.0f - metallic) * (1.0f - f0d));
+            push_lobe(out, &l);
+        }
+        memset(&sp, 0, sizeof sp);
+        sp.type = LOBE_CONDUCTOR; sp.N = it->ns; sp.two_sided = 1;
+        sp.alpha = fmaxf(m->roughness * m->roughness, 0.001f);
+        sp.w = sp_const(1.0f);
+        if (!w->spectral) {
+            for (i = 0; i < 3; i++) nora_gulbrandsen(v3_get(f0, i), v3_get(edge, i), &sp.cond_n.v[i], &sp.cond_k.v[i]);
+            sp.cond_n.v[3] = 1.0f; sp.cond_k.v[3] = 0.0f;
+        } else {
+            sp4 r = sp_from_rgb(w, f0), g = sp_from_rgb(w, edge);
+            for (i = 0; i < NORA_NWL; i++) nora_gulbrandsen(r.v[i], g.v[i], &sp.cond_n.v[i], &sp.cond_k.v[i]);
+        }
+        push_lobe(out, &sp);
+        if (m->clearcoat > 0.0f) {
+            memset(&cc, 0, sizeof cc);
+            cc.type = LOBE_DIELECTRIC; cc.N = it->ns; cc.two_sided = 1; cc.mode = DIEL_REFLECT;
+            cc.alpha = 0.0625f;
+            cc.eta = 1.5f;
+            cc.w = sp_const(0.25f * nclampf(m->clearcoat, 0.0f, 1.0f));
+            push_lobe(out, &cc);
+        }
+        break;
+    }
     case NORA_MAT_PLASTIC: {
         nora_lobe c;
         float co = fabsf(v3_dot(it->ns, wo));

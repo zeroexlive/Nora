@@ -12,7 +12,7 @@
 
 static void free_real(nora_shader_slot *sl);
 
-const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic" };
+const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic", "Disney" };
 
 #define GROW(arr, n, cap, T)                                                     \
     do {                                                                         \
@@ -118,6 +118,9 @@ void nora_material_default(nora_material *m, const char *name) {
     m->roughness = 0.0f;
     m->ior = 1.5f;
     m->abbe = 0.0f;
+    m->metallic = 0.0f;
+    m->specular = 0.5f;
+    m->clearcoat = 0.0f;
     m->shader = -1;
 }
 
