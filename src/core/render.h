@@ -92,6 +92,9 @@ int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
 /* Convenience: render synchronously into rgb (w*h*3). */
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats);
 
+/* Screened-Poisson gradient-domain reconstruction in place (rgb w*h*3). */
+int nora_gradient_reconstruct(float *img, int w, int h, float lambda);
+
 /* Camera ray for film position (px, py) in pixels (y down) and lens sample. */
 ray3 nora_camera_ray(const nora_camera *c, int w, int h, float px, float py, float lu, float lv);
 

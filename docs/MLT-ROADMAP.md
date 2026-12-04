@@ -218,8 +218,10 @@ ReSTIR/RIS direct-light resampling preview implemented (`--restir`:
 8 candidates per NEE, reservoir selection by target luminance, visibility
 only for the winner; no spatial/temporal reuse yet). Cornell 64 spp RMSE
 Sobol+ReSTIR 0.028 vs Sobol 0.025 - single-light scene gains nothing;
-benefit is expected with many lights. Gradient-domain rendering is not
-implemented; SD-tree refinement and product-distribution sampling are
+benefit is expected with many lights. Gradient-domain screened-Poisson
+reconstruction implemented (`--gradient LAMBDA`, CG solver, gradients from
+a bilateral-smoothed image; offset-path gradient estimation not yet):
+Cornell 64 spp Sobol RMSE 0.0251 -> 0.0241 at lambda 2. SD-tree refinement and product-distribution sampling are
 the obvious guiding improvements.
 
 ### Phase 6 - Volumes, materials and spectral completeness

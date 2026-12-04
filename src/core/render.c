@@ -2620,3 +2620,103 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
     r->phase = work_left(r) ? PHASE_PAUSED : PHASE_DONE;
     return r;
 }
+/* Gradient-domain reconstruction (screened Poisson): solve
+ * (I + lambda*L) x = img + lambda*div(grad(img_smooth)) per channel with
+ * conjugate gradient, where img_smooth is a 3x3 bilateral-ish blur. This is
+ * the reconstruction half of gradient-domain rendering; offset-path gradient
+ * estimation is not yet implemented, so gradients come from the image. */
+int nora_gradient_reconstruct(float *img, int w, int h, float lambda) {
+    size_t npix = (size_t)w * h, i;
+    float *smooth, *b, *x, *r, *p, *ap;
+    int c, iter;
+    if (!img || w <= 0 || h <= 0 || lambda <= 0.0f) return -1;
+    smooth = (float *)malloc(npix * 3 * sizeof(float));
+    b = (float *)malloc(npix * sizeof(float));
+    x = (float *)malloc(npix * sizeof(float));
+    r = (float *)malloc(npix * sizeof(float));
+    p = (float *)malloc(npix * sizeof(float));
+    ap = (float *)malloc(npix * sizeof(float));
+    if (!smooth || !b || !x || !r || !p || !ap) {
+        free(smooth); free(b); free(x); free(r); free(p); free(ap);
+        return -1;
+    }
+    {
+        int xx, yy, dx, dy;
+        for (yy = 0; yy < h; yy++) for (xx = 0; xx < w; xx++) {
+            float acc[3] = {0, 0, 0}, wsum = 0.0f;
+            float center[3];
+            for (c = 0; c < 3; c++) center[c] = img[((size_t)yy * w + xx) * 3 + c];
+            for (dy = -1; dy <= 1; dy++) for (dx = -1; dx <= 1; dx++) {
+                int nx = xx + dx < 0 ? 0 : (xx + dx >= w ? w - 1 : xx + dx);
+                int ny = yy + dy < 0 ? 0 : (yy + dy >= h ? h - 1 : yy + dy);
+                float diff = 0.0f, wt;
+                for (c = 0; c < 3; c++) {
+                    float d = img[((size_t)ny * w + nx) * 3 + c] - center[c];
+                    diff += d * d;
+                }
+                wt = expf(-diff * 50.0f);
+                wsum += wt;
+                for (c = 0; c < 3; c++) acc[c] += wt * img[((size_t)ny * w + nx) * 3 + c];
+            }
+            for (c = 0; c < 3; c++) smooth[((size_t)yy * w + xx) * 3 + c] = acc[c] / wsum;
+        }
+    }
+    for (c = 0; c < 3; c++) {
+        int xx, yy;
+        double rs;
+        for (yy = 0; yy < h; yy++) for (xx = 0; xx < w; xx++) {
+            size_t idx = (size_t)yy * w + xx;
+            float s = smooth[idx * 3 + c];
+            float div = 0.0f;
+            int deg = 0;
+            if (xx > 0) { div += s - smooth[(idx - 1) * 3 + c]; deg++; }
+            if (xx + 1 < w) { div += s - smooth[(idx + 1) * 3 + c]; deg++; }
+            if (yy > 0) { div += s - smooth[(idx - w) * 3 + c]; deg++; }
+            if (yy + 1 < h) { div += s - smooth[(idx + w) * 3 + c]; deg++; }
+            (void)deg;
+            b[idx] = img[idx * 3 + c] + lambda * div;
+            x[idx] = img[idx * 3 + c];
+        }
+        /* CG on A = I + lambda*L */
+        for (i = 0; i < npix; i++) { r[i] = b[i]; p[i] = 0.0f; }
+        /* r = b - A x */
+        for (yy = 0; yy < h; yy++) for (xx = 0; xx < w; xx++) {
+            size_t idx = (size_t)yy * w + xx;
+            float lap = 0.0f;
+            if (xx > 0) lap += x[idx] - x[idx - 1];
+            if (xx + 1 < w) lap += x[idx] - x[idx + 1];
+            if (yy > 0) lap += x[idx] - x[idx - w];
+            if (yy + 1 < h) lap += x[idx] - x[idx + w];
+            r[idx] = b[idx] - (x[idx] + lambda * lap);
+            p[idx] = r[idx];
+        }
+        rs = 0.0;
+        for (i = 0; i < npix; i++) rs += (double)r[i] * r[i];
+        for (iter = 0; iter < 200 && rs > 1e-12; iter++) {
+            double pap = 0.0, alpha, rs2 = 0.0;
+            for (yy = 0; yy < h; yy++) for (xx = 0; xx < w; xx++) {
+                size_t idx = (size_t)yy * w + xx;
+                float lap = 0.0f;
+                if (xx > 0) lap += p[idx] - p[idx - 1];
+                if (xx + 1 < w) lap += p[idx] - p[idx + 1];
+                if (yy > 0) lap += p[idx] - p[idx - w];
+                if (yy + 1 < h) lap += p[idx] - p[idx + w];
+                ap[idx] = p[idx] + lambda * lap;
+                pap += (double)p[idx] * ap[idx];
+            }
+            if (pap <= 0.0) break;
+            alpha = rs / pap;
+            for (i = 0; i < npix; i++) {
+                x[i] += (float)(alpha * p[i]);
+                r[i] -= (float)(alpha * ap[i]);
+                rs2 += (double)r[i] * r[i];
+            }
+            for (i = 0; i < npix; i++) p[i] = r[i] + (float)(rs2 / rs) * p[i];
+            rs = rs2;
+        }
+        for (i = 0; i < npix; i++) img[i * 3 + c] = x[i] > 0.0f ? x[i] : 0.0f;
+    }
+    free(smooth); free(b); free(x); free(r); free(p); free(ap);
+    return 0;
+}
+
