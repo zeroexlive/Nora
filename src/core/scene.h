@@ -92,7 +92,7 @@ typedef struct nora_mesh {
     int hidden;                             /* deleted (kept so the deletion can be undone) */
 } nora_mesh;
 
-typedef enum nora_source_kind { NORA_SRC_OBJ = 0, NORA_SRC_CORNELL, NORA_SRC_CORNELL_GLASS } nora_source_kind;
+typedef enum nora_source_kind { NORA_SRC_OBJ = 0, NORA_SRC_CORNELL, NORA_SRC_CORNELL_GLASS, NORA_SRC_MESH } nora_source_kind;
 
 #define NORA_MAX_DEPS 16
 typedef struct nora_source {
@@ -203,9 +203,10 @@ int nora_scene_duplicate_mesh(nora_scene *s, int m);
  * the sources are appended too; with a list the new meshes get source -1 and the
  * caller sets it. src must be owned. Returns the index of the first new mesh, or -1. */
 int nora_scene_append(nora_scene *dst, const nora_scene *src, const int *list, int n);
-/* "Import Object": loads an OBJ (with its MTL) and merges it as new objects.
+/* "Import Object": loads a supported 3D file and merges it as new objects.
  * Returns the first new mesh (count in *count), -1 on failure (err filled). */
 int nora_scene_import_obj(nora_scene *s, const char *path, int *count, char *err, size_t errcap);
+int nora_scene_import_mesh(nora_scene *s, const char *path, int *count, char *err, size_t errcap);
 /* 64-bit hash of everything that changes the rendered image (geometry after the
  * transforms, materials, shaders, textures, camera, environment). Uses the
  * current pos/nrm: call it after nora_scene_build or nora_scene_apply_transforms. */
@@ -255,9 +256,22 @@ int nora_scene_sample_env(const nora_scene *s, float u0, float u1, v3 *dir, floa
 /* Built-in scenes. variant: 0 = classic boxes, 1 = boxes + dispersive glass sphere. */
 nora_scene *nora_scene_cornell(int variant);
 
+/* 3D interchange. Supported by extension (case-insensitive):
+ * OBJ/MTL, STL (ASCII/binary), PLY (ASCII/binary LE/BE), OFF, glTF and GLB.
+ * Import preserves triangles, normals, UVs and the material/camera data each
+ * format can represent; export bakes live object transforms into world space. */
+typedef enum nora_mesh_format {
+    NORA_MESH_UNKNOWN = 0, NORA_MESH_OBJ, NORA_MESH_STL, NORA_MESH_PLY,
+    NORA_MESH_OFF, NORA_MESH_GLTF, NORA_MESH_GLB
+} nora_mesh_format;
+nora_mesh_format nora_mesh_format_for_path(const char *path);
+const char *nora_mesh_format_name(nora_mesh_format format);   /* "obj", "stl", ... */
+const char *nora_mesh_format_extensions(void);               /* file-dialog filter */
 /* OBJ/MTL import (third_party/obj, MIT). Returns NULL and fills err on failure. */
 nora_scene *nora_scene_load_obj(const char *path, char *err, size_t errcap);
-/* OBJ/MTL export of the live meshes with their transforms baked in. */
+nora_scene *nora_scene_load_mesh(const char *path, char *err, size_t errcap);
+/* Export of the live meshes with their transforms baked in. */
 int nora_scene_export_obj(nora_scene *s, const char *path, char *err, size_t errcap);
+int nora_scene_export_mesh(nora_scene *s, const char *path, char *err, size_t errcap);
 
 #endif

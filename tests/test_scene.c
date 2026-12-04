@@ -197,6 +197,108 @@ void test_scenefile(void) {
         remove("nora_test_export.mtl");
         nora_scene_destroy(s);
     }
+    /* multi-format interchange: export + reload every supported format */
+    {
+        static const char *const exts[6] = { "obj", "stl", "ply", "off", "gltf", "glb" };
+        int i;
+        s = nora_scene_cornell(0);
+        s->cam.pos = v3_make(278, 273, -800);
+        s->cam.target = v3_make(278, 273, 0);
+        s->cam.up = v3_make(0, 1, 0);
+        s->cam.vfov_deg = 37.5f;
+        for (i = 0; i < 6; i++) {
+            char path[128];
+            nora_scene *e;
+            v3 a0, a1, b0, b1;
+            snprintf(path, sizeof path, "nora_test_export.%s", exts[i]);
+            CHECK(nora_mesh_format_for_path(path) != NORA_MESH_UNKNOWN);
+            CHECK(nora_scene_export_mesh(s, path, err, sizeof err) == 0);
+            e = nora_scene_load_mesh(path, err, sizeof err);
+            CHECK(e != NULL);
+            if (!e) { printf("  %s: %s\n", path, err); continue; }
+            CHECK(e->ntris == s->ntris);
+            nora_scene_bounds(s, &a0, &a1);
+            nora_scene_bounds(e, &b0, &b1);
+            CHECK_NEAR(a0.x, b0.x, 1e-2); CHECK_NEAR(a1.y, b1.y, 1e-2); CHECK_NEAR(a1.z, b1.z, 1e-2);
+            if (!strcmp(exts[i], "gltf") || !strcmp(exts[i], "glb")) {
+                CHECK_NEAR(e->cam.pos.z, -800.0, 1e-2);
+                CHECK_NEAR(e->cam.target.x, 278.0, 1e-2);
+                CHECK_NEAR(e->cam.vfov_deg, 37.5, 1e-2);
+                CHECK(e->nmats > 2);
+            }
+            nora_scene_destroy(e);
+            remove(path);
+            if (!strcmp(exts[i], "obj")) remove("nora_test_export.mtl");
+        }
+        CHECK(nora_scene_export_mesh(s, "nora_test_export.fbx", err, sizeof err) != 0);
+        CHECK(nora_scene_load_mesh("nora_test_export.fbx", err, sizeof err) == NULL);
+        nora_scene_destroy(s);
+    }
+
+    /* ASCII variants + glTF external buffer/material/camera, .nora source */
+    {
+        nora_scene *e;
+        write_text("nora_test_tri.stl",
+                   "solid tri\n facet normal 0 0 1\n  outer loop\n"
+                   "   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n"
+                   "  endloop\n endfacet\nendsolid tri\n");
+        e = nora_scene_load_mesh("nora_test_tri.stl", err, sizeof err);
+        CHECK(e && e->ntris == 1);
+        if (e) nora_scene_destroy(e);
+        write_text("nora_test_tri.ply",
+                   "ply\nformat ascii 1.0\nelement vertex 3\n"
+                   "property float x\nproperty float y\nproperty float z\n"
+                   "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                   "element face 1\nproperty list uchar int vertex_indices\nend_header\n"
+                   "0 0 0 255 0 0\n1 0 0 255 0 0\n0 1 0 255 0 0\n3 0 1 2\n");
+        e = nora_scene_load_mesh("nora_test_tri.ply", err, sizeof err);
+        CHECK(e && e->ntris == 1 && e->nmats > 1);
+        if (e) nora_scene_destroy(e);
+        write_text("nora_test_tri.off", "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 1 0 0 1\n");
+        e = nora_scene_load_mesh("nora_test_tri.off", err, sizeof err);
+        CHECK(e && e->ntris == 1 && e->nmats > 1);
+        if (e) nora_scene_destroy(e);
+        {
+            FILE *f = fopen("nora_test_tri.bin", "wb");
+            float pos[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+            unsigned int idx[3] = { 0, 1, 2 };
+            CHECK(f != NULL);
+            if (f) { fwrite(pos, 4, 9, f); fwrite(idx, 4, 3, f); fclose(f); }
+        }
+        write_text("nora_test_tri.gltf",
+                   "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,"
+                   "\"scenes\":[{\"nodes\":[0,1]}],"
+                   "\"nodes\":[{\"mesh\":0,\"name\":\"Tri\"},"
+                   "{\"camera\":0,\"translation\":[0,0,5]}],"
+                   "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":0.5,\"znear\":0.1}}],"
+                   "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}],"
+                   "\"materials\":[{\"name\":\"Red\",\"pbrMetallicRoughness\":"
+                   "{\"baseColorFactor\":[1,0,0,1],\"metallicFactor\":0,\"roughnessFactor\":0.5}}],"
+                   "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\","
+                   "\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}],"
+                   "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+                   "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12}],"
+                   "\"buffers\":[{\"uri\":\"nora_test_tri.bin\",\"byteLength\":48}]}");
+        e = nora_scene_load_mesh("nora_test_tri.gltf", err, sizeof err);
+        CHECK(e && e->ntris == 1);
+        if (e) {
+            char deps[16][1024];
+            int nd, k, have_bin = 0;
+            CHECK_NEAR(e->cam.pos.z, 5.0, 1e-4);
+            CHECK_NEAR(e->cam.vfov_deg, 28.6479, 1e-3);
+            CHECK(nora_scene_find_material(e, "Red") >= 0);
+            nd = nora_scene_dependencies(e, deps, 16);
+            for (k = 0; k < nd; k++) if (strstr(deps[k], "nora_test_tri.bin")) have_bin = 1;
+            CHECK(have_bin);
+            roundtrip(e, &st, "gltf source");
+            nora_scene_destroy(e);
+        } else printf("  gltf: %s\n", err);
+        remove("nora_test_tri.stl"); remove("nora_test_tri.ply");
+        remove("nora_test_tri.off"); remove("nora_test_tri.gltf");
+        remove("nora_test_tri.bin");
+    }
+
 }
 
 void test_edit(void) {

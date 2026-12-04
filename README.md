@@ -4,7 +4,7 @@ Nora is a physically based renderer written in C99. It uses Metropolis light tra
 primary sample space MLT) on top of a unidirectional path tracer with next event estimation, and renders in
 either RGB or spectral mode. It has an interactive GUI built on [CUI](https://github.com/yappologistic/CUI),
 a node-based shader editor that generates Open Shading Language, its own OSL-subset compiler and VM,
-OBJ/MTL import and export, a scene editor (rasterized Edit mode with gizmos, undo/redo, hot reload),
+OBJ/MTL, STL, PLY, OFF and glTF/GLB import and export, a scene editor (rasterized Edit mode with gizmos, undo/redo, hot reload),
 importance-sampled equirectangular environment maps, JSON scene files (`.nora`), pausable renders with
 checkpoints (`.nrck`), and a headless CLI.
 
@@ -106,17 +106,22 @@ file carries the render settings).
 
 **Scenes**
 - Built-in Cornell box (`cornell`), and a variant with a dispersive glass sphere (`cornell-glass`).
-- OBJ/MTL import through the vendored [schmarta/obj](https://github.com/schmarta/obj) (MIT; see
-  [third_party/obj/README.nora.md](third_party/obj/README.nora.md) for the fixes made to it). MTL maps to Nora
-  materials as described in [MTL mapping](#mtl-mapping).
+- 3D interchange by extension: OBJ/MTL, STL (ASCII/binary), PLY (ASCII/binary little/big endian),
+  OFF (including normal/UV/colour variants) and glTF/GLB. OBJ uses the vendored
+  [schmarta/obj](https://github.com/schmarta/obj) (MIT; see
+  [third_party/obj/README.nora.md](third_party/obj/README.nora.md)); MTL maps to Nora materials as
+  described in [MTL mapping](#mtl-mapping). PLY/OFF colours, glTF node transforms, PBR
+  metallic-roughness materials, emissive factors, external textures/buffers and perspective cameras
+  are imported. Export bakes transforms; glTF/GLB also writes materials and the camera. Embedded
+  glTF images and sparse accessors are not decoded.
 - Every object (OBJ `o`/`g` group, Cornell box part) is an instance with a translation, rotation and scale.
   Rotations are quaternions internally and Euler XYZ degrees in files and in the UI. The BVH is rebuilt over
   the transformed instances before rendering.
-- [`.nora` scene files](#scene-format-nora) (JSON): referenced OBJ files, per-object transforms, materials with
+- [`.nora` scene files](#scene-format-nora) (JSON): referenced 3D model files, per-object transforms, materials with
   their OSL source or shader graph, the camera and the render settings. Save, load and save again gives the
   same bytes.
-- Import an OBJ (with its MTL) into an open scene as new objects; export the scene as OBJ/MTL with the
-  transforms baked in.
+- Import any supported model into an open scene as new objects; export the scene in any supported
+  format with the transforms baked in.
 - Environment light: a constant colour and/or an equirectangular map (HDR, PNG or JPEG) with an intensity
   multiplier and a yaw rotation. The map is importance sampled in next event estimation from a
   luminance x sin(theta) weight map (capped at 1024 x 512, source texels box-averaged into it) with
@@ -130,7 +135,7 @@ file carries the render settings).
   environment fallback, bloom, ACES tone mapping, temporal antialiasing) / wireframe, click picking,
   move / rotate / scale
   gizmos, numeric transforms, undo / redo, duplicate and delete. The path tracer does not run in this mode.
-- Hot reload: the `.nora` file and every OBJ, MTL, `.osl`, shader graph and environment map file it uses are
+- Hot reload: the `.nora` file and every model, MTL, glTF buffer/texture, `.osl`, shader graph and environment map file it uses are
   polled every 0.5 s; a change reloads the scene, keeping the selection and the camera.
 - Pause and resume renders without losing anything; save and resume [checkpoints](#checkpoint-format-nrck),
   also across processes from the CLI (`--checkpoint`, `--resume`, Ctrl+C safe).
@@ -169,7 +174,8 @@ nora-cli cornell --spp 4096 --checkpoint run.nrck --checkpoint-interval 300 -o o
 nora-cli cornell --resume run.nrck -o out.exr                       # finish an interrupted render
 nora-cli cornell --resume run.nrck --spp 8192 -o out.exr            # or raise the target and continue
 nora-cli scenes/shaderball.obj --save-scene shaderball.nora --no-render
-nora-cli my.nora --export-obj baked.obj --no-render
+nora-cli my.nora --export baked.glb --no-render
+nora-cli model.ply --camera-pos 0,2,8 --camera-target 0,1,0 --fov 35 -o model.png
 nora-cli scene.obj --mode spectral --spp 64 -o out.png
 nora-cli cornell --integrator pt --spp 256 -o out.exr -o out.png
 nora-cli cornell-glass --mode spectral --time 120 --width 800 --height 800 -o glass.png
@@ -181,13 +187,14 @@ nora-cli scene.obj --env-map sky.hdr --env-intensity 2 --env-rotation 30 -o out.
 
 `--spp` means samples per pixel for the path tracer and mutations per pixel for MLT. Run `nora-cli --help`
 for the full list: threads, size, max depth, large step probability, MLT sigma, bootstrap and chain counts, seed,
-exposure, tone mapping, field of view, aperture and focus, a constant environment light (`--env`) or an
+exposure, tone mapping, camera position/target/up (`--camera-pos`, `--camera-target`, `--camera-up`),
+field of view, aperture and focus, a constant environment light (`--env`) or an
 importance-sampled environment map (`--env-map`, `--env-intensity`, `--env-rotation`; the map replaces the
 constant unless `--env` is also given), and `--real-osl`.
 
-OBJ files without emitters get a white constant environment light. The camera frames the scene bounds.
+Model files without emitters get a white constant environment light. Unless the file carries a camera (glTF/GLB), the camera frames the scene bounds.
 
-The scene argument is `cornell`, `cornell-glass`, an `.obj` or a `.nora` file. A `.nora` file's `render`
+The scene argument is `cornell`, `cornell-glass`, a `.nora` file, or an `.obj`, `.stl`, `.ply`, `.off`, `.gltf` or `.glb` model. A `.nora` file's `render`
 block sets the defaults; options on the command line override them.
 
 | Option | Meaning |
@@ -196,8 +203,9 @@ block sets the defaults; options on the command line override them.
 | `--checkpoint-interval S` | Seconds between periodic checkpoints (default 0: only at the end and on SIGINT) |
 | `--resume FILE` | Continue a checkpoint. Refused when the scene's hash differs from the one saved. Image size, mode, integrator, depth, seed and chain count come from the checkpoint; `--spp` is the new total target (default: the checkpoint's), `--time` limits this run, `--threads` may differ |
 | `--save-scene FILE` | Write the scene with the effective render settings as a `.nora` file |
+| `--export FILE` | Export by extension (`.obj`, `.stl`, `.ply`, `.off`, `.gltf`, `.glb`) with transforms baked in |
 | `--export-obj FILE` | Write OBJ + MTL (next to it) with the object transforms baked in |
-| `--no-render` | Stop after `--save-scene` / `--export-obj` |
+| `--no-render` | Stop after `--save-scene` / `--export` |
 
 ## GUI
 
@@ -211,9 +219,9 @@ The window has a menu bar (CUI's menu bar component) over a CUI dockspace whose 
 
 | Menu | Items |
 |---|---|
-| File | Open Scene (`.nora` or `.obj`, replaces the scene), Import Object (merges an OBJ and its MTL as new objects), Save Scene, Save Scene As, Export OBJ (transforms baked in), Save Image, Save Checkpoint, Resume from Checkpoint |
+| File | Open Scene (`.nora` or a supported model, replaces the scene), Import Object (merges a supported model as new objects), Save Scene, Save Scene As, Export 3D Model (format by extension, transforms baked in), Save Image, Save Checkpoint, Resume from Checkpoint |
 | Edit | Undo, Redo, Duplicate, Delete |
-| View | Edit mode, Render mode, Wireframe, Move / Rotate / Scale gizmo, Frame scene |
+| View | Edit mode, Render mode, Wireframe, viewport effects, Move / Rotate / Scale gizmo, panel toggles, named layouts (apply/add/reset), Frame scene |
 | Render | Render, Pause, Resume, Stop |
 
 File actions use the native file dialog (CUI). Without one (headless), they use the path fields under
@@ -245,6 +253,14 @@ The panels are:
     the arrow keys orbit, `F` frames the scene. CUI 1.4 does not pass mouse wheel events to custom
     canvases, so zoom uses drags and keys.
 - **Outliner**: objects and materials. Selecting an object selects its material.
+- **Camera**: numeric position, target and up vector, vertical FOV (field and slider), aperture radius
+  and focus distance, Frame scene and Reset lens. Settings persist in `.nora` files and export to
+  glTF/GLB.
+- **Layouts**: built-in Default, Modeling, Rendering and Shading layouts plus custom layouts. Drag
+  panel tabs and splitters and toggle panels to customize, then **Add layout** to save the current
+  arrangement under a name, **Update active** to overwrite a custom layout, or **Remove** to delete it.
+  Custom layouts persist in `$XDG_CONFIG_HOME/nora/layouts.txt` (or `~/.config/nora/layouts.txt`;
+  `NORA_LAYOUTS_FILE` overrides the path).
 - **Properties**: the selected object's location, rotation (degrees, XYZ order) and scale as number fields
   (typing into them within a second is one undo step), Duplicate, Delete and Reset; then the material:
   type, colours, roughness, IOR, Abbe number and emission. Changes restart the preview.
@@ -295,11 +311,11 @@ On macOS, Ctrl is Command.
 ### Hot reload
 
 With *Hot reload* on, Nora polls the modification time and size of the scene's files about every 500 ms:
-the `.nora` file, the OBJ files and their MTL libraries, `.osl` files and shader graph files. When one
+the `.nora` file, the model files, MTL libraries, glTF buffers/textures, `.osl` files and shader graph files. When one
 changes:
 - the `.nora` file itself: the scene is loaded from it again;
 - anything else: the current scene (with its unsaved edits) is written to memory as a `.nora` document and
-  read back, which re-reads every referenced file; materials of an OBJ whose MTL changed take the new MTL
+  read back, which re-reads every referenced file; materials of a model whose source changed take the new
   values.
 
 The selected object (by name) and the camera are kept, a line goes to the Log, the undo history is cleared
@@ -405,7 +421,7 @@ graphs, imported and transformed objects).
 
 | Key | Meaning |
 |---|---|
-| `sources[]` | Geometry: `{"type": "obj", "path": ...}` or `{"type": "builtin", "name": "cornell" \| "cornell-glass"}`. Each is loaded once |
+| `sources[]` | Geometry: `{"type": "obj" \| "stl" \| "ply" \| "off" \| "gltf" \| "glb", "path": ...}` or `{"type": "builtin", "name": "cornell" \| "cornell-glass"}`. Each is loaded once |
 | `objects[]` | One instance each. `source` indexes `sources`, `mesh` is the object's index in that source (OBJ `o`/`g` groups in file order); if it is out of range the object is looked up by `name`. Several objects may use the same source mesh (duplicates) |
 | `translation` | World-space offset |
 | `rotation` | Euler angles in degrees, XYZ order: rotate about X, then Y, then Z (fixed axes), R = Rz Ry Rx. Stored as a quaternion internally |
@@ -495,8 +511,8 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
   in PT and MLT.
 - `scenefile`: save / load / save gives identical text for the Cornell boxes, an environment map, an OBJ with MTL, a texture and
   OSL files, inline OSL, an inline shader graph, imported and transformed objects; the same scene hash after
-  a round trip; error handling; scene dependencies; OBJ export with baked transforms reloads with the same
-  bounds and lights.
+  a round trip; error handling; scene dependencies; OBJ/STL/PLY/OFF/glTF/GLB export with baked
+  transforms reloads with the same bounds, ASCII variants, glTF external buffers/materials/camera.
 - `edit`: transforms, duplicate, delete and their undo / redo; Euler and quaternion round trips.
 - `watch`: hot reload detection with an injected file system (polling interval, new mtime, new size,
   deleted and recreated files, each change reported once) and with real files; path helpers.
@@ -509,7 +525,8 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 - `gui_headless`: builds every panel with CUI's software renderer, previews and renders with MLT, assigns a
   graph shader, saves; then the editing workflow with injected mouse and key events: Edit mode, picking by
   click, gizmo drags (move, rotate, scale), Ctrl+Z / Ctrl+Y, Shift+D, Delete, import and its undo, saving a
-  `.nora` file, editing it on disk and hot reloading (and not with hot reload off), opening it, OBJ export,
+  `.nora` file, editing it on disk and hot reloading (and not with hot reload off), opening it, OBJ/GLB
+  export, camera settings, and layout add/apply/update/remove with panel toggles,
   pause / resume / checkpoint / resume from checkpoint, and a refused checkpoint of another scene. Writes
   `gui_headless.png` and `gui_headless_edit.png`.
 - `cli_checkpoint`: across processes: render, checkpoint, resume in a new process with another thread count,

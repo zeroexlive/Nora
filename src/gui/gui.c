@@ -1,8 +1,9 @@
 /* Nora - interactive GUI. MIT License.
  *
  * Docked layout (CUI dockspace): Viewport, Node Editor, Outliner, Properties,
- * Render Settings, OSL Source and Log, under a File / Edit / View / Render menu
- * bar.
+ * Camera, Render Settings, Layouts, OSL Source and Log, under a File / Edit /
+ * View / Render menu bar. Named layouts can be added, removed, applied and
+ * customized (drag tabs/splitters, toggle panels); custom layouts persist.
  *
  * The viewport has two modes:
  *   Render  the progressive render as a texture drawn through a CUI canvas.
@@ -37,11 +38,17 @@
 #include <string.h>
 #include <math.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #define LOG_LINES 256
 #define SRC_CAP (64 * 1024)
 #define MAX_DEPS 64
 #define RING_PTS 48
+#define PANEL_COUNT 9
+#define MAX_LAYOUTS 32
 
 enum { VIEW_EDIT = 0, VIEW_RENDER = 1 };
 enum { GIZMO_MOVE = 0, GIZMO_ROTATE = 1, GIZMO_SCALE = 2 };
@@ -53,6 +60,29 @@ typedef struct gui_log {
 } gui_log;
 
 typedef struct mat_graph { ng_graph g; int used; } mat_graph;
+
+typedef struct gui_layout {
+    char name[64];
+    char text[2048];
+    int builtin;
+} gui_layout;
+
+static const char *const k_panels[PANEL_COUNT] = {
+    "Viewport", "Node Editor", "Outliner", "Properties", "Render Settings",
+    "OSL Source", "Log", "Camera", "Layouts"
+};
+static const char *const k_layout_default =
+    "dock1 h0.19(v0.5([*Outliner],[*Properties]),h0.7(v0.6([*Viewport],[*Node Editor]),"
+    "v0.48([*Render Settings,Camera,Layouts],[*OSL Source,Log])))";
+static const char *const k_layout_modeling =
+    "dock1 h0.18(v0.55([*Outliner],[*Properties]),h0.76([*Viewport],"
+    "v0.5([*Camera,Layouts],[*Log,-Node Editor,-Render Settings,-OSL Source])))";
+static const char *const k_layout_rendering =
+    "dock1 h0.72(v0.72([*Viewport],[*Log]),v0.55([*Render Settings,Camera],"
+    "[*Layouts,Outliner,Properties,-Node Editor,-OSL Source]))";
+static const char *const k_layout_shading =
+    "dock1 h0.55(v0.62([*Viewport],[*Node Editor]),v0.5([*Properties,Camera],"
+    "[*OSL Source,Layouts,Outliner,Log,-Render Settings]))";
 
 /* gizmo geometry in canvas pixels, recomputed every frame */
 typedef struct gizmo_geo {
@@ -155,8 +185,15 @@ struct nora_gui {
     char err[512];
     gui_log log;
 
-    /* dock state */
-    bool open[7];
+    /* dock state and named layouts */
+    bool open[PANEL_COUNT];
+    gui_layout layouts[MAX_LAYOUTS];
+    int nlayouts, active_layout;
+    char layout_name[64];
+    char layouts_path[1024];
+    char current_layout[2048];
+    char pending_layout[2048];
+    cui_ctx *last_ui;
     int frame;
 };
 
@@ -183,6 +220,169 @@ static void logf_(nora_gui *g, const char *fmt, ...) {
     gui_log_fn(g, buf);
 }
 
+
+/* --------------------------------------------------------------- layouts */
+static int layout_find(nora_gui *g, const char *name) {
+    int i;
+    for (i = 0; i < g->nlayouts; i++) if (!strcmp(g->layouts[i].name, name)) return i;
+    return -1;
+}
+static void layout_add_builtin(nora_gui *g, const char *name, const char *text) {
+    gui_layout *l;
+    if (g->nlayouts >= MAX_LAYOUTS) return;
+    l = &g->layouts[g->nlayouts++];
+    snprintf(l->name, sizeof l->name, "%s", name);
+    snprintf(l->text, sizeof l->text, "%s", text);
+    l->builtin = 1;
+}
+static void layouts_path_init(nora_gui *g) {
+    const char *env = getenv("NORA_LAYOUTS_FILE");
+    const char *home;
+    if (env && env[0]) { snprintf(g->layouts_path, sizeof g->layouts_path, "%s", env); return; }
+#ifdef _WIN32
+    home = getenv("APPDATA");
+    if (home && home[0]) { snprintf(g->layouts_path, sizeof g->layouts_path, "%s/Nora/layouts.txt", home); return; }
+#else
+    home = getenv("XDG_CONFIG_HOME");
+    if (home && home[0]) { snprintf(g->layouts_path, sizeof g->layouts_path, "%s/nora/layouts.txt", home); return; }
+    home = getenv("HOME");
+    if (home && home[0]) { snprintf(g->layouts_path, sizeof g->layouts_path, "%s/.config/nora/layouts.txt", home); return; }
+#endif
+    snprintf(g->layouts_path, sizeof g->layouts_path, "nora-layouts.txt");
+}
+static void ensure_parent_dir(const char *path) {
+    char buf[1024];
+    size_t i;
+    snprintf(buf, sizeof buf, "%s", path);
+    for (i = 1; buf[i]; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            buf[i] = 0;
+#ifdef _WIN32
+            _mkdir(buf);
+#else
+            mkdir(buf, 0777);
+#endif
+            buf[i] = '/';
+        }
+    }
+}
+static int layouts_save(nora_gui *g) {
+    char text[MAX_LAYOUTS * 2200];
+    size_t n = 0;
+    int i;
+    text[0] = 0;
+    for (i = 0; i < g->nlayouts; i++) {
+        if (g->layouts[i].builtin) continue;
+        n += (size_t)snprintf(text + n, sizeof text - n, "%s\t%s\n",
+                              g->layouts[i].name, g->layouts[i].text);
+        if (n >= sizeof text) return -1;
+    }
+    ensure_parent_dir(g->layouts_path);
+    return nora_write_file_atomic(g->layouts_path, text, n);
+}
+static void layouts_load(nora_gui *g) {
+    char *text, *p;
+    layouts_path_init(g);
+    layout_add_builtin(g, "Default", k_layout_default);
+    layout_add_builtin(g, "Modeling", k_layout_modeling);
+    layout_add_builtin(g, "Rendering", k_layout_rendering);
+    layout_add_builtin(g, "Shading", k_layout_shading);
+    g->active_layout = 0;
+    snprintf(g->layout_name, sizeof g->layout_name, "My Layout");
+    snprintf(g->current_layout, sizeof g->current_layout, "%s", k_layout_default);
+    text = nora_read_file(g->layouts_path, NULL);
+    if (!text) return;
+    p = text;
+    while (*p && g->nlayouts < MAX_LAYOUTS) {
+        char *line = p, *tab;
+        while (*p && *p != '\n') p++;
+        if (*p) *p++ = 0;
+        tab = strchr(line, '\t');
+        if (!tab || tab == line || !tab[1]) continue;
+        *tab = 0;
+        if (layout_find(g, line) >= 0) continue;
+        {
+            gui_layout *l = &g->layouts[g->nlayouts++];
+            snprintf(l->name, sizeof l->name, "%s", line);
+            snprintf(l->text, sizeof l->text, "%s", tab + 1);
+            l->builtin = 0;
+        }
+    }
+    free(text);
+}
+static const char *layout_capture(nora_gui *g) {
+    if (g->last_ui) {
+        size_t n = cui_dock_save(g->last_ui, "nora_dock", g->current_layout, sizeof g->current_layout);
+        if (n >= sizeof g->current_layout) g->current_layout[sizeof g->current_layout - 1] = 0;
+    }
+    return g->current_layout;
+}
+static int layout_apply(nora_gui *g, const char *name) {
+    int i = layout_find(g, name);
+    if (i < 0) return -1;
+    g->active_layout = i;
+    snprintf(g->current_layout, sizeof g->current_layout, "%s", g->layouts[i].text);
+    if (g->last_ui) {
+        if (!cui_dock_load(g->last_ui, "nora_dock", g->layouts[i].text)) return -1;
+        g->pending_layout[0] = 0;
+    } else {
+        snprintf(g->pending_layout, sizeof g->pending_layout, "%s", g->layouts[i].text);
+    }
+    logf_(g, "layout: %s", name);
+    return 0;
+}
+static int layout_add_current(nora_gui *g, const char *name) {
+    char clean[64];
+    size_t n;
+    int i;
+    if (!name) return -1;
+    while (*name == ' ' || *name == '\t') name++;
+    snprintf(clean, sizeof clean, "%s", name);
+    n = strlen(clean);
+    while (n && (clean[n - 1] == ' ' || clean[n - 1] == '\t' || clean[n - 1] == '\r')) clean[--n] = 0;
+    if (!clean[0] || strchr(clean, '\t') || strchr(clean, '\n')) return -1;
+    i = layout_find(g, clean);
+    if (i >= 0 && g->layouts[i].builtin) {
+        logf_(g, "layout: '%s' is built in; choose another name", clean);
+        return -1;
+    }
+    if (i < 0) {
+        if (g->nlayouts >= MAX_LAYOUTS) return -1;
+        i = g->nlayouts++;
+        snprintf(g->layouts[i].name, sizeof g->layouts[i].name, "%s", clean);
+        g->layouts[i].builtin = 0;
+    }
+    snprintf(g->layouts[i].text, sizeof g->layouts[i].text, "%s", layout_capture(g));
+    g->active_layout = i;
+    if (layouts_save(g) != 0) logf_(g, "layout: cannot save %s", g->layouts_path);
+    else logf_(g, "layout saved: %s", clean);
+    return 0;
+}
+static int layout_update_current(nora_gui *g) {
+    int i = g->active_layout;
+    if (i < 0 || i >= g->nlayouts || g->layouts[i].builtin) return -1;
+    snprintf(g->layouts[i].text, sizeof g->layouts[i].text, "%s", layout_capture(g));
+    if (layouts_save(g) != 0) return -1;
+    logf_(g, "layout updated: %s", g->layouts[i].name);
+    return 0;
+}
+static int layout_remove(nora_gui *g, const char *name) {
+    int i = layout_find(g, name);
+    if (i < 0 || g->layouts[i].builtin) return -1;
+    memmove(&g->layouts[i], &g->layouts[i + 1],
+            sizeof(gui_layout) * (size_t)(g->nlayouts - i - 1));
+    g->nlayouts--;
+    if (g->active_layout >= g->nlayouts) g->active_layout = 0;
+    if (layouts_save(g) != 0) return -1;
+    logf_(g, "layout removed: %s", name);
+    return 0;
+}
+static int panel_index(const char *name) {
+    int i;
+    for (i = 0; i < PANEL_COUNT; i++) if (!strcmp(k_panels[i], name)) return i;
+    return -1;
+}
+
 /* --------------------------------------------------------------- camera */
 
 static void cam_from_scene(nora_gui *g) {
@@ -198,7 +398,6 @@ static void cam_to_scene(nora_gui *g) {
     v3 d = v3_make(cosf(g->pitch) * sinf(g->yaw), sinf(g->pitch), cosf(g->pitch) * cosf(g->yaw));
     g->scene->cam.target = g->target;
     g->scene->cam.pos = v3_add(g->target, v3_scale(d, g->dist));
-    g->scene->cam.up = v3_make(0, 1, 0);
 }
 
 /* ------------------------------------------------------------ rendering */
@@ -525,9 +724,9 @@ static int save_scene(nora_gui *g, const char *path) {
     return 0;
 }
 
-static int export_obj(nora_gui *g, const char *path) {
+static int export_mesh_file(nora_gui *g, const char *path) {
     char err[512];
-    int rc = nora_scene_export_obj(g->scene, path, err, sizeof err);
+    int rc = nora_scene_export_mesh(g->scene, path, err, sizeof err);
     if (rc != 0) { logf_(g, "export: %s", err); return -1; }
     g->scene->built = 0;
     if (g->view_mode == VIEW_RENDER && !g->render) nora_scene_build(g->scene);
@@ -584,8 +783,8 @@ static int reload_scene(nora_gui *g, const char *changed) {
             for (i = 0; i < s->nsources; i++) {
                 int hit = !strcmp(s->sources[i].path, changed);
                 for (k = 0; k < s->sources[i].ndeps; k++) if (!strcmp(s->sources[i].deps[k], changed)) hit = 1;
-                if (hit && s->sources[i].kind == NORA_SRC_OBJ) {
-                    nora_scene *fresh = nora_scene_load_obj(s->sources[i].path, err, sizeof err);
+                if (hit && (s->sources[i].kind == NORA_SRC_OBJ || s->sources[i].kind == NORA_SRC_MESH)) {
+                    nora_scene *fresh = nora_scene_load_mesh(s->sources[i].path, err, sizeof err);
                     if (fresh) { refresh_materials(s, fresh); nora_scene_destroy(fresh); }
                 }
             }
@@ -950,7 +1149,7 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
     if (h > 2048) h = 2048;
     if (w != g->ed_w || h != g->ed_h) {
         free(g->ed_rgba); free(g->ed_depth); free(g->ed_ids);
-    nora_viewport_destroy(g->vp);
+        nora_viewport_destroy(g->vp); g->vp = NULL;
         g->ed_rgba = (unsigned char *)malloc((size_t)w * h * 4);
         g->ed_depth = (float *)malloc(sizeof(float) * (size_t)w * h);
         g->ed_ids = (int *)malloc(sizeof(int) * (size_t)w * h);
@@ -1015,7 +1214,8 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     snprintf(g->export_path, sizeof g->export_path, "export.obj");
     snprintf(g->env_path, sizeof g->env_path, "sky.hdr");
     snprintf(g->ckpt_path, sizeof g->ckpt_path, "render.nrck");
-    for (i = 0; i < 7; i++) g->open[i] = true;
+    for (i = 0; i < PANEL_COUNT; i++) g->open[i] = true;
+    layouts_load(g);
     logf_(g, "Nora 0.2.0 - Metropolis light transport, RGB and spectral");
     if (load_scene(g, scene) != 0 && load_scene(g, "cornell-glass") != 0) { nora_gui_destroy(g); return NULL; }
     select_material(g, 0);
@@ -1036,6 +1236,7 @@ void nora_gui_destroy(nora_gui *g) {
     nora_watch_free(&g->watch);
     free(g->rgb); free(g->rgba); free(g->src);
     free(g->ed_rgba); free(g->ed_depth); free(g->ed_ids);
+    nora_viewport_destroy(g->vp);
     nmutex_destroy(&g->log.mu);
     free(g);
 }
@@ -1046,6 +1247,15 @@ const char *nora_gui_last_error(nora_gui *g) { return g ? g->err : ""; }
 nora_scene *nora_gui_scene(nora_gui *g) { return g ? g->scene : NULL; }
 int nora_gui_selected_object(nora_gui *g) { return g ? g->sel_mesh : -1; }
 int nora_gui_view_mode(nora_gui *g) { return g ? g->view_mode : 0; }
+int nora_gui_layout_count(nora_gui *g) { return g ? g->nlayouts : 0; }
+const char *nora_gui_active_layout(nora_gui *g) {
+    return g && g->active_layout >= 0 && g->active_layout < g->nlayouts
+               ? g->layouts[g->active_layout].name : "";
+}
+int nora_gui_panel_open(nora_gui *g, const char *name) {
+    int i = g && name ? panel_index(name) : -1;
+    return i >= 0 && g->open[i] ? 1 : 0;
+}
 int nora_gui_is_paused(nora_gui *g) { return g && g->render && nora_render_is_paused(g->render); }
 int nora_gui_render_samples(nora_gui *g, long long *samples) {
     nora_render_stats rs;
@@ -1123,7 +1333,50 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (sscanf(cmd, "import %511[^\n]", a) == 1) return import_object(g, a);
     if (sscanf(cmd, "savescene %511[^\n]", a) == 1) return save_scene(g, a);
     if (!strcmp(cmd, "savescene")) return save_scene(g, NULL);
-    if (sscanf(cmd, "exportobj %511[^\n]", a) == 1) return export_obj(g, a);
+    if (sscanf(cmd, "exportobj %511[^\n]", a) == 1) return export_mesh_file(g, a);
+    if (sscanf(cmd, "export %511[^\n]", a) == 1) return export_mesh_file(g, a);
+    if (!strncmp(cmd, "camera pos ", 11) && parse_v3(cmd + 11, &v) == 0) {
+        g->scene->cam.pos = v; cam_from_scene(g); camera_changed(g); return 0;
+    }
+    if (!strncmp(cmd, "camera target ", 14) && parse_v3(cmd + 14, &v) == 0) {
+        g->scene->cam.target = v; cam_from_scene(g); camera_changed(g); return 0;
+    }
+    if (!strncmp(cmd, "camera up ", 10) && parse_v3(cmd + 10, &v) == 0) {
+        if (v3_len(v) <= 0) return -1;
+        g->scene->cam.up = v3_norm(v); camera_changed(g); return 0;
+    }
+    if (sscanf(cmd, "camera fov %f", &fx) == 1) {
+        if (fx <= 1.0f || fx >= 179.0f) return -1;
+        g->scene->cam.vfov_deg = fx; camera_changed(g); return 0;
+    }
+    if (sscanf(cmd, "camera aperture %f", &fx) == 1) {
+        if (fx < 0.0f) return -1;
+        g->scene->cam.aperture = fx; camera_changed(g); return 0;
+    }
+    if (sscanf(cmd, "camera focus %f", &fx) == 1) {
+        if (fx < 0.0f) return -1;
+        g->scene->cam.focus_dist = fx; camera_changed(g); return 0;
+    }
+    if (!strcmp(cmd, "camera frame")) {
+        nora_scene_frame_camera(g->scene); cam_from_scene(g); camera_changed(g); return 0;
+    }
+    if (sscanf(cmd, "layout apply %511[^\n]", a) == 1) return layout_apply(g, a);
+    if (sscanf(cmd, "layout add %511[^\n]", a) == 1) return layout_add_current(g, a);
+    if (sscanf(cmd, "layout remove %511[^\n]", a) == 1) return layout_remove(g, a);
+    if (!strcmp(cmd, "layout update")) return layout_update_current(g);
+    if (!strcmp(cmd, "layout reset")) return layout_apply(g, "Default");
+    if (sscanf(cmd, "panel %511[^\n]", a) == 1) {
+        char *sp = strrchr(a, ' ');
+        int pi;
+        if (!sp) return -1;
+        *sp = 0;
+        pi = panel_index(a);
+        if (pi < 0) return -1;
+        if (!strcmp(sp + 1, "on")) g->open[pi] = true;
+        else if (!strcmp(sp + 1, "off")) g->open[pi] = false;
+        else return -1;
+        return 0;
+    }
     if (sscanf(cmd, "checkpoint %511[^\n]", a) == 1) return save_checkpoint(g, a);
     if (sscanf(cmd, "loadcheckpoint %511[^\n]", a) == 1) return load_checkpoint(g, a);
     if (sscanf(cmd, "save %511[^\n]", a) == 1) return save_image(g, a);
@@ -1143,17 +1396,17 @@ static int ask_path(nora_gui *g, int save, const char *name, const char *filter,
 }
 
 static void menu_open(nora_gui *g) {
-    if (ask_path(g, 0, "Scenes", "nora;obj", g->scene_path, sizeof g->scene_path)) open_scene(g, g->scene_path);
+    if (ask_path(g, 0, "Scenes and 3D models", "nora;obj;stl;ply;off;gltf;glb", g->scene_path, sizeof g->scene_path)) open_scene(g, g->scene_path);
 }
 static void menu_import(nora_gui *g) {
-    if (ask_path(g, 0, "OBJ models", "obj", g->import_path, sizeof g->import_path)) import_object(g, g->import_path);
+    if (ask_path(g, 0, "3D models", nora_mesh_format_extensions(), g->import_path, sizeof g->import_path)) import_object(g, g->import_path);
 }
 static void menu_save(nora_gui *g, int as) {
     if (!as && g->scene_file[0]) { save_scene(g, g->scene_file); return; }
     if (ask_path(g, 1, "Nora scenes", "nora", g->scene_path, sizeof g->scene_path)) save_scene(g, g->scene_path);
 }
 static void menu_export(nora_gui *g) {
-    if (ask_path(g, 1, "OBJ models", "obj", g->export_path, sizeof g->export_path)) export_obj(g, g->export_path);
+    if (ask_path(g, 1, "3D models", nora_mesh_format_extensions(), g->export_path, sizeof g->export_path)) export_mesh_file(g, g->export_path);
 }
 static void menu_save_image(nora_gui *g) {
     if (ask_path(g, 1, "Images", "png;exr;pfm", g->save_path, sizeof g->save_path)) save_image(g, g->save_path);
@@ -1174,7 +1427,7 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Save Scene", .icon = CUI_ICON_SAVE, .shortcut = "Ctrl+S")) menu_save(g, 0);
             if (cui_menu_item(ui, "Save Scene As...", .shortcut = "Ctrl+Shift+S")) menu_save(g, 1);
-            if (cui_menu_item(ui, "Export OBJ...", .icon = CUI_ICON_UPLOAD)) menu_export(g);
+            if (cui_menu_item(ui, "Export 3D Model...", .icon = CUI_ICON_UPLOAD)) menu_export(g);
             if (cui_menu_item(ui, "Save Image...", .icon = CUI_ICON_IMAGE)) menu_save_image(g);
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Save Checkpoint...", .disabled = !g->render || g->render_kind != 2)) menu_checkpoint(g, 0);
@@ -1200,6 +1453,26 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Move gizmo", .shortcut = "W", .checked = g->gizmo_mode == GIZMO_MOVE)) g->gizmo_mode = GIZMO_MOVE;
             if (cui_menu_item(ui, "Rotate gizmo", .shortcut = "E", .checked = g->gizmo_mode == GIZMO_ROTATE)) g->gizmo_mode = GIZMO_ROTATE;
             if (cui_menu_item(ui, "Scale gizmo", .shortcut = "R", .checked = g->gizmo_mode == GIZMO_SCALE)) g->gizmo_mode = GIZMO_SCALE;
+            cui_menu_separator(ui);
+            cui_menu_label(ui, "Panels");
+            {
+                int pi;
+                for (pi = 0; pi < PANEL_COUNT; pi++)
+                    if (cui_menu_item(ui, k_panels[pi], .checked = g->open[pi])) g->open[pi] = !g->open[pi];
+            }
+            cui_menu_separator(ui);
+            cui_menu_label(ui, "Layouts");
+            {
+                int li;
+                for (li = 0; li < g->nlayouts; li++)
+                    if (cui_menu_item(ui, g->layouts[li].name, .checked = li == g->active_layout))
+                        layout_apply(g, g->layouts[li].name);
+            }
+            if (cui_menu_item(ui, "Add Current Layout...", .icon = CUI_ICON_PLUS)) {
+                g->open[panel_index("Layouts")] = true;
+            }
+            if (cui_menu_item(ui, "Reset Layout")) layout_apply(g, "Default");
+            cui_menu_separator(ui);
             if (cui_menu_item(ui, "Frame scene", .shortcut = "F")) { nora_scene_frame_camera(g->scene); cam_from_scene(g); camera_changed(g); }
         }
         cui_menu_bar_menu(ui, "Render") {
@@ -1600,9 +1873,112 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
     cui_label(ui, "Files");
     if (cui_switch(ui, "Hot reload (watch the scene's files)", &g->hot_reload) && g->hot_reload) watch_update(g);
     cui_textf(ui, "%d watched file%s, polled every 0.5 s", g->ndeps, g->ndeps == 1 ? "" : "s");
-    cui_input(ui, "scene_path", g->scene_path, sizeof g->scene_path, .label = "Scene file (.nora / .obj)");
-    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import OBJ");
-    cui_input(ui, "export_path", g->export_path, sizeof g->export_path, .label = "Export OBJ");
+    cui_input(ui, "scene_path", g->scene_path, sizeof g->scene_path, .label = "Scene / model file");
+    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import model (.obj/.stl/.ply/.off/.gltf/.glb)");
+    cui_input(ui, "export_path", g->export_path, sizeof g->export_path, .label = "Export model (.obj/.stl/.ply/.off/.gltf/.glb)");
+    cui_scroll_end(ui);
+}
+
+
+static int vec3_fields(cui_ctx *ui, const char *prefix, v3 *value) {
+    static const char *const ax[3] = { "X", "Y", "Z" };
+    double f[3] = { value->x, value->y, value->z };
+    int k, changed = 0;
+    char id[32];
+    for (k = 0; k < 3; k++) cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
+        snprintf(id, sizeof id, "%s_%d", prefix, k);
+        cui_text(ui, ax[k], .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+        changed |= cui_number(ui, id, &f[k], -1e7, 1e7, .step = 1, .decimals = 3, .width = CUI_FILL);
+    }
+    if (changed) *value = v3_make((float)f[0], (float)f[1], (float)f[2]);
+    return changed;
+}
+static void camera_panel(nora_gui *g, cui_ctx *ui) {
+    nora_camera *cam = &g->scene->cam;
+    int changed = 0;
+    double fov = cam->vfov_deg, aperture = cam->aperture, focus = cam->focus_dist;
+    cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "camera_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 10 });
+    cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        cui_icon(ui, CUI_ICON_CAMERA, 16, CUI_COLOR_ACCENT);
+        cui_heading(ui, "Camera", 4);
+    }
+    cui_label(ui, "Position");
+    if (vec3_fields(ui, "cam_pos", &cam->pos)) { cam_from_scene(g); changed = 1; }
+    cui_label(ui, "Target");
+    if (vec3_fields(ui, "cam_target", &cam->target)) { cam_from_scene(g); changed = 1; }
+    cui_label(ui, "Up vector");
+    if (vec3_fields(ui, "cam_up", &cam->up)) {
+        if (v3_len(cam->up) > 0) cam->up = v3_norm(cam->up);
+        changed = 1;
+    }
+    if (cui_number(ui, "cam_fov", &fov, 1, 179, .label = "Vertical FOV (degrees)", .step = 1, .decimals = 2)) {
+        cam->vfov_deg = (float)fov; changed = 1;
+    }
+    if (cui_slider(ui, "FOV", &cam->vfov_deg, 5.0f, 150.0f, .show_value = true, .format = "%.1f deg")) changed = 1;
+    if (cui_number(ui, "cam_aperture", &aperture, 0, 1e6, .label = "Aperture radius (0 = pinhole)", .step = 0.1, .decimals = 4)) {
+        cam->aperture = (float)aperture; changed = 1;
+    }
+    if (cui_number(ui, "cam_focus", &focus, 0, 1e7, .label = "Focus distance (0 = target)", .step = 1, .decimals = 3)) {
+        cam->focus_dist = (float)focus; changed = 1;
+    }
+    cui_row(ui, .gap = 6) {
+        if (cui_button(ui, "Frame scene", .size = CUI_SIZE_SM)) {
+            nora_scene_frame_camera(g->scene); cam_from_scene(g); changed = 1;
+        }
+        if (cui_button(ui, "Reset lens", .size = CUI_SIZE_SM)) {
+            cam->vfov_deg = 40.0f; cam->aperture = 0.0f; cam->focus_dist = 0.0f;
+            cam->up = v3_make(0, 1, 0); changed = 1;
+        }
+    }
+    cui_muted(ui, "Drag in the viewport to orbit, pan and dolly. Camera settings are saved in .nora scenes and exported to glTF/GLB.");
+    if (changed) camera_changed(g);
+    cui_scroll_end(ui);
+}
+static void layouts_panel(nora_gui *g, cui_ctx *ui) {
+    int i;
+    cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "layouts_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8 });
+    cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        cui_icon(ui, CUI_ICON_LAYOUT_DASHBOARD, 16, CUI_COLOR_ACCENT);
+        cui_heading(ui, "Layouts", 4);
+    }
+    cui_muted(ui, "Drag panel tabs and splitters to customize. Add saves the current arrangement; custom layouts persist between runs.");
+    cui_input(ui, "layout_name", g->layout_name, sizeof g->layout_name, .label = "New layout name");
+    cui_row(ui, .gap = 6) {
+        if (cui_button(ui, "Add layout", .icon = CUI_ICON_PLUS, .size = CUI_SIZE_SM))
+            layout_add_current(g, g->layout_name);
+        if (cui_button(ui, "Update active", .icon = CUI_ICON_SAVE, .size = CUI_SIZE_SM,
+                       .disabled = g->active_layout < 0 || g->layouts[g->active_layout].builtin))
+            layout_update_current(g);
+        if (cui_button(ui, "Reset", .icon = CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM))
+            layout_apply(g, "Default");
+    }
+    cui_separator(ui);
+    cui_label(ui, "Saved layouts");
+    for (i = 0; i < g->nlayouts; i++) {
+        cui_push_id_int(ui, 30000 + i);
+        cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
+            if (cui_list_item(ui, g->layouts[i].name,
+                              .trailing = g->layouts[i].builtin ? "built-in" : "custom",
+                              .selected = i == g->active_layout))
+                layout_apply(g, g->layouts[i].name);
+            if (!g->layouts[i].builtin &&
+                cui_button(ui, "Remove", .icon = CUI_ICON_TRASH_2, .size = CUI_SIZE_SM)) {
+                char name[64];
+                snprintf(name, sizeof name, "%s", g->layouts[i].name);
+                layout_remove(g, name);
+                cui_pop_id(ui);
+                break;
+            }
+        }
+        cui_pop_id(ui);
+    }
+    cui_separator(ui);
+    cui_label(ui, "Panels");
+    for (i = 0; i < PANEL_COUNT; i++) {
+        bool open = g->open[i];
+        if (cui_switch(ui, k_panels[i], &open)) g->open[i] = open;
+    }
+    cui_textf(ui, "Custom layouts: %s", g->layouts_path);
     cui_scroll_end(ui);
 }
 
@@ -1725,13 +2101,15 @@ static void log_panel(nora_gui *g, cui_ctx *ui) {
 
 /* ---------------------------------------------------------------- frame */
 
-static const char *const k_panels[7] = { "Viewport", "Node Editor", "Outliner", "Properties", "Render Settings", "OSL Source", "Log" };
-static const char *const k_layout =
-    "dock1 h0.19(v0.5([*Outliner],[*Properties]),h0.7(v0.6([*Viewport],[*Node Editor]),v0.48([*Render Settings],[*OSL Source,Log])))";
 
 void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
     int i;
     double now = ntime_now();
+    g->last_ui = ui;
+    if (g->pending_layout[0]) {
+        cui_dock_load(ui, "nora_dock", g->pending_layout);
+        g->pending_layout[0] = 0;
+    }
     g->frame++;
     if (g->frame == 1) cui_set_theme(ui, CUI_THEME_DARK);
     poll_files(g, 0);
@@ -1767,8 +2145,8 @@ void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
             if (cui_button(ui, "Save", .icon = CUI_ICON_SAVE, .size = CUI_SIZE_SM)) save_image(g, g->save_path);
         }
         cui_separator(ui);
-        cui_dockspace_begin(ui, "nora_dock", .layout = k_layout);
-        for (i = 0; i < 7; i++) {
+        cui_dockspace_begin(ui, "nora_dock", .layout = k_layout_default);
+        for (i = 0; i < PANEL_COUNT; i++) {
             if (!cui_dock_panel_begin(ui, k_panels[i], &g->open[i])) continue;
             switch (i) {
             case 0: viewport_panel(g, ui); break;
@@ -1777,10 +2155,13 @@ void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
             case 3: properties_panel(g, ui); break;
             case 4: render_panel(g, ui); break;
             case 5: source_panel(g, ui); break;
-            default: log_panel(g, ui); break;
+            case 6: log_panel(g, ui); break;
+            case 7: camera_panel(g, ui); break;
+            default: layouts_panel(g, ui); break;
             }
             cui_dock_panel_end(ui);
         }
         cui_dockspace_end(ui);
     }
+    layout_capture(g);
 }

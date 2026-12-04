@@ -132,7 +132,7 @@ int nora_edit_duplicate(nora_history *h, nora_scene *s, int mesh) {
 
 int nora_edit_import(nora_history *h, nora_scene *s, const char *path, char *err, size_t errcap) {
     int count = 0, i, *list;
-    int first = nora_scene_import_obj(s, path, &count, err, errcap);
+    int first = nora_scene_import_mesh(s, path, &count, err, errcap);
     if (first < 0) return -1;
     list = (int *)malloc(sizeof(int) * (size_t)count);
     if (list) {
