@@ -23,7 +23,7 @@ static void usage(void) {
     printf(
         "Nora %s - physically based renderer (Metropolis light transport)\n\n"
         "usage: nora-cli [scene] [options]\n\n"
-        "  scene                 cornell | cornell-glass | file.obj | file.nora   (default: cornell)\n"
+        "  scene                 cornell | cornell-glass | file.nora | file.obj/.stl/.ply/.off/.gltf/.glb\n"
         "                        a .nora file also sets the render settings; options below override them\n"
         "  -o, --output FILE     output image, .png / .exr / .pfm (repeatable; default nora.png)\n"
         "  --mode rgb|spectral   colour transport (default rgb)\n"
@@ -54,6 +54,9 @@ static void usage(void) {
         "  --graph FILE.json     ... or generate OSL from a shader graph and assign it ...\n"
         "  --material NAME       ... to this material (default: every material without emission)\n"
         "  --dump-osl            print the OSL generated from --graph and exit\n"
+        "  --camera-pos X,Y,Z    override camera position\n"
+        "  --camera-target X,Y,Z override camera target\n"
+        "  --camera-up X,Y,Z     override camera up vector\n"
         "  --fov DEG             override the vertical field of view\n"
         "  --aperture R --focus D  thin lens: lens radius and focus distance (scene units)\n"
         "  --env R,G,B           constant environment light\n"
@@ -68,8 +71,9 @@ static void usage(void) {
         "  --resume FILE         continue a checkpoint (refused if the scene differs); --spp is the\n"
         "                        new total, --time the time for this run; image settings come from the checkpoint\n"
         "  --save-scene FILE     write the scene (with these settings) as a .nora file\n"
+        "  --export FILE         export by extension: .obj/.stl/.ply/.off/.gltf/.glb (transforms baked)\n"
         "  --export-obj FILE     write the scene as OBJ/MTL with the object transforms baked in\n"
-        "  --no-render           stop after --save-scene / --export-obj\n"
+        "  --no-render           stop after --save-scene / --export\n"
         "  --quiet               less output\n",
         "0.2.0");
 }
@@ -116,7 +120,7 @@ int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
     int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_gradient = 0, no_render = 0, interrupted = 0;
-    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL, *aov_prefix = NULL;
+    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
     uint64_t hash;
@@ -129,6 +133,8 @@ int main(int argc, char **argv) {
     nora_tonemap tm = NORA_TONEMAP_CLAMP;
     int have_env = 0;
     v3 env = { 0, 0, 0 };
+    v3 cam_pos = { 0, 0, 0 }, cam_target = { 0, 0, 0 }, cam_up = { 0, 1, 0 };
+    int have_cam_pos = 0, have_cam_target = 0, have_cam_up = 0;
     nora_scene *s;
     float *img;
     nora_render_stats stats;
@@ -169,6 +175,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--resume")) resume = NEXT();
         else if (!strcmp(a, "--save-scene")) save_scene = NEXT();
         else if (!strcmp(a, "--export-obj")) export_obj = NEXT();
+        else if (!strcmp(a, "--export")) export_mesh = NEXT();
         else if (!strcmp(a, "--no-render")) no_render = 1;
         else if (!strcmp(a, "--exposure")) exposure = (float)atof(NEXT());
         else if (!strcmp(a, "--tonemap")) {
@@ -186,6 +193,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--gradient")) { gradient_lambda = (float)atof(NEXT()); have_gradient = 1; }
         else if (!strcmp(a, "--sky")) { const char *e = NEXT(); have_sky = 1; sscanf(e, "%f,%f,%f", &sky_el, &sky_az, &sky_turb); }
         else if (!strcmp(a, "--dump-osl")) dump_osl = 1;
+        else if (!strcmp(a, "--camera-pos")) { const char *e = NEXT(); have_cam_pos = sscanf(e, "%f,%f,%f", &cam_pos.x, &cam_pos.y, &cam_pos.z) == 3; if (!have_cam_pos) { fprintf(stderr, "nora-cli: --camera-pos needs X,Y,Z\n"); return 2; } }
+        else if (!strcmp(a, "--camera-target")) { const char *e = NEXT(); have_cam_target = sscanf(e, "%f,%f,%f", &cam_target.x, &cam_target.y, &cam_target.z) == 3; if (!have_cam_target) { fprintf(stderr, "nora-cli: --camera-target needs X,Y,Z\n"); return 2; } }
+        else if (!strcmp(a, "--camera-up")) { const char *e = NEXT(); have_cam_up = sscanf(e, "%f,%f,%f", &cam_up.x, &cam_up.y, &cam_up.z) == 3; if (!have_cam_up) { fprintf(stderr, "nora-cli: --camera-up needs X,Y,Z\n"); return 2; } }
         else if (!strcmp(a, "--fov")) fov = (float)atof(NEXT());
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
@@ -260,6 +270,9 @@ int main(int argc, char **argv) {
         if (assign_shader(s, graph, src, material) != 0) return 1;
         ng_free(&g);
     }
+    if (have_cam_pos) s->cam.pos = cam_pos;
+    if (have_cam_target) s->cam.target = cam_target;
+    if (have_cam_up) s->cam.up = cam_up;
     if (fov > 0.0f) s->cam.vfov_deg = fov;
     if (aperture >= 0.0f) s->cam.aperture = aperture;
     if (focus > 0.0f) s->cam.focus_dist = focus;
@@ -286,6 +299,11 @@ int main(int argc, char **argv) {
         char err[512];
         if (nora_scene_export_obj(s, export_obj, err, sizeof err) != 0) { fprintf(stderr, "nora-cli: %s\n", err); return 1; }
         if (!quiet) printf("nora: wrote %s\n", export_obj);
+    }
+    if (export_mesh) {
+        char err[512];
+        if (nora_scene_export_mesh(s, export_mesh, err, sizeof err) != 0) { fprintf(stderr, "nora-cli: %s\n", err); return 1; }
+        if (!quiet) printf("nora: wrote %s\n", export_mesh);
     }
     if (no_render) { nora_scene_destroy(s); return 0; }
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }

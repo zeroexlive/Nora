@@ -24,7 +24,7 @@ int nora_scenefile_save(nora_scene *s, const nora_settings *st, const char *path
 nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_settings *st, int *has_st, char *err, size_t errcap);
 nora_scene *nora_scenefile_load(const char *path, nora_settings *st, int *has_st, char *err, size_t errcap);
 
-/* "cornell", "cornell-glass", a .obj or a .nora file. */
+/* "cornell", "cornell-glass", a .nora file, or OBJ/STL/PLY/OFF/glTF/GLB. */
 nora_scene *nora_scene_open(const char *arg, nora_settings *st, int *has_st, char *err, size_t errcap);
 int nora_is_scene_file(const char *path);   /* ends in .nora */
 

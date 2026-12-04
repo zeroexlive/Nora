@@ -516,6 +516,8 @@ static void finalize(const float *color, int w, int h, int effects, unsigned cha
         float c[3] = { color[i * 3], color[i * 3 + 1], color[i * 3 + 2] };
         if (bloom) {
             int bx = (int)(i % (size_t)w) / 4, by = (int)(i / (size_t)w) / 4;
+            if (bx >= bw) bx = bw - 1;
+            if (by >= bh) by = bh - 1;
             const float *b = bloom + ((size_t)by * bw + bx) * 3;
             c[0] += b[0] * 0.55f; c[1] += b[1] * 0.55f; c[2] += b[2] * 0.55f;
         }

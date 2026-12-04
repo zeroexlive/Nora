@@ -4,6 +4,9 @@
  * click, gizmo drags, undo/redo, duplicate/delete, import, scene files, hot
  * reload, export, pause/resume and checkpoints), and writes screenshots.
  * MIT License. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "gui.h"
 #include "scene.h"
 #include "fsutil.h"
@@ -190,6 +193,44 @@ static int editing(nora_gui *g, const char *outdir) {
     EXPECT(tall >= 0 && fabsf(s->meshes[tall].translate.x + 10.0f) < 1e-4f && fabsf(s->meshes[tall].euler_deg.y - 30.0f) < 1e-4f);
     snprintf(cmd, sizeof cmd, "exportobj %s/gui_headless_export.obj", outdir);
     EXPECT(nora_gui_command(g, cmd) == 0);
+    snprintf(cmd, sizeof cmd, "export %s/gui_headless_export.glb", outdir);
+    EXPECT(nora_gui_command(g, cmd) == 0);
+    /* camera settings */
+    EXPECT(nora_gui_command(g, "camera pos 278 273 -900") == 0);
+    EXPECT(nora_gui_command(g, "camera target 278 273 0") == 0);
+    EXPECT(nora_gui_command(g, "camera up 0 1 0") == 0);
+    EXPECT(nora_gui_command(g, "camera fov 35") == 0);
+    EXPECT(nora_gui_command(g, "camera aperture 2.5") == 0);
+    EXPECT(nora_gui_command(g, "camera focus 900") == 0);
+    s = nora_gui_scene(g);
+    EXPECT(fabsf(s->cam.pos.z + 900.0f) < 1e-3f && fabsf(s->cam.vfov_deg - 35.0f) < 1e-4f);
+    EXPECT(fabsf(s->cam.aperture - 2.5f) < 1e-4f && fabsf(s->cam.focus_dist - 900.0f) < 1e-3f);
+    frames(g, 2, 0);
+    /* named layouts: add, apply, toggle panels, update, remove */
+    {
+        int nlayouts = nora_gui_layout_count(g);
+        EXPECT(nlayouts >= 4);
+        EXPECT(nora_gui_command(g, "layout add Headless Layout") == 0);
+        EXPECT(nora_gui_layout_count(g) == nlayouts + 1);
+        EXPECT(!strcmp(nora_gui_active_layout(g), "Headless Layout"));
+        EXPECT(nora_gui_command(g, "layout apply Modeling") == 0);
+        frames(g, 2, 0);
+        EXPECT(!strcmp(nora_gui_active_layout(g), "Modeling"));
+        EXPECT(nora_gui_command(g, "layout apply Headless Layout") == 0);
+        frames(g, 2, 0);
+        EXPECT(nora_gui_command(g, "panel Log off") == 0);
+        frames(g, 2, 0);
+        EXPECT(!nora_gui_panel_open(g, "Log"));
+        EXPECT(nora_gui_command(g, "layout update") == 0);
+        EXPECT(nora_gui_command(g, "panel Log on") == 0);
+        frames(g, 2, 0);
+        EXPECT(nora_gui_panel_open(g, "Log"));
+        EXPECT(nora_gui_command(g, "layout remove Headless Layout") == 0);
+        EXPECT(nora_gui_layout_count(g) == nlayouts);
+        EXPECT(nora_gui_command(g, "layout remove Default") != 0);
+        EXPECT(nora_gui_command(g, "layout reset") == 0);
+        frames(g, 2, 0);
+    }
     /* back to Render mode: BVH rebuilt, render, pause, checkpoint, resume */
     EXPECT(nora_gui_command(g, "view render") == 0);
     EXPECT(nora_gui_view_mode(g) == 1 && s->built);
@@ -244,6 +285,12 @@ int main(int argc, char **argv) {
     sw = cui_sw_create();
     ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(sw), .theme = CUI_THEME_DARK });
     cui_set_viewport(ui, 1600, 960, 1);
+    remove("gui_headless_layouts.txt");
+#ifdef _WIN32
+    _putenv_s("NORA_LAYOUTS_FILE", "gui_headless_layouts.txt");
+#else
+    setenv("NORA_LAYOUTS_FILE", "gui_headless_layouts.txt", 1);
+#endif
     g = nora_gui_create("cornell-glass", NULL);
     if (!g) { printf("FAIL: gui create\n"); return 1; }
     nora_gui_command(g, "size 160 160");

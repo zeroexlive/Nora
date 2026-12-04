@@ -73,6 +73,7 @@ add_library(nora_core STATIC
     src/core/render.c
     src/core/cornell.c
     src/core/obj_import.c
+    src/core/mesh_io.c
     src/core/nthread.c
     src/core/fsutil.c
     src/core/scenefile.c

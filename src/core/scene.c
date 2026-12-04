@@ -1256,8 +1256,8 @@ int nora_scene_append(nora_scene *dst, const nora_scene *src, const int *list, i
     return dst->nmeshes > first ? first : -1;
 }
 
-int nora_scene_import_obj(nora_scene *s, const char *path, int *count, char *err, size_t errcap) {
-    nora_scene *src = nora_scene_load_obj(path, err, errcap);
+int nora_scene_import_mesh(nora_scene *s, const char *path, int *count, char *err, size_t errcap) {
+    nora_scene *src = nora_scene_load_mesh(path, err, errcap);
     int first;
     if (count) *count = 0;
     if (!src) return -1;
@@ -1267,6 +1267,9 @@ int nora_scene_import_obj(nora_scene *s, const char *path, int *count, char *err
     if (count) *count = s->nmeshes - first;
     nora_scene_apply_transforms(s);
     return first;
+}
+int nora_scene_import_obj(nora_scene *s, const char *path, int *count, char *err, size_t errcap) {
+    return nora_scene_import_mesh(s, path, count, err, errcap);
 }
 
 /* ----------------------------------------------------------------- hash */

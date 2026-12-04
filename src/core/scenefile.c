@@ -40,7 +40,7 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         if (s->meshes[i].hidden || so < 0 || so >= s->nsources || srcmap[so] >= 0) continue;
         for (k = 0; k < nout; k++) {
             const nora_source *a = &s->sources[order[k]], *c = &s->sources[so];
-            if (a->kind == c->kind && (a->kind != NORA_SRC_OBJ || !strcmp(a->path, c->path))) break;
+            if (a->kind == c->kind && ((a->kind != NORA_SRC_OBJ && a->kind != NORA_SRC_MESH) || !strcmp(a->path, c->path))) break;
         }
         if (k == nout) order[nout++] = so;
         srcmap[so] = k;
@@ -52,7 +52,12 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
     for (k = 0; k < nout; k++) {
         const nora_source *so = &s->sources[order[k]];
         jb_puts(&b, k ? ",\n    " : "\n    ");
-        if (so->kind == NORA_SRC_OBJ) { jb_puts(&b, "{ \"type\": \"obj\", \"path\": "); wpath(&b, so->path, absdir); jb_puts(&b, " }"); }
+        if (so->kind == NORA_SRC_OBJ || so->kind == NORA_SRC_MESH) {
+            jb_printf(&b, "{ \"type\": \"%s\", \"path\": ",
+                      nora_mesh_format_name(nora_mesh_format_for_path(so->path)));
+            wpath(&b, so->path, absdir);
+            jb_puts(&b, " }");
+        }
         else jb_printf(&b, "{ \"type\": \"builtin\", \"name\": \"%s\" }", so->kind == NORA_SRC_CORNELL ? "cornell" : "cornell-glass");
     }
     jb_puts(&b, nout ? "\n  ],\n  \"objects\": [" : "],\n  \"objects\": [");
@@ -327,7 +332,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             char path[1024], abs[1024];
             nora_path_join(absdir, js_str(js_get(sv, "path"), ""), path, sizeof path);
             nora_path_abs(path, abs, sizeof abs);
-            loaded[i] = nora_scene_load_obj(abs, e2, sizeof e2);
+            loaded[i] = nora_scene_load_mesh(abs, e2, sizeof e2);
             if (!loaded[i]) { snprintf(err, errcap, "%s", e2); goto fail; }
         }
         if (!loaded[i] || loaded[i]->nsources < 1) { snprintf(err, errcap, "cannot load source %d", i); goto fail; }
@@ -469,7 +474,7 @@ nora_scene *nora_scene_open(const char *arg, nora_settings *st, int *has_st, cha
     if (!arg || !strcmp(arg, "cornell")) return nora_scene_cornell(0);
     if (!strcmp(arg, "cornell-glass")) return nora_scene_cornell(1);
     if (nora_is_scene_file(arg)) return nora_scenefile_load(arg, st, has_st, err, errcap);
-    return nora_scene_load_obj(arg, err, errcap);
+    return nora_scene_load_mesh(arg, err, errcap);
 }
 
 /* ---------------------------------------------------------- dependencies */
@@ -489,7 +494,7 @@ int nora_scene_dependencies(const nora_scene *s, char (*out)[1024], int cap) {
     for (i = 0; i < s->nmeshes; i++)
         if (!s->meshes[i].hidden && s->meshes[i].source >= 0 && s->meshes[i].source < s->nsources && used) used[s->meshes[i].source] = 1;
     for (i = 0; i < s->nsources; i++) {
-        if (!used || !used[i] || s->sources[i].kind != NORA_SRC_OBJ) continue;
+        if (!used || !used[i] || (s->sources[i].kind != NORA_SRC_OBJ && s->sources[i].kind != NORA_SRC_MESH)) continue;
         n = add_unique(out, n, cap, s->sources[i].path);
         for (k = 0; k < s->sources[i].ndeps; k++) n = add_unique(out, n, cap, s->sources[i].deps[k]);
     }
