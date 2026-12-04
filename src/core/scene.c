@@ -755,7 +755,7 @@ void nora_scene_frame_camera(nora_scene *s) {
 
 /* ------------------------------------------------------------ traversal */
 
-static int ray_box(const float bmin[3], const float bmax[3], const float o[3], const float inv[3], float tmax, float *tnear) {
+NORA_INLINE int ray_box(const float bmin[3], const float bmax[3], const float o[3], const float inv[3], float tmax, float *tnear) {
     float t0 = 0.0f, t1 = tmax;
     int a;
     for (a = 0; a < 3; a++) {
@@ -770,7 +770,7 @@ static int ray_box(const float bmin[3], const float bmax[3], const float o[3], c
     return 1;
 }
 
-static int tri_hit(const nora_tri_accel *t, const ray3 *r, float tmax, float *tt, float *b1, float *b2) {
+NORA_INLINE int tri_hit(const nora_tri_accel *t, const ray3 *r, float tmax, float *tt, float *b1, float *b2) {
     v3 pv = v3_cross(r->d, t->e2);
     float det = v3_dot(t->e1, pv), inv, u, v, d;
     v3 tv, qv;
