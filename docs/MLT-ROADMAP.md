@@ -227,8 +227,15 @@ Sobol+ReSTIR 0.028 vs Sobol 0.025 - single-light scene gains nothing;
 benefit is expected with many lights. Gradient-domain screened-Poisson
 reconstruction implemented (`--gradient LAMBDA`, CG solver, gradients from
 a bilateral-smoothed image; offset-path gradient estimation not yet):
-Cornell 64 spp Sobol RMSE 0.0251 -> 0.0241 at lambda 2. SD-tree refinement and product-distribution sampling are
-the obvious guiding improvements.
+Cornell 64 spp Sobol RMSE 0.0251 -> 0.0241 at lambda 2. SD-tree guiding
+implemented (binary spatial tree split by flux, per-leaf directional
+quadtree, shifted-cosine product weights with O(depth) hierarchical
+sampling; stats report spatial leaf count): Cornell 64x64 64 spp vs
+2048-spp reference, guiding RMSE 0.058 -> 0.048 and render time
+12.4 s -> 1.5 s on the VM (the old grid guide spent its time in
+512-bin pdf loops); Sobol+guiding 0.0147 -> 0.0118 vs Sobol alone
+0.0113 at 0.75 s. Gate still not met on diffuse Cornell (NEE already
+handles direct light there); guiding remains opt-in.
 
 ### Phase 6 - Volumes, materials and spectral completeness
 
