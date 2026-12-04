@@ -9,6 +9,7 @@
  * three tables, indexed by that component (z) and the other two divided by it.
  */
 #include "spectrum.h"
+#include "nthread.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -143,8 +144,37 @@ static void fit_coeffs(const float target[3], float c[3]) {
 
 static float smoothstepf(float t) { return t * t * (3.0f - 2.0f * t); }
 
+
+typedef struct spec_job { int row0, row1; } spec_job;
+static void spec_table_worker(void *arg) {
+    spec_job *job = (spec_job *)arg;
+    int row, k, a;
+    for (row = job->row0; row < job->row1; row++) {
+        int l = row / UP_RES, j = row % UP_RES, i;
+        for (i = 0; i < UP_RES; i++) {
+            float x = (float)i / (float)(UP_RES - 1), y = (float)j / (float)(UP_RES - 1);
+            float c[3] = { 0, 0, 0 };
+            int start = UP_RES / 5;
+            for (k = start; k < UP_RES; k++) {
+                float z = g_zs[k], tgt[3];
+                tgt[l] = z; tgt[(l + 1) % 3] = x * z; tgt[(l + 2) % 3] = y * z;
+                fit_coeffs(tgt, c);
+                for (a = 0; a < 3; a++) g_table[l][k][j][i][a] = c[a];
+            }
+            c[0] = g_table[l][start][j][i][0]; c[1] = g_table[l][start][j][i][1]; c[2] = g_table[l][start][j][i][2];
+            for (k = start - 1; k >= 1; k--) {
+                float z = g_zs[k], tgt[3];
+                tgt[l] = z; tgt[(l + 1) % 3] = x * z; tgt[(l + 2) % 3] = y * z;
+                fit_coeffs(tgt, c);
+                for (a = 0; a < 3; a++) g_table[l][k][j][i][a] = c[a];
+            }
+            for (a = 0; a < 3; a++) g_table[l][0][j][i][a] = g_table[l][1][j][i][a];
+        }
+    }
+}
+
 void spectrum_init(void) {
-    int k, a, l, i, j;
+    int k;
     v3 wxyz = { 0, 0, 0 };
     if (g_ready) return;
     /* white normalisation: the white illuminant maps to Y = 1 and rgb = (1,1,1) */
@@ -169,28 +199,20 @@ void spectrum_init(void) {
         g_fit_w[k][2] = rgb.z / g_white_rgb.z;
     }
     for (k = 0; k < UP_RES; k++) g_zs[k] = smoothstepf(smoothstepf((float)k / (float)(UP_RES - 1)));
-    for (l = 0; l < 3; l++) {
-        for (j = 0; j < UP_RES; j++) {
-            for (i = 0; i < UP_RES; i++) {
-                float x = (float)i / (float)(UP_RES - 1), y = (float)j / (float)(UP_RES - 1);
-                float c[3] = { 0, 0, 0 };
-                int start = UP_RES / 5;
-                for (k = start; k < UP_RES; k++) {
-                    float z = g_zs[k], tgt[3];
-                    tgt[l] = z; tgt[(l + 1) % 3] = x * z; tgt[(l + 2) % 3] = y * z;
-                    fit_coeffs(tgt, c);
-                    for (a = 0; a < 3; a++) g_table[l][k][j][i][a] = c[a];
-                }
-                c[0] = g_table[l][start][j][i][0]; c[1] = g_table[l][start][j][i][1]; c[2] = g_table[l][start][j][i][2];
-                for (k = start - 1; k >= 1; k--) {
-                    float z = g_zs[k], tgt[3];
-                    tgt[l] = z; tgt[(l + 1) % 3] = x * z; tgt[(l + 2) % 3] = y * z;
-                    fit_coeffs(tgt, c);
-                    for (a = 0; a < 3; a++) g_table[l][k][j][i][a] = c[a];
-                }
-                for (a = 0; a < 3; a++) g_table[l][0][j][i][a] = g_table[l][1][j][i][a];
-            }
+    /* table fitting is the start-up hot spot; rows are independent */
+    {
+        int rows = 3 * UP_RES, nthreads = nthread_cpu_count(), ti;
+        nthread th[32];
+        spec_job jobs[32];
+        if (nthreads > 32) nthreads = 32;
+        if (nthreads < 1) nthreads = 1;
+        for (ti = 0; ti < nthreads; ti++) {
+            jobs[ti].row0 = rows * ti / nthreads;
+            jobs[ti].row1 = rows * (ti + 1) / nthreads;
+            if (nthread_start(&th[ti], spec_table_worker, &jobs[ti]) != 0)
+                spec_table_worker(&jobs[ti]);
         }
+        for (ti = 0; ti < nthreads; ti++) nthread_join(&th[ti]);
     }
     g_ready = 1;
 }

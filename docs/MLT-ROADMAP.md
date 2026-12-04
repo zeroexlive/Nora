@@ -245,6 +245,21 @@ when still) is finished here on top of whichever backend wins.
 Gate: mutations/s and equal-time RMSE reported per backend; no backend ships
 with different estimator semantics from the CPU reference.
 
+Status: profiling slice. gprof on Cornell glass PT (128x128, 32 spp,
+1 thread): BVH traverse 55%, spectral uplift table fitting 15% (one-time
+start-up), MNEE solve/constraint ~7%, isect fill/BSDF eval/sample ~11%.
+Optimisations landed: spectral table fitting parallelised over CPU cores
+(start-up wall time for a 64x64 PT render 1.21 s -> 1.00 s on the VM),
+ray-box/triangle tests inlined into traversal. Throughput on the VM
+(2 threads, Cornell glass 128x128): PT 64 spp 5.10 s -> 4.66 s, MLT
+186k -> 200k mutations/s, BDPT Cornell 64x64 64 spp 4.48 s -> 4.27 s.
+Thread scaling PT glass 128x128 64 spp: 1 thread 6.47 s, 2 threads
+4.66 s, 4 threads 4.90 s (VM is capped near 1.5 cores, so this measures
+the cap more than the renderer). GPU decision: stay CPU-only for now;
+CUI exposes no compute/raster pipeline, and estimator semantics must not
+diverge. Not yet: wavefront/SoA batching, two-level instancing BVH,
+packet traversal, cache-friendly splatting, KeyShot preview completion.
+
 ### Phase 8 - Hardening and release
 
 Reference-image regression suite, fuzzing of scene/shader parsers, sanitizer
