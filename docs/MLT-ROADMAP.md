@@ -284,7 +284,9 @@ Thread scaling PT glass 128x128 64 spp: 1 thread 6.47 s, 2 threads
 4.66 s, 4 threads 4.90 s (VM is capped near 1.5 cores, so this measures
 the cap more than the renderer). GPU decision: stay CPU-only for now;
 CUI exposes no compute/raster pipeline, and estimator semantics must not
-diverge. Not yet: wavefront/SoA batching, two-level instancing BVH,
+diverge. Triangle acceleration data converted to SoA component arrays
+(Cornell glass PT 128x128 64spp 5.70 s -> 5.53 s on the VM, within
+run-to-run noise). Not yet: wavefront path batching, two-level instancing BVH,
 packet traversal, cache-friendly splatting, KeyShot preview completion.
 
 ### Phase 8 - Hardening and release
