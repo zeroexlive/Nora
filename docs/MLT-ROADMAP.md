@@ -208,7 +208,10 @@ NEE MIS. Mean agrees with PT/reference within noise (0.121 vs 0.121 on
 diffuse Cornell), but equal-time RMSE does not beat PT there (0.019-0.026
 vs 0.012 at 5 s, 64x64): NEE already handles direct light and the coarse
 guide plus training overhead costs more than it saves on this scene.
-Gate not met. Sobol sampler (`--sobol`, digital-shift scrambled) and
+Gate not met. Guiding upgraded to 32x16 directional bins with cosine
+product distribution (guide x BSDF-lobe proxy, exact product pdfs):
+Cornell 64 spp RMSE guiding 0.050 -> 0.045, Sobol+guiding 0.027; still
+does not beat Sobol alone (0.025) on diffuse Cornell. Sobol sampler (`--sobol`, digital-shift scrambled) and
 variance-guided adaptive sampling (`--adaptive`, weight-corrected
 reallocation after a uniform quarter budget) implemented for PT: Cornell
 64 spp RMSE vs 2048-spp reference uniform 0.031, Sobol 0.025-0.027,
