@@ -179,7 +179,10 @@ coordinates, numeric transfer Jacobian |d(omega_0)/d(light point)| for the
 MIS pdf against BSDF sampling, hero-wavelength IOR in spectral mode.
 Equal-time Cornell glass (5 s, 64x64, RMSE vs 2048-spp PT reference):
 PT 0.048 -> 0.033 with MNEE, PSSMLT 0.082 -> 0.071; PT+MNEE mean channel
-value 0.129 vs reference 0.128. Not yet: SMS seed sampling, chains longer
+value 0.129 vs reference 0.128. SMS seed sampling implemented as a
+biased variant, off by default (`--sms`): when the straight MNEE seed
+fails, a random specular seed point starts the Newton chain; Cornell
+glass mean agrees with MNEE within 0.1% at ~4x cost. Not yet: chains longer
 than two interfaces, rough specular, MNEE inside BDPT/MMLT, manifold
 exploration MLT mutations, and a dedicated prism/dispersion reference
 scene. BSDF-sampled caustic paths are not MIS-weighted against MNEE

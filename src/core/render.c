@@ -544,7 +544,8 @@ static float mnee_cauchy(float nd, float abbe, float lambda_nm) {
 /* MNEE contribution at shading point a (wo toward the previous vertex).
  * ul/ua/ub sample the light point. Returns radiance estimate (beta applied). */
 static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
-                        sp4 beta, swl *w, float ul, float ua, float ub) {
+                        sp4 beta, swl *w, float ul, float ua, float ub,
+                        float su0, float su1, float su2) {
     const nora_scene *s = tc->s;
     int lo = 0, hi, tri, m = 0, i;
     float su, b1, b2, area, pdf_pos, dist_ab;
@@ -582,6 +583,8 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     Le = light_emission(tc, tri, b1, b2, dir_ab, w, &lit);
     if (sp_is_black(Le)) return sp_const(0);
     /* seed chain: specular hits on the straight connection */
+    {
+    int seed_failed = 0;
     ray.o = offset_origin(a, nga, dir_ab, tc->eps);
     ray.d = dir_ab;
     ray.tmax = dist_ab * (1.0f - 1e-4f) - tc->eps;
@@ -590,8 +593,8 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
         nora_isect it;
         ray.tmin = tmin;
         if (ray.tmax <= ray.tmin || !nora_intersect(s, &ray, &hit)) break;
-        if (!mnee_is_specular(s, hit.tri)) return sp_const(0);   /* occluded seed */
-        if (m >= MNEE_MAX_VERTS) return sp_const(0);
+        if (!mnee_is_specular(s, hit.tri)) { seed_failed = 1; break; }   /* occluded seed */
+        if (m >= MNEE_MAX_VERTS) { seed_failed = 1; break; }
         nora_isect_fill(s, &ray, &hit, &it);
         memset(&verts[m], 0, sizeof verts[m]);
         verts[m].tri = hit.tri;
@@ -607,7 +610,69 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
         m++;
         tmin = hit.t + tc->eps;
     }
-    if (m == 0) return sp_const(0);
+    if (seed_failed || m == 0) {
+        /* SMS fallback (Zeltner et al. 2020), biased variant, off by
+         * default: sample a seed point on specular geometry and build the
+         * chain from there toward the light. The estimator reuses the MNEE
+         * contribution without seed-pdf correction, hence the bias label. */
+        int stri;
+        m = 0;
+        if (!tc->st->sms || s->ntris <= 0) return sp_const(0);
+        stri = (int)(su0 * (float)s->ntris);
+        if (stri >= s->ntris) stri = s->ntris - 1;
+        if (!mnee_is_specular(s, stri)) return sp_const(0);
+        {
+            const nora_tri *st2 = &s->tris[stri];
+            v3 q0 = s->pos[st2->v[0]], q1 = s->pos[st2->v[1]], q2 = s->pos[st2->v[2]];
+            float ssu = sqrtf(su1), sb1 = ssu * (1.0f - su2), sb2 = ssu * su2;
+            v3 sp = v3_add(v3_add(v3_scale(q0, 1.0f - sb1 - sb2), v3_scale(q1, sb1)), v3_scale(q2, sb2));
+            nora_isect sit;
+            ray3 sray;
+            memset(&sit, 0, sizeof sit);
+            sit.p = sp;
+            sit.ng = v3_norm(v3_cross(v3_sub(q1, q0), v3_sub(q2, q0)));
+            sit.ns = sit.ng;
+            memset(&verts[0], 0, sizeof verts[0]);
+            verts[0].tri = stri;
+            verts[0].seed_p = sp;
+            verts[0].ng = sit.ng;
+            verts[0].ns = sit.ns;
+            {
+                frame3 fr = frame_from(sit.ns);
+                verts[0].t1 = fr.t;
+                verts[0].t2 = fr.b;
+            }
+            verts[0].mat = &s->mats[st2->mat];
+            m = 1;
+            /* collect further specular hits from seed toward the light */
+            sray.o = sp;
+            sray.d = v3_norm(v3_sub(lp, sp));
+            sray.tmin = tc->eps;
+            sray.tmax = v3_len(v3_sub(lp, sp)) * (1.0f - 1e-4f);
+            for (;;) {
+                nora_hit hit;
+                nora_isect it;
+                if (sray.tmax <= sray.tmin || !nora_intersect(s, &sray, &hit)) break;
+                if (!mnee_is_specular(s, hit.tri)) return sp_const(0);
+                if (m >= MNEE_MAX_VERTS) return sp_const(0);
+                nora_isect_fill(s, &sray, &hit, &it);
+                memset(&verts[m], 0, sizeof verts[m]);
+                verts[m].tri = hit.tri;
+                verts[m].seed_p = it.p;
+                verts[m].ng = it.ng;
+                verts[m].ns = it.ns;
+                {
+                    frame3 fr = frame_from(it.ns);
+                    verts[m].t1 = fr.t;
+                    verts[m].t2 = fr.b;
+                }
+                verts[m].mat = &s->mats[s->tris[hit.tri].mat];
+                m++;
+                sray.tmin = hit.t + tc->eps;
+            }
+        }
+    }
+    }
     /* modes and media */
     for (i = 0; i < m; i++) {
         mvert *v = &verts[i];
@@ -922,7 +987,9 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         /* manifold NEE through specular interfaces (caustics) */
         if (tc->has_specular && nora_bsdf_has_nondelta(&b)) {
             float mul = smp_next(sm), mua = smp_next(sm), mub = smp_next(sm);
-            L = sp_add(L, mnee_contrib(tc, it.p, it.ng, wo, &b, beta, w, mul, mua, mub));
+            float su0 = 0, su1 = 0, su2 = 0;
+            if (st->sms) { su0 = smp_next(sm); su1 = smp_next(sm); su2 = smp_next(sm); }
+            L = sp_add(L, mnee_contrib(tc, it.p, it.ng, wo, &b, beta, w, mul, mua, mub, su0, su1, su2));
         }
         /* continue the path */
         {

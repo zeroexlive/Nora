@@ -39,6 +39,7 @@ static void usage(void) {
         "  --chains N            MLT Markov chains (default 64)\n"
         "  --seed N              random seed\n"
         "  --guiding             practical path guiding (pt only)\n"
+        "  --sms                 SMS caustic seed sampling (biased, off by default)\n"
         "  --medium SS,SA,G      homogeneous medium scattering, absorption, HG g\n"
         "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
@@ -108,7 +109,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL, *aov_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -172,6 +173,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--graph")) graph = NEXT();
         else if (!strcmp(a, "--material")) material = NEXT();
         else if (!strcmp(a, "--guiding")) have_guiding = 1;
+        else if (!strcmp(a, "--sms")) have_sms = 1;
         else if (!strcmp(a, "--dump-osl")) dump_osl = 1;
         else if (!strcmp(a, "--fov")) fov = (float)atof(NEXT());
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
@@ -225,6 +227,7 @@ int main(int argc, char **argv) {
     if (have_chains) st.chains = cli.chains;
     if (have_seed) st.seed = cli.seed;
     if (have_guiding) st.guiding = 1;
+    if (have_sms) st.sms = 1;
     if (st.width <= 0 || st.height <= 0 || st.width > 16384 || st.height > 16384) { fprintf(stderr, "nora-cli: bad image size\n"); return 2; }
     if (shader) {
         char *src = read_file(shader);
