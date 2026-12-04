@@ -26,6 +26,8 @@ typedef struct nora_lobe {
     int mode;            /* DIEL_* */
     int two_sided;       /* flip N toward wo (reflection-only lobes) */
     sp4 cond_n, cond_k;  /* conductor complex IOR per channel / wavelength */
+    float film_nm;       /* thin-film thickness, nm; 0 = none */
+    float film_lambda[4];/* wavelength per channel for film phase */
 } nora_lobe;
 
 #define NORA_MAX_LOBES 8

@@ -192,6 +192,65 @@ int nora_scene_set_env_map(nora_scene *s, const char *path, float intensity, flo
     return 0;
 }
 
+
+int nora_scene_set_sky(nora_scene *s, float sun_elevation_deg, float sun_azimuth_deg, float turbidity) {
+    const int W = 512, H = 256;
+    float *rgb;
+    int x, y, idx;
+    float el = sun_elevation_deg * NORA_PI / 180.0f;
+    float az = sun_azimuth_deg * NORA_PI / 180.0f;
+    v3 sun = v3_make(cosf(el) * sinf(az), sinf(el), cosf(el) * cosf(az));
+    float beta_m = 0.004f * fmaxf(turbidity, 0.1f);
+    if (!s) return -1;
+    rgb = (float *)malloc(sizeof(float) * 3 * (size_t)W * (size_t)H);
+    if (!rgb) return -1;
+    for (y = 0; y < H; y++) {
+        float theta = NORA_PI * ((float)y + 0.5f) / (float)H;
+        for (x = 0; x < W; x++) {
+            float phi = 2.0f * NORA_PI * (((float)x + 0.5f) / (float)W - 0.5f);
+            v3 dir = v3_make(sinf(theta) * sinf(phi), cosf(theta), sinf(theta) * cosf(phi));
+            float mu = v3_dot(dir, sun);
+            float zen = acosf(nclampf(dir.y, -1.0f, 1.0f)) * 180.0f / NORA_PI;
+            float airmass = 1.0f / (fmaxf(dir.y, 0.0f) + 0.15f * powf(fmaxf(93.885f - zen, 1.0f), -1.253f));
+            float phase_r = 3.0f / (16.0f * NORA_PI) * (1.0f + mu * mu);
+            float g = 0.76f;
+            float denom = 1.0f + g * g - 2.0f * g * mu;
+            float phase_m = (1.0f - g * g) / (4.0f * NORA_PI * denom * sqrtf(fmaxf(denom, 1e-9f)));
+            float beta_r[3] = { 0.0058f, 0.0135f, 0.0331f };
+            float tau_m = beta_m * 8.0f;
+            int c;
+            float *px = &rgb[((size_t)y * W + x) * 3];
+            for (c = 0; c < 3; c++) {
+                float tau = beta_r[c] * 8.0f + tau_m;
+                float scatter = (beta_r[c] * phase_r + beta_m * phase_m) * 60.0f;
+                float L = scatter * (1.0f - expf(-airmass * tau)) / fmaxf(tau, 1e-6f) * 1.0f;
+                if (dir.y < 0.0f) L *= expf(dir.y * 8.0f);   /* below horizon fades */
+                px[c] = L;
+            }
+            if (mu > 0.9993f) { px[0] += 80.0f; px[1] += 75.0f; px[2] += 65.0f; }  /* sun disc */
+        }
+    }
+    idx = s->ntexs;
+    if (idx >= s->cap_texs) {
+        int ncap = s->cap_texs ? s->cap_texs * 2 : 8;
+        nora_texture *nt = (nora_texture *)realloc(s->texs, sizeof(nora_texture) * (size_t)ncap);
+        if (!nt) { free(rgb); return -1; }
+        s->texs = nt;
+        s->cap_texs = ncap;
+    }
+    memset(&s->texs[idx], 0, sizeof(nora_texture));
+    strcpy(s->texs[idx].path, "nishita-sky");
+    s->texs[idx].w = W;
+    s->texs[idx].h = H;
+    s->texs[idx].rgb = rgb;
+    s->ntexs = idx + 1;
+    s->env_tex = idx;
+    s->env_intensity = 1.0f;
+    s->env_rotation = 0.0f;
+    s->built = 0;
+    return 0;
+}
+
 int nora_scene_has_env(const nora_scene *s) {
     return s && (v3_maxc(s->env_color) > 0.0f || env_map_valid(s));
 }

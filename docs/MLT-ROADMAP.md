@@ -231,11 +231,13 @@ transmittance. Scene `medium {sigma_s, sigma_a, g}` and CLI
 mean channel value PT 0.0220 vs MLT 0.0210; pure absorption matches
 Beer-Lambert scaling. Grey scalar coefficients in spectral mode.
 Not yet: heterogeneous media, spectral tracking, medium in BDPT/MMLT,
-thin film, measured spectral data, Nishita sky,
+measured spectral data,
 texture MIP/normal maps. AOVs (first-hit albedo/normal/depth, `--aov
 PREFIX`) and furnace tests (diffuse 0.999, conductor 0.980 in a unit
 environment) implemented. Disney principled material implemented
 (metallic/specular/clearcoat; furnace dielectric 1.004, metallic 0.956).
+Nishita-style sky (single-scattering Rayleigh+Mie baked to an env map,
+`--sky`) and thin-film interference (`film_thickness`) implemented.
 
 ### Phase 7 - Performance architecture
 
