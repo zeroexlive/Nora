@@ -35,13 +35,15 @@ file carries the render settings).
 
 **Light transport**
 - Kelemen et al. 2002 primary sample space MLT (PSSMLT) over a path tracer with NEE and multiple
-  importance sampling (power heuristic).
-  - Large steps draw fresh uniform numbers; small steps use Kelemen's exponential perturbation
-    (s1 = 1/1024, s2 = 1/64). Primary sample vectors are mutated lazily.
+  importance sampling (power heuristic), with the LuisaRender refinements from
+  [docs/MLT-ROADMAP.md](docs/MLT-ROADMAP.md) phase 1.
+  - Large steps draw fresh uniform numbers; small steps are Gaussian mutations with effective
+    `sigma * sqrt(n_small)` for a coordinate untouched for `n_small` iterations (`--sigma`, default
+    0.005 as in LuisaRender). Primary sample vectors are mutated lazily.
   - Bootstrap normalisation `b` from independent paths. Initial chain states are resampled from the bootstrap
     in proportion to their luminance.
-  - Many independent chains (64 by default) run on worker threads. They splat expected values
-    (accepted and rejected contributions weighted by `a` and `1 - a`).
+  - Many independent chains (64 by default) run on worker threads. Contributions are splatted with the
+    Kelemen & Szirmay-Kalos MIS weights, and large/small-step acceptance is reported separately.
 - A plain progressive path tracer (`--integrator pt`). It is also the GUI's fast preview while the camera
   moves.
 - Threads: pthreads on POSIX, Win32 threads on Windows, through a small shim (`src/core/nthread.c`).
@@ -93,7 +95,8 @@ file carries the render settings).
   The top row is +Y, the centre column faces +Z and u increases toward +X.
 
 **Workflow**
-- Edit mode in the GUI: a software-rasterized solid / wireframe preview, click picking, move / rotate / scale
+- Edit mode in the GUI: a software-rasterized solid/material preview (interpolated normals and UVs,
+  textures, GGX specular, environment reflection/background) / wireframe, click picking, move / rotate / scale
   gizmos, numeric transforms, undo / redo, duplicate and delete. The path tracer does not run in this mode.
 - Hot reload: the `.nora` file and every OBJ, MTL, `.osl`, shader graph and environment map file it uses are
   polled every 0.5 s; a change reloads the scene, keeping the selection and the camera.
@@ -145,7 +148,7 @@ nora-cli scene.obj --env-map sky.hdr --env-intensity 2 --env-rotation 30 -o out.
 ```
 
 `--spp` means samples per pixel for the path tracer and mutations per pixel for MLT. Run `nora-cli --help`
-for the full list: threads, size, max depth, large step probability, bootstrap and chain counts, seed,
+for the full list: threads, size, max depth, large step probability, MLT sigma, bootstrap and chain counts, seed,
 exposure, tone mapping, field of view, aperture and focus, a constant environment light (`--env`) or an
 importance-sampled environment map (`--env-map`, `--env-intensity`, `--env-rotation`; the map replaces the
 constant unless `--env` is also given), and `--real-osl`.
@@ -191,7 +194,9 @@ The panels are:
     at full resolution (this can be turned off in Render Settings). A click picks the object under the
     mouse with a ray through the BVH. *Pause* / *Resume* appear next to the switch during a render.
   - **Edit mode**: no path tracing. Nora's own triangle rasterizer with a z-buffer
-    ([src/core/raster.c](src/core/raster.c)) draws a flat-shaded preview, optionally with wireframe, into an
+    ([src/core/raster.c](src/core/raster.c)) draws a solid/material preview (interpolated normals and UVs,
+    base-colour textures, GGX specular, environment ambient/reflection/background), optionally with
+    wireframe, into an
     RGBA image that goes through the same texture path as the render, so it also works with CUI's software
     renderer. It also writes an object ID buffer: a click selects the object under the mouse, a click on
     the background clears the selection. The selected object is tinted and outlined and gets a gizmo:
@@ -359,7 +364,7 @@ graphs, imported and transformed objects).
   "environment": [0, 0, 0],
   "environment_map": { "path": "sky.hdr", "intensity": 1, "rotation": 0 },
   "render": { "width": 512, "height": 512, "mode": "rgb", "integrator": "mlt", "spp": 128,
-    "max_depth": 10, "large_step_probability": 0.3, "bootstrap": 100000, "chains": 64, "seed": 1, "time_limit": 0 }
+    "max_depth": 10, "large_step_probability": 0.3, "sigma": 0.005, "bootstrap": 100000, "chains": 64, "seed": 1, "time_limit": 0 }
 }
 ```
 
@@ -389,14 +394,14 @@ float summation order (tested in process and across CLI runs, within 0.1%). It i
 | Field | Type |
 |---|---|
 | magic `NRCK` | 4 bytes |
-| version (1) | u32 |
+| version (2; version 1 checkpoints still load, with the film rescaled into the current splat units and sigma defaulted) | u32 |
 | scene hash: FNV-1a 64 over the transformed geometry, normals, UVs, materials, shader sources, textures, camera and environment | u64 |
 | width, height, mode, integrator, spp, max depth | 6 x i32 |
 | large step probability | f32 |
 | bootstrap paths, chain count | 2 x i32 |
-| seed | u64 |
+| seed; MLT sigma (v2) | u64; f32 |
 | normalisation constant `b` | f64 |
-| mutations or samples done; PT rows claimed; accepted; proposed | 4 x i64 |
+| mutations or samples done; PT rows claimed; accepted; proposed; large-step accepted/proposed; small-step accepted/proposed (v2) | 8 x i64 |
 | elapsed seconds | f64 |
 | channel count (3), then the film: width x height x 3 sums (all threads added) | u32, f32[] |
 | PT only: samples per pixel | f32[width x height] |
@@ -459,7 +464,8 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 - `edit`: transforms, duplicate, delete and their undo / redo; Euler and quaternion round trips.
 - `watch`: hot reload detection with an injected file system (polling interval, new mtime, new size,
   deleted and recreated files, each change reported once) and with real files; path helpers.
-- `raster`: the Edit mode rasterizer and its ID buffer (picking, hidden objects, near-plane clipping).
+- `raster`: the Edit mode rasterizer and its ID buffer (picking, hidden objects, near-plane clipping,
+  textured material preview shading, environment background).
 - `checkpoint`: N + checkpoint + M equals N + M (MLT and PT) within 0.1% while an independently seeded
   render differs by more than 1%; pausing repeatedly mid-render; a checkpoint taken mid-render resumes in
   another renderer; a changed scene and garbage files are refused.
@@ -477,9 +483,19 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 
 ## Roadmap
 
+The phased plan for a high-performance MLT renderer (RGB and spectral) with a realtime solid/material
+and progressive rendered viewport, based on LuisaRender's algorithms and the rendering literature, is in
+[docs/MLT-ROADMAP.md](docs/MLT-ROADMAP.md); [docs/LUISA.md](docs/LUISA.md) tracks the Luisa algorithm
+inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) is implemented;
+the next phases are:
+
+- **Realtime viewport depth**: shadow maps, ambient occlusion, screen-space reflections, temporal
+  antialiasing, light probes, and a GPU raster backend decision.
 - **Multiplexed MLT over bidirectional path tracing (MMLT/BDPT).** Not implemented yet. The lazy primary
   sample space sampler, the bootstrap and the splatting would carry over; BDPT itself (light subpaths,
   connection MIS) and per-strategy stream splitting are the missing parts.
+- **Manifold caustics** (MNEE, specular manifold sampling), **path guiding / ReSTIR preview /
+  gradient-domain** rendering, and **volumes**.
 - Mouse wheel zoom once CUI exposes scroll input to canvases.
 - More light types (directional, point/spot), and power-based selection between mesh lights and the
   environment instead of the current fixed probability. Further Luisa-inspired slices are tracked in

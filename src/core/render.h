@@ -20,6 +20,7 @@ typedef struct nora_settings {
     int threads;               /* 0 = all cores */
     int max_depth;             /* path vertices after the camera (default 10) */
     float p_large;             /* MLT large step probability (default 0.3) */
+    float sigma;               /* MLT small-step Gaussian sigma (default 0.005, LuisaRender's) */
     int bootstrap;             /* MLT bootstrap paths (default 100000) */
     int chains;                /* MLT Markov chains (default 64) */
     uint64_t seed;
@@ -36,6 +37,8 @@ typedef struct nora_render_stats {
     int64_t samples;           /* PT samples or MLT mutations done */
     int64_t target;            /* samples or mutations wanted */
     double acceptance;         /* MLT acceptance rate */
+    double acceptance_large;   /* MLT large-step acceptance rate */
+    double acceptance_small;   /* MLT small-step acceptance rate */
     double b;                  /* MLT normalisation (mean luminance) */
     int phase;                 /* 0 idle, 1 bootstrap, 2 rendering, 3 done, 4 paused */
 } nora_render_stats;
@@ -70,7 +73,7 @@ void nora_render_destroy(nora_render *r);
  * nora_render_resume (after nora_render_set_spp to render more). threads: worker
  * count for the resumed render (0 = all cores); the image settings come from the
  * checkpoint. */
-#define NORA_CHECKPOINT_VERSION 1
+#define NORA_CHECKPOINT_VERSION 2   /* v1 checkpoints still load (film rescaled, sigma defaulted) */
 int nora_render_save_checkpoint(nora_render *r, uint64_t scene_hash, const char *path, char *err, size_t errcap);
 nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene_hash, const char *path, int threads,
                                          char *err, size_t errcap);

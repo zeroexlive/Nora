@@ -1,6 +1,7 @@
-/* Nora - edit-mode viewport: a small software rasterizer (solid shading with a
- * z-buffer, optional wireframe, object ID buffer for picking). It never touches
- * the path tracer. MIT License. */
+/* Nora - edit-mode viewport: a small software rasterizer (solid/material
+ * preview shading with interpolated normals/UVs, textures, GGX specular and
+ * environment reflection/background, z-buffer, optional wireframe, object ID
+ * buffer for picking). It never touches the path tracer. MIT License. */
 #ifndef NORA_RASTER_H
 #define NORA_RASTER_H
 

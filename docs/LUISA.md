@@ -26,7 +26,7 @@ What LuisaRender implements, and where Nora stands:
 
 | Area | LuisaRender | Nora |
 |---|---|---|
-| Integrators | mega / wavefront path tracing, PSSMLT, photon mapping (`megapm`), gradient path tracing (`gpt`), volumetric path tracing (`mega_volume_path`, `mega_vpt`), direct, normal, AOV | PT with NEE + MIS, Kelemen PSSMLT. No BDPT/MMLT, photon mapping, GPT, volumes or AOVs yet |
+| Integrators | mega / wavefront path tracing, PSSMLT, photon mapping (`megapm`), gradient path tracing (`gpt`), volumetric path tracing (`mega_volume_path`, `mega_vpt`), direct, normal, AOV | PT with NEE + MIS, PSSMLT with LuisaRender-style Gaussian mutation and Kelemen MIS splat weights. No BDPT/MMLT, photon mapping, GPT, volumes or AOVs yet |
 | Samplers | independent, Sobol, padded Sobol, Z-Sobol, PMJ02BN, tile-shared | Independent (PCG32); MLT primary sample space |
 | Surfaces | matte, plastic, metal, glass, mirror, Disney, layered, mix, null | Lambert, conductor, dielectric, plastic (diffuse under GGX coat), OSL closures. No Disney/layered |
 | Media | homogeneous, vacuum, null; Henyey-Greenstein phase | None |
@@ -75,7 +75,13 @@ no directional/grouped environment or Nishita sky yet.
 
 ## Candidate next slices
 
-In rough order of value for Nora's current shape:
+The phased plan that now governs this work (high-performance MLT in RGB and
+spectral, realtime solid/material and progressive rendered viewport, paper
+references and per-phase gates) is [MLT-ROADMAP.md](MLT-ROADMAP.md). Phase 1
+of that plan adopted LuisaRender's PSSMLT Gaussian small-step mutation
+(`sigma * sqrt(n_small)`, default sigma 0.005) and Kelemen MIS splat weights,
+and upgraded the edit viewport to material preview shading. The remaining
+Luisa-inspired slices, in rough order of value for Nora's current shape:
 
 1. **Low-discrepancy sampler for PT** (Sobol / Z-Sobol / PMJ02BN): the preview
    and plain path tracer converge faster at low spp. Needs care with the

@@ -34,6 +34,7 @@ static void usage(void) {
         "  --width W --height H  image size (default 512 x 512)\n"
         "  --max-depth N         maximum path length (default 10)\n"
         "  --plarge P            MLT large step probability (default 0.3)\n"
+        "  --sigma S             MLT small-step Gaussian sigma (default 0.005)\n"
         "  --bootstrap N         MLT bootstrap paths (default 100000)\n"
         "  --chains N            MLT Markov chains (default 64)\n"
         "  --seed N              random seed\n"
@@ -104,7 +105,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_boot = 0, have_chains = 0, have_seed = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -146,6 +147,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--height")) { cli.height = atoi(NEXT()); have_h = 1; }
         else if (!strcmp(a, "--max-depth")) { cli.max_depth = atoi(NEXT()); have_depth = 1; }
         else if (!strcmp(a, "--plarge")) { cli.p_large = (float)atof(NEXT()); have_plarge = 1; }
+        else if (!strcmp(a, "--sigma")) { cli.sigma = (float)atof(NEXT()); have_sigma = 1; }
         else if (!strcmp(a, "--bootstrap")) { cli.bootstrap = atoi(NEXT()); have_boot = 1; }
         else if (!strcmp(a, "--chains")) { cli.chains = atoi(NEXT()); have_chains = 1; }
         else if (!strcmp(a, "--seed")) { cli.seed = (uint64_t)strtoull(NEXT(), NULL, 10); have_seed = 1; }
@@ -209,6 +211,7 @@ int main(int argc, char **argv) {
     if (have_int) st.integrator = cli.integrator;
     if (have_depth) st.max_depth = cli.max_depth;
     if (have_plarge) st.p_large = cli.p_large;
+    if (have_sigma) st.sigma = cli.sigma;
     if (have_boot) st.bootstrap = cli.bootstrap;
     if (have_chains) st.chains = cli.chains;
     if (have_seed) st.seed = cli.seed;
@@ -305,7 +308,10 @@ int main(int argc, char **argv) {
     nora_render_destroy(r);
     if (!quiet) {
         printf("nora: %.2f s, %lld %s", stats.elapsed, (long long)stats.samples, st.integrator == NORA_INT_MLT ? "mutations" : "samples");
-        if (st.integrator == NORA_INT_MLT) printf(", acceptance %.1f%%, b = %.5g", 100.0 * stats.acceptance, stats.b);
+        if (st.integrator == NORA_INT_MLT)
+            printf(", acceptance %.1f%% (large %.1f%%, small %.1f%%), b = %.5g, %.0f mutations/s",
+                   100.0 * stats.acceptance, 100.0 * stats.acceptance_large, 100.0 * stats.acceptance_small,
+                   stats.b, stats.elapsed > 0.0 ? (double)stats.samples / stats.elapsed : 0.0);
         printf("\n");
     }
     for (i = 0; i < nout; i++) {

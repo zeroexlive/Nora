@@ -1,0 +1,214 @@
+# High-performance MLT and realtime viewport roadmap
+
+Nora's target is a high-performance Metropolis light transport renderer that is
+equally correct in RGB and spectral mode, with a 3D viewport that has both a
+solid/material realtime preview (in the spirit of Blender Eevee's rasterized
+PBR viewport) and a progressive ray-traced preview (in the spirit of KeyShot's
+product-visualization workflow), converging to the same unbiased MLT result.
+
+The algorithm reference is [LuisaRender](https://github.com/LuisaGroup/LuisaRender)
+on [LuisaCompute](https://github.com/LuisaGroup/LuisaCompute) (see
+[LUISA.md](LUISA.md)): LuisaCompute is the stream-architecture framework,
+LuisaRender is where the Monte Carlo algorithms live. Nora ports algorithms in
+its own dependency-free C99 code; it does not copy Luisa code or take a Luisa
+dependency. Scientific papers are the other reference, and each phase below
+names the ones it is based on.
+
+## Principles
+
+- **Correctness before speed.** Every estimator change must agree with the
+  existing path tracer / MLT on a shared scene, in both RGB and spectral mode,
+  before any performance claim. Pdfs integrate to one; sampling distributions
+  match their pdfs.
+- **Equal time, not equal samples.** Phases are judged by RMSE against a
+  converged reference at equal wall-clock time, plus mutations/s and acceptance
+  statistics. A faster mutation that explores worse is not a win.
+- **RGB / spectral parity.** A feature is not done until it works in both
+  modes. Spectral mode is hero-wavelength (Wilkie et al. 2014) with
+  Jakob-Hanika uplift; wavelength is a primary-sample dimension in MLT, and
+  dispersive interfaces collapse the path onto the hero wavelength.
+- **Two viewport tiers, one scene.** Solid/material preview is rasterized and
+  approximate; rendered preview is progressive path tracing / MLT and exact.
+  They share materials, environment and camera, so what you preview is what
+  converges.
+- **No silent bias.** Biased realtime techniques (temporal reuse, denoising,
+  screen-space effects) live in the preview tier and are labelled as such; the
+  final MLT render stays unbiased.
+
+## Where Nora stands
+
+- Integrator: Kelemen-style primary sample space MLT (PSSMLT) over a
+  unidirectional path tracer with next event estimation and MIS; plain PT as
+  preview/fallback. No BDPT, manifold, guiding, volumes or AOVs yet.
+- Colour: RGB and hero-wavelength spectral, including dispersion.
+- Environment: constant colour plus importance-sampled equirectangular map
+  (LuisaRender-style alias tables, slice 1 in [LUISA.md](LUISA.md)).
+- Viewport: software rasterizer with flat per-triangle shading, z-buffer,
+  wireframe, selection highlight and ID picking; progressive PT/MLT render
+  mode. No interpolated normals/UVs, textures, shadows or screen-space
+  effects in solid mode yet.
+- Baseline measured 2026-12-04 on this VM (2 threads, Cornell glass,
+  128x128, 32 mutations/pixel, 20k bootstrap): RGB 1.98 s at 65.6%
+  acceptance, spectral 2.47 s at 64.2% acceptance. These numbers are for
+  relative comparison on the same machine, not absolute claims.
+
+## Phases
+
+### Phase 0 - Measurement and correctness harness
+
+Benchmark scenes that isolate each transport difficulty (diffuse Cornell,
+glass/caustics, glossy interreflection, environment-lit, dispersive prism,
+many lights, textured/normal-mapped), converged references from high-sample
+PT, and reporting of equal-time RMSE, mutations/s, large/small-step
+acceptance, and viewport frame time. Deterministic seeds; smoke versions in
+CI. Nothing else in this roadmap can be judged without this.
+
+Gate: every later phase reports before/after on the same scenes and machine.
+
+### Phase 1 - MLT core efficiency and material viewport (started)
+
+LuisaRender's PSSMLT differs from Nora's original Kelemen sampler in two ways
+that transfer directly to CPU:
+
+- **Gaussian small-step mutation**: one normal sample per coordinate with
+  effective sigma `sigma * sqrt(n_small)` for a coordinate untouched for
+  `n_small` iterations (LuisaRender default `sigma = 0.005`), instead of
+  replaying up to 32 exponential perturbations. Cheaper per mutation and
+  stale coordinates relax toward uniform instead of staying concentrated.
+- **Kelemen MIS splat weights** (Kelemen & Szirmay-Kalos 2001, as used by
+  LuisaRender): proposed/current contributions are weighted by
+  `(a + large) / (I/b + p_large)` and `(1 - a) / (I_old/b + p_large)`
+  instead of `a/I` and `(1-a)/I_old`, which reduces the variance large steps
+  inject into dark pixels.
+
+Plus the plumbing to tune it: `sigma` in settings, scene files, CLI
+(`--sigma`), GUI and checkpoints (checkpoint v2; v1 checkpoints still load,
+with their film rescaled into the new splat units), and large/small-step
+acceptance statistics in the CLI and stats API.
+
+Viewport, first step toward an Eevee-style material preview: per-pixel
+interpolated normals and UVs (perspective-correct), base-colour textures,
+GGX specular with Schlick Fresnel from a key light, environment ambient and
+reflection from the constant colour / environment map, and the environment
+as the viewport background. Picking, depth, wireframe and selection behaviour
+are unchanged.
+
+Gate: PT/MLT agreement in RGB and spectral, checkpoint resume exactness,
+raster picking/depth tests, equal-time comparison on the Phase 0 scenes.
+
+### Phase 2 - Realtime viewport depth
+
+Shadow maps for the key light and emissive-area approximations, GTAO-style
+ambient occlusion, screen-space reflections/refraction with environment
+fallback, temporal antialiasing, bloom and tone mapping shared with the
+render output, and light probes for indirect diffuse. In parallel, decide
+the GPU path: CUI already presents through OpenGL where available, so a
+raster PBR backend can sit behind the same viewport API with the software
+rasterizer as fallback. Target: 60 fps solid/material preview at 1080p on a
+discrete GPU; the software path keeps a documented frame budget instead of
+pretending to be realtime at any scene size.
+
+Gate: viewport frame-time report on the benchmark scenes; material preview
+matches final-render colours for diffuse/conductor/dielectric test spheres
+within a stated tolerance.
+
+### Phase 3 - BDPT and multiplexed MLT
+
+The largest algorithmic step. Bidirectional path tracing with light subpaths
+and all connection strategies, then multiplexed MLT over it (Hachisuka,
+Kaplanyan & Dachsbacher 2014): the connection strategy becomes part of the
+Markov chain state, chains run at fixed path depth, and MIS weights guide
+which technique each chain explores. This is what makes glossy/caustic
+transport converge where PSSMLT over unidirectional PT stalls. Spectral mode
+needs wavelength-aware pdfs for every strategy, including the environment
+and emissive-triangle selection probabilities (which also become power-based
+here, replacing the fixed 0.25 environment probability).
+
+Gate: equal-time RMSE vs Phase 1 PSSMLT on glossy and caustic scenes, RGB and
+spectral; BDPT alone agrees with PT on diffuse scenes.
+
+### Phase 4 - Manifold caustics and dispersion
+
+Manifold next event estimation (Hanika, Droske & Fascione 2015) for caustics
+through one specular interface, then specular manifold sampling (Zeltner,
+Georgiev & Jakob 2020) for unbiased high-frequency caustics and glints,
+including SDS paths. Manifold exploration mutations (Jakob & Marschner 2012)
+as an MLT proposal. Spectral mode is where this pays off most: the manifold
+constraint is wavelength-dependent through the IOR, so dispersive caustics
+need the hero-wavelength treatment carried through the Newton solve.
+
+Gate: caustic/prism reference scenes; SMS biased variant labelled and off by
+default in final renders.
+
+### Phase 5 - Guiding, resampling and gradient domain
+
+Practical path guiding (Muller, Gross & Novak 2017, SD-tree) to learn
+incident-radiance distributions for PT and for MLT bootstrap proposals.
+ReSTIR PT / GRIS (Lin et al. 2022) for the realtime rendered preview tier
+only, where temporal reuse bias is acceptable and labelled. Gradient-domain
+rendering (Lehtinen et al. 2013; Manzi et al. 2014; Kettunen et al. 2015)
+with screened Poisson reconstruction as an optional final-render mode.
+
+Gate: each technique must beat its Phase 3/4 baseline at equal time on the
+scenes it claims to help, and not regress the others beyond noise.
+
+### Phase 6 - Volumes, materials and spectral completeness
+
+Homogeneous then heterogeneous participating media with Henyey-Greenstein
+phase sampling and spectral tracking (Kutz et al. 2017), following
+LuisaRender's volumetric path tracers. Disney/layered surface, thin-film
+interference, measured spectral data import, directional/grouped
+environments and a Nishita sky, texture MIP/anisotropic filtering and normal
+maps, and AOVs (albedo/normal/depth/direct) to feed an optional denoiser.
+
+Gate: volume reference scenes in RGB and spectral; material furnace tests.
+
+### Phase 7 - Performance architecture
+
+CPU wavefront batching with structure-of-arrays path state (the CPU analogue
+of LuisaRender's stream scheduling), BVH improvements (two-level instancing,
+better SAH, packet traversal), cache-friendly film splatting, and thread
+scaling measurements. Then the GPU decision from Phase 2 revisited for the
+integrator: a LuisaCompute-style stream backend, Vulkan compute, or staying
+CPU-only with the numbers to justify it. The KeyShot-style rendered preview
+(progressive MLT/PT, adaptive resolution, denoised while interacting, exact
+when still) is finished here on top of whichever backend wins.
+
+Gate: mutations/s and equal-time RMSE reported per backend; no backend ships
+with different estimator semantics from the CPU reference.
+
+### Phase 8 - Hardening and release
+
+Reference-image regression suite, fuzzing of scene/shader parsers, sanitizer
+CI, example scenes for each phase's feature, and documentation of every
+biased preview option. Versioned scene/checkpoint format changes with
+migration, as in Phase 1.
+
+## References
+
+- Veach & Guibas, *Metropolis Light Transport*, SIGGRAPH 1997.
+- Kelemen & Szirmay-Kalos, PSSMLT MIS splat weights, 2001 (as cited by
+  LuisaRender); Kelemen et al., *A Simple and Robust Mutation Strategy for
+  the Metropolis Light Transport Algorithm*, 2002.
+- Jakob & Marschner, *Manifold Exploration*, SIGGRAPH 2012.
+- Lehtinen et al., *Gradient-Domain Metropolis Light Transport*, SIGGRAPH
+  2013; Manzi et al., *Improved Sampling for Gradient-Domain Metropolis Light
+  Transport*, SIGGRAPH 2014; Kettunen et al., *Gradient-Domain Path Tracing*,
+  SIGGRAPH 2015.
+- Hachisuka, Kaplanyan & Dachsbacher, *Multiplexed Metropolis Light
+  Transport*, SIGGRAPH 2014.
+- Wilkie et al., *Hero Wavelength Spectral Sampling*, EGSR 2014.
+- Hanika, Droske & Fascione, *Manifold Next Event Estimation*, EGSR 2015.
+- Muller, Gross & Novak, *Practical Path Guiding for Efficient
+  Light-Transport Simulation*, EGSR 2017.
+- Kutz et al., *Spectral and Decomposition Tracking for Rendering
+  Heterogeneous Volumes*, SIGGRAPH 2017.
+- Jakob & Hanika, *A Low-Dimensional Function Space for Efficient Spectral
+  Upsampling*, 2019.
+- Zeltner, Georgiev & Jakob, *Specular Manifold Sampling for Rendering
+  High-Frequency Caustics and Glints*, SIGGRAPH 2020.
+- Lin et al., *Generalized Resampled Importance Sampling: Foundations of
+  ReSTIR*, SIGGRAPH 2022.
+- Zheng et al., *LuisaRender: A High-Performance Rendering Framework with
+  Layered and Unified Interfaces on Stream Architectures*, SIGGRAPH Asia
+  2022.
