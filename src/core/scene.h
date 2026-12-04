@@ -115,7 +115,8 @@ typedef struct nora_bvh_node {
     int count;                 /* 0 for inner nodes */
 } nora_bvh_node;
 
-typedef struct nora_tri_accel { v3 p0, e1, e2; } nora_tri_accel;
+/* SoA triangle acceleration data: 9 component arrays in leaf order */
+typedef struct nora_tri_accel { float *c[9]; } nora_tri_accel;
 
 typedef struct nora_scene {
     v3 *pos; int npos, cap_pos;
@@ -144,7 +145,7 @@ typedef struct nora_scene {
     /* built by nora_scene_build */
     nora_bvh_node *nodes; int nnodes;
     int *prim_idx;                       /* triangle order in leaves */
-    nora_tri_accel *accel;               /* per-triangle in leaf order */
+    nora_tri_accel accel;                /* SoA per-triangle in leaf order */
     v3 bmin, bmax;
     int *light_tris; int nlights;
     float *light_cdf;                    /* nlights + 1 */

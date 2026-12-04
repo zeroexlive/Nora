@@ -41,7 +41,7 @@ nora_scene *nora_scene_create(void) {
 static void free_built(nora_scene *s) {
     free(s->nodes); s->nodes = NULL; s->nnodes = 0;
     free(s->prim_idx); s->prim_idx = NULL;
-    free(s->accel); s->accel = NULL;
+    { int k; for (k = 0; k < 9; k++) { free(s->accel.c[k]); s->accel.c[k] = NULL; } }
     free(s->light_tris); s->light_tris = NULL; s->nlights = 0;
     free(s->light_cdf); s->light_cdf = NULL;
     free(s->tri_light_prob); s->tri_light_prob = NULL;
@@ -760,14 +760,21 @@ static int build_bvh(nora_scene *s) {
     s->nodes = b.nodes;
     s->nnodes = b.nnodes;
     s->prim_idx = b.idx;
-    s->accel = (nora_tri_accel *)malloc(sizeof(nora_tri_accel) * (size_t)nlive);
-    if (!s->accel) { free(b.prims); return -1; }
+    {
+        int k;
+        for (k = 0; k < 9; k++) {
+            s->accel.c[k] = (float *)malloc(sizeof(float) * (size_t)nlive);
+            if (!s->accel.c[k]) { free(b.prims); return -1; }
+        }
+    }
     for (i = 0; i < nlive; i++) {
         const nora_tri *t = &s->tris[b.idx[i]];
         v3 p0 = s->pos[t->v[0]];
-        s->accel[i].p0 = p0;
-        s->accel[i].e1 = v3_sub(s->pos[t->v[1]], p0);
-        s->accel[i].e2 = v3_sub(s->pos[t->v[2]], p0);
+        v3 e1 = v3_sub(s->pos[t->v[1]], p0);
+        v3 e2 = v3_sub(s->pos[t->v[2]], p0);
+        s->accel.c[0][i] = p0.x; s->accel.c[1][i] = p0.y; s->accel.c[2][i] = p0.z;
+        s->accel.c[3][i] = e1.x; s->accel.c[4][i] = e1.y; s->accel.c[5][i] = e1.z;
+        s->accel.c[6][i] = e2.x; s->accel.c[7][i] = e2.y; s->accel.c[8][i] = e2.z;
     }
     free(b.prims);
     return 0;
@@ -892,19 +899,21 @@ NORA_INLINE int ray_box(const float bmin[3], const float bmax[3], const float o[
     return 1;
 }
 
-NORA_INLINE int tri_hit(const nora_tri_accel *t, const ray3 *r, float tmax, float *tt, float *b1, float *b2) {
-    v3 pv = v3_cross(r->d, t->e2);
-    float det = v3_dot(t->e1, pv), inv, u, v, d;
+NORA_INLINE int tri_hit(const nora_tri_accel *t, int i, const ray3 *r, float tmax, float *tt, float *b1, float *b2) {
+    v3 e1 = v3_make(t->c[3][i], t->c[4][i], t->c[5][i]);
+    v3 e2 = v3_make(t->c[6][i], t->c[7][i], t->c[8][i]);
+    v3 pv = v3_cross(r->d, e2);
+    float det = v3_dot(e1, pv), inv, u, v, d;
     v3 tv, qv;
     if (det > -1e-12f && det < 1e-12f) return 0;
     inv = 1.0f / det;
-    tv = v3_sub(r->o, t->p0);
+    tv = v3_make(r->o.x - t->c[0][i], r->o.y - t->c[1][i], r->o.z - t->c[2][i]);
     u = v3_dot(tv, pv) * inv;
     if (u < 0.0f || u > 1.0f) return 0;
-    qv = v3_cross(tv, t->e1);
+    qv = v3_cross(tv, e1);
     v = v3_dot(r->d, qv) * inv;
     if (v < 0.0f || u + v > 1.0f) return 0;
-    d = v3_dot(t->e2, qv) * inv;
+    d = v3_dot(e2, qv) * inv;
     if (d <= r->tmin || d >= tmax) return 0;
     *tt = d; *b1 = u; *b2 = v;
     return 1;
@@ -925,7 +934,7 @@ static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) 
             int i;
             for (i = n->left_or_first; i < n->left_or_first + n->count; i++) {
                 float t, b1, b2;
-                if (tri_hit(&s->accel[i], r, tmax, &t, &b1, &b2)) {
+                if (tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2)) {
                     found = 1;
                     if (any) return 1;
                     tmax = t;
