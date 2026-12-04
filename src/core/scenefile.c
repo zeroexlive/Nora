@@ -371,7 +371,8 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             st->width = (int)js_num(js_get(rnd, "width"), st->width);
             st->height = (int)js_num(js_get(rnd, "height"), st->height);
             st->mode = !strcmp(mode, "spectral") ? NORA_MODE_SPECTRAL : NORA_MODE_RGB;
-            st->integrator = !strcmp(in, "pt") ? NORA_INT_PT : NORA_INT_MLT;
+            st->integrator = !strcmp(in, "pt") ? NORA_INT_PT : !strcmp(in, "bdpt") ? NORA_INT_BDPT
+                             : !strcmp(in, "mmlt") ? NORA_INT_MMLT : NORA_INT_MLT;
             st->spp = (int)js_num(js_get(rnd, "spp"), st->spp);
             st->max_depth = (int)js_num(js_get(rnd, "max_depth"), st->max_depth);
             st->p_large = rf(rnd, "large_step_probability", st->p_large);

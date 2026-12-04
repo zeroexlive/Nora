@@ -46,6 +46,13 @@ file carries the render settings).
     Kelemen & Szirmay-Kalos MIS weights, and large/small-step acceptance is reported separately.
 - A plain progressive path tracer (`--integrator pt`). It is also the GUI's fast preview while the camera
   moves.
+- Bidirectional path tracing (`--integrator bdpt`): camera and light subpaths with all connection
+  strategies and balance-heuristic MIS weights from a pdf-ratio walk, including direct light view
+  (s=1,t=1) and light-subpath-to-camera splats (t=1) for caustic paths. Environment starts feed the
+  s=0/s=1 strategies; mesh-light vs environment selection is power-based. Depth is capped at 16.
+- Multiplexed MLT (`--integrator mmlt`, Hachisuka et al. 2014): the BDPT connection strategy is a
+  primary-sample coordinate with a short-path prior, so PSSMLT chains explore techniques as well as
+  paths; subpaths are generated only as long as the chosen strategy needs.
 - Threads: pthreads on POSIX, Win32 threads on Windows, through a small shim (`src/core/nthread.c`).
 
 **Colour**
@@ -458,6 +465,7 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 - `graph`: every node type compiles, JSON round trip, cycles.
 - `render`:
   - MLT agrees with the path tracer within 8%, and spectral with RGB within 5%.
+  - BDPT (RGB and spectral) agrees with PT within 5%, MMLT within 10%, on the diffuse Cornell box.
   - Determinism, the async API, EXR/PFM/PNG writing.
 - `env`: environment map radiance, rotation, sampling and pdf (integrates to one over the sphere, samples
   land in the bright texel of a one-texel map); a uniform map renders like the same constant environment
@@ -494,15 +502,12 @@ and progressive rendered viewport, based on LuisaRender's algorithms and the ren
 [docs/MLT-ROADMAP.md](docs/MLT-ROADMAP.md); [docs/LUISA.md](docs/LUISA.md) tracks the Luisa algorithm
 inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) and Phase 2
 (realtime viewport depth: shadow map, AO, SSR, bloom, TAA; software frame budget documented in the
-roadmap) are implemented; the next phases are:
-- **Multiplexed MLT over bidirectional path tracing (MMLT/BDPT).** Not implemented yet. The lazy primary
-  sample space sampler, the bootstrap and the splatting would carry over; BDPT itself (light subpaths,
-  connection MIS) and per-strategy stream splitting are the missing parts.
+roadmap) and Phase 3 (BDPT + multiplexed MLT, power-based environment selection) are implemented;
+the next phases are:
 - **Manifold caustics** (MNEE, specular manifold sampling), **path guiding / ReSTIR preview /
   gradient-domain** rendering, and **volumes**.
 - Mouse wheel zoom once CUI exposes scroll input to canvases.
-- More light types (directional, point/spot), and power-based selection between mesh lights and the
-  environment instead of the current fixed probability. Further Luisa-inspired slices are tracked in
+- More light types (directional, point/spot). Further Luisa-inspired slices are tracked in
   [docs/LUISA.md](docs/LUISA.md).
 - OSL: arrays, matrices, `getattribute`, derivatives.
 - Texture filtering (MIP maps), normal maps.

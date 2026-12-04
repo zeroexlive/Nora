@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 typedef enum nora_mode { NORA_MODE_RGB = 0, NORA_MODE_SPECTRAL = 1 } nora_mode;
-typedef enum nora_integrator { NORA_INT_MLT = 0, NORA_INT_PT = 1 } nora_integrator;
+typedef enum nora_integrator { NORA_INT_MLT = 0, NORA_INT_PT = 1, NORA_INT_BDPT = 2, NORA_INT_MMLT = 3 } nora_integrator;
 
 typedef struct nora_settings {
     int width, height;

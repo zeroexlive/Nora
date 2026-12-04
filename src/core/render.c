@@ -48,8 +48,12 @@ void nora_settings_default(nora_settings *s) {
     s->chains = 64;
     s->seed = 1;
 }
+static int integrator_is_mlt(nora_integrator i);
+static int integrator_is_ptlike(nora_integrator i);
 const char *nora_mode_name(nora_mode m) { return m == NORA_MODE_SPECTRAL ? "spectral" : "rgb"; }
-const char *nora_integrator_name(nora_integrator i) { return i == NORA_INT_PT ? "pt" : "mlt"; }
+const char *nora_integrator_name(nora_integrator i) {
+    return i == NORA_INT_PT ? "pt" : i == NORA_INT_BDPT ? "bdpt" : i == NORA_INT_MMLT ? "mmlt" : "mlt";
+}
 
 /* ------------------------------------------------------------- camera */
 
@@ -377,6 +381,595 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
     return L;
 }
 
+
+/* ------------------------------------------------- BDPT and multiplexed MLT
+ *
+ * Phase 3 of docs/MLT-ROADMAP.md. One estimator serves both integrators:
+ * generate a camera subpath and a light subpath (area-light start, or an
+ * environment start that only feeds the s=0/s=1 strategies), then evaluate
+ * connection strategies (s light vertices, t camera vertices) with
+ * balance-heuristic MIS weights from a pdf-ratio walk over the full path
+ * (Veach 1997; Hachisuka et al. 2014 for the multiplexed variant).
+ *
+ * BDPT sums every strategy per sample. MMLT picks one strategy from a
+ * primary-sample coordinate, so the connection technique is part of the
+ * Markov chain state and PSSMLT explores techniques as well as paths.
+ * Delta vertices cannot be connection endpoints (their eval is zero) and
+ * stop the MIS walk, as in pbrt; caustic paths enter through t=1 (light
+ * subpath connected straight to the camera) and s>=2 connections. No
+ * Russian roulette in subpaths: fixed depth keeps technique pdfs exact.
+ * Depth is capped at 16 for BDPT/MMLT vertex storage. */
+
+#define BDPT_MAX_DEPTH 16
+#define BDPT_MAX_VERTS (BDPT_MAX_DEPTH + 2)
+
+typedef struct bvert {
+    v3 p, ng;
+    nora_isect it;
+    nora_bsdf bsdf;
+    sp4 beta;               /* throughput arriving at this vertex */
+    sp4 Le;                 /* emission toward the previous generated vertex */
+    float pdf_to_prev;      /* area density of prev generated vertex given this */
+    float pdf_to_next;      /* area density of next generated vertex given this */
+    int delta;              /* direction sampled at this vertex was delta */
+    int tri;                /* light triangle for lig[0], -2 for camera, else -1 */
+    float b1, b2;
+    v3 sampled_wi;
+} bvert;
+
+typedef struct bdpt_path {
+    bvert cam[BDPT_MAX_VERTS];
+    bvert lig[BDPT_MAX_VERTS];
+    int ncam, nlig;         /* cam[0] is the camera, lig[0] the light point */
+    int lig_hits, cam_hits; /* subpath length limits (MMLT strategy) */
+    int depth;
+    float pdf_pos;          /* area density of the light point (incl. family prob) */
+    int env_family;         /* light start chose the environment */
+    v3 env_dir;
+    sp4 env_Le;
+    int env_hit;            /* camera ray escaped to the environment */
+    sp4 env_beta;
+    v3 env_hit_dir;
+    float env_prev_pdf;
+    int env_specular;
+    int env_t;              /* camera vertices in the escaping path */
+    float film_area;        /* sensor area at focal distance 1 */
+    float th, aspect;
+    v3 cam_pos, cam_fwd, cam_right, cam_up;
+    float px, py;
+} bdpt_path;
+
+/* pdf_to_prev for vertices 1..n-1: density of the previous generated vertex
+ * given this one, BSDF evaluated with wo toward the next generated vertex
+ * (or the sampled direction at the end of the subpath). */
+static void bdpt_fill_reverse(tctx *tc, bvert *v, int n, const swl *w, v3 cam_fwd) {
+    int i;
+    for (i = 1; i < n; i++) {
+        v3 to_prev = v3_sub(v[i - 1].p, v[i].p);
+        float dist = v3_len(to_prev), pdf = 0.0f, cos_prev;
+        v3 wo, wi;
+        nora_bsdf b;
+        if (dist <= 0.0f) { v[i].pdf_to_prev = 0.0f; continue; }
+        wi = v3_scale(to_prev, 1.0f / dist);
+        wo = (i + 1 < n) ? v3_norm(v3_sub(v[i + 1].p, v[i].p)) : v[i].sampled_wi;
+        nora_shade(tc->s, tc->osl, &v[i].it, wo, w, &b);
+        (void)nora_bsdf_eval(&b, wo, wi, &pdf);
+        cos_prev = (v[i - 1].tri == -2) ? fabsf(v3_dot(wi, cam_fwd))
+                                        : fabsf(v3_dot(v[i - 1].ng, wi));
+        v[i].pdf_to_prev = pdf * cos_prev / (dist * dist);
+    }
+}
+
+static int bdpt_visible(tctx *tc, v3 a, v3 nga, v3 b, v3 ngb) {
+    v3 d = v3_sub(b, a);
+    float dist = v3_len(d);
+    ray3 sr;
+    if (dist <= 0.0f) return 0;
+    sr.d = v3_scale(d, 1.0f / dist);
+    sr.o = offset_origin(a, nga, sr.d, tc->eps);
+    sr.tmin = 0.0f;
+    sr.tmax = dist * (1.0f - 1e-4f) - tc->eps;
+    (void)ngb;
+    return sr.tmax <= 0.0f || !nora_occluded(tc->s, &sr);
+}
+
+static void bdpt_generate(tctx *tc, smp *sm, swl *w, bdpt_path *bp, int *strat_s, int *strat_t,
+                          float *strat_prob, int single) {
+    const nora_scene *s = tc->s;
+    const nora_settings *st = tc->st;
+    float u0 = smp_next(sm), u1 = smp_next(sm), lu = smp_next(sm), lv = smp_next(sm);
+    float ul = smp_next(sm), ustrat = smp_next(sm);
+    float uchoice = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
+    float ud0 = smp_next(sm), ud1 = smp_next(sm);
+    ray3 ray;
+    int i, D;
+    memset(bp, 0, sizeof *bp);
+    D = st->max_depth < BDPT_MAX_DEPTH ? st->max_depth : BDPT_MAX_DEPTH;
+    if (D < 1) D = 1;
+    bp->depth = D;
+    bp->px = sm->fixed_film ? sm->fx : u0 * (float)st->width;
+    bp->py = sm->fixed_film ? sm->fy : u1 * (float)st->height;
+    if (st->mode == NORA_MODE_SPECTRAL) swl_sample(w, ul);
+    else swl_init_rgb(w);
+    /* Multiplexed strategy from one primary coordinate, with a fixed
+     * short-path prior: technique (s,t) is chosen with probability
+     * proportional to 0.55^(s+t), so chains spend their mutations on the
+     * techniques that carry most energy instead of uniform over all 78. */
+    {
+        int ss, tt;
+        double total = 0.0, acc = 0.0, pick;
+        *strat_s = 0; *strat_t = 1; *strat_prob = 1.0f;
+        for (ss = 0; ss <= D + 1; ss++)
+            for (tt = 1; tt <= D + 2 - ss; tt++) {
+                double wgt = 1.0;
+                int k;
+                for (k = 0; k < ss + tt; k++) wgt *= 0.55;
+                total += wgt;
+            }
+        pick = (double)ustrat * total;
+        for (ss = 0; ss <= D + 1; ss++)
+            for (tt = 1; tt <= D + 2 - ss; tt++) {
+                double wgt = 1.0;
+                int k;
+                for (k = 0; k < ss + tt; k++) wgt *= 0.55;
+                acc += wgt;
+                if (pick < acc) {
+                    *strat_s = ss; *strat_t = tt;
+                    *strat_prob = (float)(wgt / total);
+                    ss = D + 2;
+                    break;
+                }
+            }
+    }
+    /* MMLT only needs subpaths as long as its strategy */
+    bp->lig_hits = single ? (*strat_s > 0 ? *strat_s - 1 : 0) : D;
+    bp->cam_hits = single ? *strat_t - 1 : D;
+    bp->th = tanf(0.5f * s->cam.vfov_deg * NORA_PI / 180.0f);
+    bp->aspect = (float)st->width / (float)st->height;
+    bp->film_area = (2.0f * bp->th * bp->aspect) * (2.0f * bp->th);
+    bp->cam_pos = s->cam.pos;
+    bp->cam_fwd = v3_norm(v3_sub(s->cam.target, s->cam.pos));
+    bp->cam_right = v3_norm(v3_cross(bp->cam_fwd, s->cam.up));
+    bp->cam_up = v3_cross(bp->cam_right, bp->cam_fwd);
+
+    /* ---- light subpath ---- */
+    bp->env_family = (s->env_prob > 0.0f && uchoice < s->env_prob);
+    if (bp->env_family) {
+        float pdf_env = 0.0f;
+        if (nora_scene_sample_env(s, ua, ub, &bp->env_dir, &pdf_env))
+            bp->env_Le = env_radiance(s, bp->env_dir, w);
+    } else if (s->nlights > 0) {
+        float uu = s->env_prob > 0.0f ? (uchoice - s->env_prob) / (1.0f - s->env_prob) : uchoice;
+        int lo = 0, hi = s->nlights - 1, tri;
+        float su, area;
+        const nora_tri *t;
+        v3 p0, p1, p2;
+        nora_isect lit;
+        bvert *v0;
+        frame3 fr;
+        v3 dir_local, dir;
+        float cos_l;
+        sp4 beta;
+        if (uu < 0.0f) uu = 0.0f;
+        if (uu >= 1.0f) uu = 0.999999f;
+        while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= uu) lo = mid + 1; else hi = mid; }
+        tri = s->light_tris[lo];
+        t = &s->tris[tri];
+        p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
+        su = sqrtf(ua);
+        v0 = &bp->lig[0];
+        v0->b1 = su * (1.0f - ub);
+        v0->b2 = su * ub;
+        v0->p = v3_add(v3_add(v3_scale(p0, 1.0f - v0->b1 - v0->b2), v3_scale(p1, v0->b1)),
+                       v3_scale(p2, v0->b2));
+        v0->tri = tri;
+        area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+        bp->pdf_pos = area > 0.0f ? s->tri_light_prob[tri] / area : 0.0f;
+        (void)light_emission(tc, tri, v0->b1, v0->b2, v3_make(0, 0, 1), w, &lit);
+        v0->it = lit;
+        v0->p = lit.p;
+        v0->ng = lit.ng;
+        bp->nlig = 1;
+        /* cosine-weighted emission direction */
+        fr = frame_from(v0->ng);
+        {
+            float r = sqrtf(ud0), phi = 2.0f * NORA_PI * ud1;
+            dir_local = v3_make(r * cosf(phi), r * sinf(phi), sqrtf(fmaxf(0.0f, 1.0f - ud0)));
+        }
+        dir = frame_to_world(&fr, dir_local);
+        cos_l = dir_local.z;
+        v0->sampled_wi = dir;
+        if (bp->pdf_pos > 0.0f && cos_l > 0.0f) {
+            sp4 Le = light_emission(tc, tri, v0->b1, v0->b2, v3_neg(dir), w, &lit);
+            beta = sp_scale(Le, NORA_PI / bp->pdf_pos);   /* Le/pdf_pos * cos/pdf_dir */
+            ray.o = offset_origin(v0->p, v0->ng, dir, tc->eps);
+            ray.d = dir; ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+            for (i = 1; i <= bp->lig_hits; i++) {
+                nora_hit hit;
+                bvert *v;
+                v3 wo;
+                float a0, a1, a2, a3;
+                nora_bsdf_sample bs;
+                if (!nora_intersect(s, &ray, &hit)) break;
+                v = &bp->lig[bp->nlig];
+                memset(v, 0, sizeof *v);
+                v->tri = -1;
+                nora_isect_fill(s, &ray, &hit, &v->it);
+                v->p = v->it.p;
+                v->ng = v->it.ng;
+                wo = v3_neg(ray.d);
+                nora_shade(s, tc->osl, &v->it, wo, w, &v->bsdf);
+                v->beta = beta;
+                v->Le = v->bsdf.Le;
+                if (v->bsdf.dispersive) swl_terminate_secondary(w, &v->beta);
+                bp->nlig++;
+                v->sampled_wi = wo;
+                a0 = smp_next(sm); a1 = smp_next(sm); a2 = smp_next(sm); a3 = smp_next(sm);
+                if (v->bsdf.n == 0 || !nora_bsdf_sample_dir(&v->bsdf, wo, a0, a1, a2, a3, &bs)) break;
+                if (i >= bp->lig_hits) { v->sampled_wi = bs.wi; v->delta = bs.delta; break; }
+                v->delta = bs.delta;
+                v->sampled_wi = bs.wi;
+                beta = sp_mul(v->beta, bs.weight);
+                if (sp_is_black(beta) || sp_has_nan(beta)) break;
+                ray.o = offset_origin(v->p, v->ng, bs.wi, tc->eps);
+                ray.d = bs.wi; ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+                /* stash sampled pdf in pdf_to_next until the next hit is known */
+                v->pdf_to_next = bs.delta ? 0.0f : bs.pdf;
+            }
+            /* convert stashed solid-angle pdfs to area densities */
+            for (i = 0; i + 1 < bp->nlig; i++) {
+                bvert *v = &bp->lig[i], *nv = &bp->lig[i + 1];
+                v3 d = v3_sub(nv->p, v->p);
+                float dist2 = v3_dot(d, d);
+                float pdf_solid = (i == 0) ? cos_l * NORA_INV_PI : v->pdf_to_next;
+                v->pdf_to_next = dist2 > 0.0f
+                    ? pdf_solid * fabsf(v3_dot(nv->ng, v3_scale(d, 1.0f / sqrtf(dist2)))) / dist2
+                    : 0.0f;
+            }
+            if (bp->nlig > 0) bp->lig[bp->nlig - 1].pdf_to_next = 0.0f;
+            bdpt_fill_reverse(tc, bp->lig, bp->nlig, w, bp->cam_fwd);
+        }
+    }
+
+    /* ---- camera subpath ---- */
+    ray = nora_camera_ray(&s->cam, st->width, st->height, bp->px, bp->py, lu, lv);
+    {
+        bvert *c0 = &bp->cam[0];
+        sp4 beta = sp_const(1);
+        float prev_pdf = 0.0f;
+        int specular = 1;
+        memset(c0, 0, sizeof *c0);
+        c0->p = ray.o;
+        c0->ng = v3_neg(bp->cam_fwd);
+        c0->beta = sp_const(1);
+        c0->tri = -2;
+        bp->ncam = 1;
+        for (i = 0; i <= bp->cam_hits; i++) {
+            nora_hit hit;
+            bvert *v;
+            v3 wo;
+            float a0, a1, a2, a3;
+            nora_bsdf_sample bs;
+            if (!nora_intersect(s, &ray, &hit)) {
+                if (nora_scene_has_env(s) && bp->ncam - 1 <= bp->cam_hits) {
+                    bp->env_hit = 1;
+                    bp->env_beta = beta;
+                    bp->env_hit_dir = ray.d;
+                    bp->env_prev_pdf = prev_pdf;
+                    bp->env_specular = specular;
+                    bp->env_t = bp->ncam;
+                }
+                break;
+            }
+            if (i >= bp->cam_hits) break;   /* hit beyond the strategy length */
+            v = &bp->cam[bp->ncam];
+            memset(v, 0, sizeof *v);
+            v->tri = -1;
+            nora_isect_fill(s, &ray, &hit, &v->it);
+            v->p = v->it.p;
+            v->ng = v->it.ng;
+            wo = v3_neg(ray.d);
+            nora_shade(s, tc->osl, &v->it, wo, w, &v->bsdf);
+            v->beta = beta;
+            v->Le = v->bsdf.Le;
+            if (v->bsdf.dispersive) swl_terminate_secondary(w, &v->beta);
+            bp->ncam++;
+            v->sampled_wi = wo;
+            a0 = smp_next(sm); a1 = smp_next(sm); a2 = smp_next(sm); a3 = smp_next(sm);
+            if (v->bsdf.n == 0 || !nora_bsdf_sample_dir(&v->bsdf, wo, a0, a1, a2, a3, &bs)) break;
+            if (i + 1 >= bp->cam_hits && !(single && *strat_s == 0)) {
+                v->delta = bs.delta;
+                v->sampled_wi = bs.wi;
+                v->pdf_to_next = bs.delta ? 0.0f : bs.pdf;
+                break;
+            }
+            v->delta = bs.delta;
+            v->sampled_wi = bs.wi;
+            v->pdf_to_next = bs.delta ? 0.0f : bs.pdf;   /* solid angle, converted below */
+            beta = sp_mul(v->beta, bs.weight);
+            prev_pdf = bs.pdf;
+            specular = bs.delta;
+            if (sp_is_black(beta) || sp_has_nan(beta)) break;
+            ray.o = offset_origin(v->p, v->ng, bs.wi, tc->eps);
+            ray.d = bs.wi; ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+        }
+        /* camera vertex: density of the first hit given the camera */
+        if (bp->ncam > 1) {
+            bvert *v = &bp->cam[1];
+            v3 d = v3_sub(v->p, bp->cam_pos);
+            float dist = v3_len(d);
+            float cos_th = dist > 0.0f ? v3_dot(d, bp->cam_fwd) / dist : 0.0f;
+            bp->cam[0].pdf_to_next = (dist > 0.0f && cos_th > 0.0f)
+                ? cos_th * cos_th * cos_th * fabsf(v3_dot(v->ng, v3_scale(d, 1.0f / dist)))
+                      / (bp->film_area * dist * dist)
+                : 0.0f;
+        }
+        for (i = 1; i + 1 < bp->ncam; i++) {
+            bvert *v = &bp->cam[i], *nv = &bp->cam[i + 1];
+            v3 d = v3_sub(nv->p, v->p);
+            float dist2 = v3_dot(d, d);
+            v->pdf_to_next = dist2 > 0.0f
+                ? v->pdf_to_next * fabsf(v3_dot(nv->ng, v3_scale(d, 1.0f / sqrtf(dist2)))) / dist2
+                : 0.0f;
+        }
+        if (bp->ncam > 1) bp->cam[bp->ncam - 1].pdf_to_next = 0.0f;
+        bdpt_fill_reverse(tc, bp->cam, bp->ncam, w, bp->cam_fwd);
+    }
+}
+
+/* Balance-heuristic MIS weight for strategy (s,t) via the pdf-ratio walk.
+ * conn_next_l: pdf_next of the light connection vertex (toward the camera
+ * vertex); conn_prev_c: pdf_prev of the camera connection vertex (toward
+ * the light vertex, or the camera factor for t=1); s0_next: pdf_next of
+ * the emissive vertex for s=0. */
+static float bdpt_mis_weight(const bdpt_path *bp, int s, int t,
+                             float conn_next_l, float conn_prev_c, float s0_next) {
+    float next_pdf[2 * BDPT_MAX_VERTS], prev_pdf[2 * BDPT_MAX_VERTS];
+    int n = s + t, i, j, cur;
+    double sum = 1.0, ratio;
+    for (i = 0; i < n; i++) next_pdf[i] = prev_pdf[i] = 0.0f;
+    if (s == 0) {
+        next_pdf[0] = s0_next;
+        for (j = t - 2; j >= 0; j--) {
+            i = t - 1 - j;
+            next_pdf[i] = bp->cam[j].pdf_to_prev;
+            prev_pdf[i] = bp->cam[j].pdf_to_next;
+        }
+    } else {
+        for (i = 0; i < s; i++) {
+            next_pdf[i] = (i < s - 1) ? bp->lig[i].pdf_to_next : conn_next_l;
+            prev_pdf[i] = bp->lig[i].pdf_to_prev;
+        }
+        for (j = t - 1; j >= 0; j--) {
+            i = s + (t - 1 - j);
+            next_pdf[i] = bp->cam[j].pdf_to_prev;
+            prev_pdf[i] = (j < t - 1) ? bp->cam[j].pdf_to_next : conn_prev_c;
+        }
+    }
+    /* upward: p_{cur+1}/p_cur = pdf_next_{cur-1}/pdf_prev_{cur+1} */
+    ratio = 1.0;
+    for (cur = s; cur < n - 1; cur++) {
+        float num = (cur == 0) ? bp->pdf_pos : next_pdf[cur - 1];
+        float den = prev_pdf[cur + 1];
+        if (num <= 0.0f || den <= 0.0f) break;
+        ratio *= (double)num / (double)den;
+        if (!(ratio > 0.0) || ratio > 1e30) break;
+        sum += ratio;
+    }
+    /* downward: p_{cur-1}/p_cur = pdf_prev_cur/pdf_next_{cur-2} */
+    ratio = 1.0;
+    for (cur = s; cur > 0; cur--) {
+        float num = prev_pdf[cur];
+        float den = (cur == 1) ? bp->pdf_pos : next_pdf[cur - 2];
+        if (num <= 0.0f || den <= 0.0f) break;
+        ratio *= (double)num / (double)den;
+        if (!(ratio > 0.0) || ratio > 1e30) break;
+        sum += ratio;
+    }
+    return (float)(1.0 / sum);
+}
+
+static sp4 bdpt_strategy(tctx *tc, bdpt_path *bp, const swl *w, int s, int t,
+                         float *out_px, float *out_py) {
+    const nora_scene *sc = tc->s;
+    *out_px = bp->px;
+    *out_py = bp->py;
+    if (s + t > bp->depth + 2 || t < 1 || s < 0) return sp_const(0);
+    if (s == 0) {
+        sp4 L = sp_const(0);
+        if (t >= 2 && t <= bp->ncam) {
+            bvert *c = &bp->cam[t - 1];
+            if (!sp_is_black(c->Le)) {
+                v3 d = v3_sub(bp->cam[t - 2].p, c->p);
+                float dist2 = v3_dot(d, d);
+                float cos_l = dist2 > 0.0f ? v3_dot(c->ng, v3_scale(d, 1.0f / sqrtf(dist2))) : 0.0f;
+                float s0_next = (cos_l > 0.0f && dist2 > 0.0f)
+                    ? cos_l * NORA_INV_PI * fabsf(v3_dot(bp->cam[t - 2].ng,
+                                                          v3_scale(d, -1.0f / sqrtf(dist2)))) / dist2
+                    : 0.0f;
+                float wgt = bdpt_mis_weight(bp, 0, t, 0.0f, 0.0f, s0_next);
+                L = sp_add(L, sp_scale(sp_mul(c->beta, c->Le), wgt));
+            }
+        }
+        if (bp->env_hit && t == bp->env_t) {
+            sp4 Le = env_radiance(sc, bp->env_hit_dir, w);
+            float wgt = 1.0f;
+            if (!bp->env_specular && sc->env_prob > 0.0f) {
+                float p_nee = sc->env_prob * nora_scene_env_pdf(sc, bp->env_hit_dir);
+                wgt = (bp->env_prev_pdf + p_nee) > 0.0f
+                    ? bp->env_prev_pdf / (bp->env_prev_pdf + p_nee) : 1.0f;
+            }
+            L = sp_add(L, sp_scale(sp_mul(bp->env_beta, Le), wgt));
+        }
+        return L;
+    }
+    if (bp->env_family) {
+        /* s=1 environment next-event estimation only */
+        bvert *c;
+        float pdf_env, pdf_nee, pdf_bsdf = 0.0f, wgt;
+        sp4 f;
+        v3 wo;
+        ray3 sr;
+        if (s != 1 || t < 2 || t > bp->ncam || sp_is_black(bp->env_Le)) return sp_const(0);
+        c = &bp->cam[t - 1];
+        wo = v3_norm(v3_sub(bp->cam[t - 2].p, c->p));
+        f = nora_bsdf_eval(&c->bsdf, wo, bp->env_dir, &pdf_bsdf);
+        if (sp_is_black(f)) return sp_const(0);
+        pdf_env = nora_scene_env_pdf(sc, bp->env_dir);
+        pdf_nee = sc->env_prob * pdf_env;
+        if (pdf_nee <= 0.0f) return sp_const(0);
+        sr.o = offset_origin(c->p, c->ng, bp->env_dir, tc->eps);
+        sr.d = bp->env_dir; sr.tmin = 0.0f; sr.tmax = NORA_INFF;
+        if (nora_occluded(sc, &sr)) return sp_const(0);
+        wgt = pdf_nee / (pdf_nee + pdf_bsdf);
+        return sp_scale(sp_mul(sp_mul(c->beta, f), bp->env_Le), wgt / pdf_nee);
+    }
+    if (s > bp->nlig || bp->pdf_pos <= 0.0f) return sp_const(0);
+    if (t == 1) {
+        bvert *l;
+        v3 rel, wi, wo;
+        float dist, cos_th, px, py, conn_next, conn_prev, wgt;
+        sp4 f;
+        float pdf_l = 0.0f;
+        l = &bp->lig[s - 1];
+        rel = v3_sub(l->p, bp->cam_pos);
+        dist = v3_len(rel);
+        if (dist <= 0.0f) return sp_const(0);
+        cos_th = v3_dot(rel, bp->cam_fwd) / dist;
+        if (cos_th <= 0.0f) return sp_const(0);
+        px = (v3_dot(rel, bp->cam_right) / (bp->th * bp->aspect * v3_dot(rel, bp->cam_fwd)) + 1.0f)
+             * 0.5f * (float)tc->st->width;
+        py = (1.0f - v3_dot(rel, bp->cam_up) / (bp->th * v3_dot(rel, bp->cam_fwd)))
+             * 0.5f * (float)tc->st->height;
+        if (px < 0.0f || py < 0.0f || px >= (float)tc->st->width || py >= (float)tc->st->height)
+            return sp_const(0);
+        wi = v3_scale(rel, -1.0f / dist);
+        if (s == 1) {
+            /* direct view of the light point: emission, no scattering */
+            float cos_l = v3_dot(l->ng, wi);
+            sp4 Le;
+            nora_isect lit;
+            if (cos_l <= 0.0f) return sp_const(0);
+            Le = light_emission(tc, l->tri, l->b1, l->b2, v3_neg(wi), w, &lit);
+            if (sp_is_black(Le)) return sp_const(0);
+            if (!bdpt_visible(tc, l->p, l->ng, bp->cam_pos, bp->cam_fwd)) return sp_const(0);
+            conn_next = cos_l * NORA_INV_PI * cos_th / (dist * dist);
+            conn_prev = cos_th * cos_th * cos_th * cos_l / (bp->film_area * dist * dist);
+            wgt = bdpt_mis_weight(bp, s, t, conn_next, conn_prev, 0.0f);
+            *out_px = px;
+            *out_py = py;
+            return sp_scale(Le, wgt * cos_l /
+                            (bp->pdf_pos * dist * dist * bp->film_area * cos_th * cos_th * cos_th));
+        }
+        wo = v3_norm(v3_sub(bp->lig[s - 2].p, l->p));
+        f = nora_bsdf_eval(&l->bsdf, wo, wi, &pdf_l);
+        if (sp_is_black(f)) return sp_const(0);
+        if (!bdpt_visible(tc, l->p, l->ng, bp->cam_pos, bp->cam_fwd)) return sp_const(0);
+        conn_next = pdf_l * cos_th / (dist * dist);
+        conn_prev = cos_th * cos_th * cos_th * fabsf(v3_dot(l->ng, v3_scale(rel, 1.0f / dist)))
+                    / (bp->film_area * dist * dist);
+        wgt = bdpt_mis_weight(bp, s, t, conn_next, conn_prev, 0.0f);
+        *out_px = px;
+        *out_py = py;
+        return sp_scale(sp_mul(l->beta, f),
+                        wgt / (dist * dist * bp->film_area * cos_th * cos_th * cos_th));
+    }
+    if (t > bp->ncam) return sp_const(0);
+    {
+        bvert *c = &bp->cam[t - 1];
+        v3 wo_c = v3_norm(v3_sub(bp->cam[t - 2].p, c->p));
+        if (s == 1) {
+            bvert *l = &bp->lig[0];
+            v3 d = v3_sub(l->p, c->p);
+            float dist = v3_len(d), cos_l, conn_next, conn_prev, wgt, pdf_c = 0.0f;
+            v3 wi;
+            sp4 f, Le;
+            nora_isect lit;
+            if (dist <= 0.0f) return sp_const(0);
+            wi = v3_scale(d, 1.0f / dist);
+            cos_l = v3_dot(l->ng, v3_neg(wi));
+            if (cos_l <= 0.0f) return sp_const(0);
+            f = nora_bsdf_eval(&c->bsdf, wo_c, wi, &pdf_c);
+            if (sp_is_black(f)) return sp_const(0);
+            Le = light_emission(tc, l->tri, l->b1, l->b2, wi, w, &lit);
+            if (sp_is_black(Le)) return sp_const(0);
+            if (!bdpt_visible(tc, c->p, c->ng, l->p, l->ng)) return sp_const(0);
+            conn_next = cos_l * NORA_INV_PI * fabsf(v3_dot(c->ng, wi)) / (dist * dist);
+            conn_prev = pdf_c * cos_l / (dist * dist);
+            wgt = bdpt_mis_weight(bp, s, t, conn_next, conn_prev, 0.0f);
+            return sp_scale(sp_mul(sp_mul(c->beta, f), Le),
+                            wgt * cos_l / (bp->pdf_pos * dist * dist));
+        }
+        {
+            bvert *l = &bp->lig[s - 1];
+            v3 d = v3_sub(c->p, l->p);
+            float dist = v3_len(d), conn_next, conn_prev, wgt, pdf_l = 0.0f, pdf_c = 0.0f;
+            v3 wi_l, wo_l;
+            sp4 fl, fc;
+            if (dist <= 0.0f) return sp_const(0);
+            wi_l = v3_scale(d, 1.0f / dist);
+            wo_l = v3_norm(v3_sub(bp->lig[s - 2].p, l->p));
+            fl = nora_bsdf_eval(&l->bsdf, wo_l, wi_l, &pdf_l);
+            if (sp_is_black(fl)) return sp_const(0);
+            fc = nora_bsdf_eval(&c->bsdf, wo_c, v3_neg(wi_l), &pdf_c);
+            if (sp_is_black(fc)) return sp_const(0);
+            if (!bdpt_visible(tc, l->p, l->ng, c->p, c->ng)) return sp_const(0);
+            conn_next = pdf_l * fabsf(v3_dot(c->ng, wi_l)) / (dist * dist);
+            conn_prev = pdf_c * fabsf(v3_dot(l->ng, wi_l)) / (dist * dist);
+            wgt = bdpt_mis_weight(bp, s, t, conn_next, conn_prev, 0.0f);
+            return sp_scale(sp_mul(sp_mul(sp_mul(l->beta, fl), fc), c->beta),
+                            wgt / (dist * dist));
+        }
+    }
+}
+
+/* One BDPT/MMLT sample. single != 0: only the multiplexed strategy (MMLT).
+ * Otherwise sum all strategies, splatting t=1 terms into film (BDPT). */
+static void splat(float *film, int w, int h, float px, float py, v3 c);
+static sp4 trace_bdpt(tctx *tc, smp *sm, swl *w, float *px, float *py,
+                      float *film, int single) {
+    bdpt_path bp;
+    int strat_s, strat_t, s, t;
+    float strat_prob;
+    sp4 L;
+    bdpt_generate(tc, sm, w, &bp, &strat_s, &strat_t, &strat_prob, single);
+    if (single) {
+        /* single-strategy estimator carries 1/p(strategy) (its expectation
+         * over the strategy coordinate is the full BDPT estimator) */
+        L = sp_scale(bdpt_strategy(tc, &bp, w, strat_s, strat_t, px, py),
+                     strat_prob > 0.0f ? 1.0f / strat_prob : 0.0f);
+        return sp_has_nan(L) ? sp_const(0) : L;
+    }
+    L = sp_const(0);
+    *px = bp.px;
+    *py = bp.py;
+    for (s = 0; s <= bp.depth + 1; s++)
+        for (t = 1; t <= bp.depth + 2 - s; t++) {
+            float sx, sy;
+            sp4 c;
+            if (s == 0 && t == 1) continue;
+            c = bdpt_strategy(tc, &bp, w, s, t, &sx, &sy);
+            if (sp_is_black(c) || sp_has_nan(c)) continue;
+            if (t == 1 && film) {
+                v3 rgb = sp_to_rgb(w, c);
+                if (rgb.x == rgb.x && rgb.y == rgb.y && rgb.z == rgb.z)
+                    splat(film, tc->st->width, tc->st->height, sx, sy, rgb);
+            } else {
+                L = sp_add(L, c);
+            }
+        }
+    return sp_has_nan(L) ? sp_const(0) : L;
+}
+
+static int integrator_is_mlt(nora_integrator i) { return i == NORA_INT_MLT || i == NORA_INT_MMLT; }
+static int integrator_is_ptlike(nora_integrator i) { return i == NORA_INT_PT || i == NORA_INT_BDPT; }
+
+static sp4 trace_any(tctx *tc, smp *sm, swl *w, float *px, float *py, float *film) {
+    if (tc->st->integrator == NORA_INT_MMLT) return trace_bdpt(tc, sm, w, px, py, NULL, 1);
+    if (tc->st->integrator == NORA_INT_BDPT) return trace_bdpt(tc, sm, w, px, py, film, 0);
+    return trace_path(tc, sm, w, px, py);
+}
+
 /* ------------------------------------------------------------- renderer */
 
 typedef struct worker {
@@ -457,7 +1050,7 @@ static int64_t chain_quota(const nora_render *r, int c) {
 
 static int work_left(const nora_render *r) {
     int c;
-    if (r->st.integrator == NORA_INT_PT) return r->next_unit < pt_units(r);
+    if (integrator_is_ptlike(r->st.integrator)) return r->next_unit < pt_units(r);
     if (!r->chains_ready) return 1;
     if (r->b <= 0.0) return 0;
     for (c = 0; c < r->nchains; c++) if (r->chains[c].done < chain_quota(r, c)) return 1;
@@ -490,7 +1083,7 @@ static void pt_worker(void *arg) {
             sm.fixed_film = 1;
             sm.fx = (float)x + pcg32_float(&sm.rng);
             sm.fy = (float)y + pcg32_float(&sm.rng);
-            L = trace_path(&wk->tc, &sm, &w, &px, &py);
+            L = trace_any(&wk->tc, &sm, &w, &px, &py, wk->film);
             c = sp_to_rgb(&w, L);
             if (!(c.x == c.x) || !(c.y == c.y) || !(c.z == c.z)) c = v3_make(0, 0, 0);
             splat(wk->film, W, H, px, py, c);
@@ -516,7 +1109,7 @@ static void mlt_boot_worker(void *arg) {
         sp4 L;
         if (i >= r->st.bootstrap || r->stop) break;
         mlt_reset(&m, r->st.seed, (uint64_t)i, r->st.p_large, r->st.sigma);
-        L = trace_path(&wk->tc, &sm, &w, &px, &py);
+        L = trace_any(&wk->tc, &sm, &w, &px, &py, NULL);
         r->boot_I[i] = fmaxf(0.0f, rgb_lum(sp_to_rgb(&w, L)));
         if (!(r->boot_I[i] == r->boot_I[i]) || r->boot_I[i] > 1e20f) r->boot_I[i] = 0.0f;
     }
@@ -542,7 +1135,7 @@ static int init_chains(nora_render *r) {
         while (lo < hi) { int mid = (lo + hi) / 2; if (r->boot_cdf[mid + 1] <= u) lo = mid + 1; else hi = mid; }
         mlt_reset(&ch->m, r->st.seed, (uint64_t)lo, r->st.p_large, r->st.sigma);
         sm.m = &ch->m;
-        ch->L = trace_path(tc, &sm, &ch->w, &ch->px, &ch->py);
+        ch->L = trace_any(tc, &sm, &ch->w, &ch->px, &ch->py, NULL);
         ch->rgb = sp_to_rgb(&ch->w, ch->L);
         ch->I = fmaxf(0.0f, rgb_lum(ch->rgb));
         if (!(ch->I == ch->I) || ch->I > 1e20f) ch->I = 0.0f;
@@ -578,7 +1171,7 @@ static void mlt_chain_worker(void *arg) {
                 v3 rgb;
                 if ((j & 255) == 255 && time_up(r)) break;
                 mlt_start_iteration(&cc->m);
-                L = trace_path(&wk->tc, &sm, &w, &px, &py);
+                L = trace_any(&wk->tc, &sm, &w, &px, &py, NULL);
                 rgb = sp_to_rgb(&w, L);
                 I = fmaxf(0.0f, rgb_lum(rgb));
                 if (!(I == I) || I > 1e20f) I = 0.0f;
@@ -637,7 +1230,7 @@ static void finish_bootstrap(nora_render *r) {
 static void master_fn(void *arg) {
     nora_render *r = (nora_render *)arg;
     r->t_start = ntime_now();
-    if (r->st.integrator == NORA_INT_PT) {
+    if (integrator_is_ptlike(r->st.integrator)) {
         r->phase = PHASE_RENDER;
         run_workers(r, pt_worker);
     } else {
@@ -698,15 +1291,15 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
             wk->r = r;
             wk->id = i;
             wk->film = (float *)calloc(npix * 3, sizeof(float));
-            wk->count = r->st.integrator == NORA_INT_PT ? (float *)calloc(npix, sizeof(float)) : NULL;
+            wk->count = integrator_is_ptlike(r->st.integrator) ? (float *)calloc(npix, sizeof(float)) : NULL;
             wk->tc.s = scene;
             wk->tc.st = &r->st;
             wk->tc.osl = osl_exec_create();
             wk->tc.eps = 1e-4f * (e > 1.0f ? e : 1.0f);
-            if (!wk->film || (r->st.integrator == NORA_INT_PT && !wk->count)) { nora_render_destroy(r); return NULL; }
+            if (!wk->film || (integrator_is_ptlike(r->st.integrator) && !wk->count)) { nora_render_destroy(r); return NULL; }
         }
     }
-    if (r->st.integrator == NORA_INT_MLT) {
+    if (integrator_is_mlt(r->st.integrator)) {
         r->boot_I = (float *)calloc((size_t)r->st.bootstrap, sizeof(float));
         r->boot_cdf = (float *)calloc((size_t)r->st.bootstrap + 1, sizeof(float));
         if (!r->boot_I || !r->boot_cdf) { nora_render_destroy(r); return NULL; }
@@ -808,7 +1401,7 @@ int nora_render_resolve(nora_render *r, float *rgb) {
     if (!r) return -1;
     npix = (size_t)r->st.width * r->st.height;
     memset(rgb, 0, npix * 3 * sizeof(float));
-    if (r->st.integrator == NORA_INT_PT) {
+    if (integrator_is_ptlike(r->st.integrator)) {
         for (i = 0; i < npix; i++) {
             float n = 0.0f, acc[3] = { 0, 0, 0 };
             for (t = 0; t < r->nthreads; t++) {
@@ -948,7 +1541,7 @@ int nora_render_save_checkpoint(nora_render *r, uint64_t scene_hash, const char 
     for (t = 0; t < r->nthreads; t++) for (i = 0; i < npix * 3; i++) film[i] += r->workers[t].film[i];
     wb_u32(&b, 3);
     for (i = 0; i < npix * 3; i++) wb_f32(&b, film[i]);
-    if (r->st.integrator == NORA_INT_PT) {
+    if (integrator_is_ptlike(r->st.integrator)) {
         for (i = 0; i < npix; i++) {
             float n = 0.0f;
             for (t = 0; t < r->nthreads; t++) n += r->workers[t].count[i];
@@ -957,8 +1550,8 @@ int nora_render_save_checkpoint(nora_render *r, uint64_t scene_hash, const char 
     }
     free(film);
     /* MLT chains */
-    wb_i32(&b, r->st.integrator == NORA_INT_MLT && r->chains_ready && r->chains ? r->nchains : 0);
-    if (r->st.integrator == NORA_INT_MLT && r->chains_ready && r->chains) {
+    wb_i32(&b, integrator_is_mlt(r->st.integrator) && r->chains_ready && r->chains ? r->nchains : 0);
+    if (integrator_is_mlt(r->st.integrator) && r->chains_ready && r->chains) {
         for (c = 0; c < r->nchains; c++) {
             const chain *ch = &r->chains[c];
             const mlt_state *m = &ch->m;
@@ -1060,7 +1653,7 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
         /* v1 film sums are in a/I units; v2 resolve expects MIS-weight units (x b) */
         for (i = 0; i < npix * 3; i++) r->workers[0].film[i] = (float)(r->workers[0].film[i] * r->b);
     }
-    if (st.integrator == NORA_INT_PT) for (i = 0; i < npix && !b.fail; i++) r->workers[0].count[i] = rb_f32(&b);
+    if (integrator_is_ptlike(st.integrator)) for (i = 0; i < npix && !b.fail; i++) r->workers[0].count[i] = rb_f32(&b);
     nch = rb_i32(&b);
     if (nch != 0 && nch != r->nchains) b.fail = 1;
     if (nch > 0 && !b.fail) {
@@ -1091,7 +1684,7 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
         }
     }
     r->chains_ready = rb_i32(&b);
-    if (r->chains_ready && st.integrator == NORA_INT_MLT && nch == 0 && r->b > 0.0) b.fail = 1;
+    if (r->chains_ready && integrator_is_mlt(st.integrator) && nch == 0 && r->b > 0.0) b.fail = 1;
     if (rb_u32(&b) != NRCK_END) b.fail = 1;
     free(data);
     if (b.fail) { nora_render_destroy(r); snprintf(err, errcap, "corrupt or truncated checkpoint %s", path); return NULL; }

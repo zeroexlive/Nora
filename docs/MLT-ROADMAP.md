@@ -143,6 +143,22 @@ here, replacing the fixed 0.25 environment probability).
 Gate: equal-time RMSE vs Phase 1 PSSMLT on glossy and caustic scenes, RGB and
 spectral; BDPT alone agrees with PT on diffuse scenes.
 
+Status: implemented. BDPT with all (s,t) connection strategies, balance
+-heuristic MIS weights from a pdf-ratio walk over the full path, direct
+light view (s=1,t=1) and t=1 camera splats; delta vertices stop the walk
+and cannot be connection endpoints. Environment starts feed s=0/s=1 only;
+mesh-light vs environment selection is power-based (clamped 0.05..0.95).
+MMLT makes the strategy a primary-sample coordinate with a short-path
+prior (probability proportional to 0.55^(s+t)) and generates subpaths only
+as long as the strategy needs. Depth capped at 16 for BDPT/MMLT.
+Agreement on the diffuse Cornell box (mean luminance): PT 0.1358, BDPT
+0.1360, BDPT spectral 0.1351, MMLT 0.1396 at test settings. Equal-time
+(5 s, Cornell glass 64x64, RMSE vs a 2048-spp PT reference, VM): PT 0.048,
+BDPT 0.075, PSSMLT 0.082, MMLT 0.091. So BDPT beats PSSMLT at equal time
+on the glass scene but PT still wins there, and MMLT does not yet beat
+PSSMLT; its per-mutation cost and technique prior are the obvious next
+optimisations. The gate is therefore only partly met.
+
 ### Phase 4 - Manifold caustics and dispersion
 
 Manifold next event estimation (Hanika, Droske & Fascione 2015) for caustics

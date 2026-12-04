@@ -27,7 +27,7 @@ static void usage(void) {
         "                        a .nora file also sets the render settings; options below override them\n"
         "  -o, --output FILE     output image, .png / .exr / .pfm (repeatable; default nora.png)\n"
         "  --mode rgb|spectral   colour transport (default rgb)\n"
-        "  --integrator mlt|pt   PSSMLT or path tracing (default mlt)\n"
+        "  --integrator mlt|pt|bdpt|mmlt  PSSMLT, path tracing, bidirectional PT, multiplexed MLT (default mlt)\n"
         "  --spp N               samples per pixel (pt) or mutations per pixel (mlt), default 64\n"
         "  --time SECONDS        stop after this many seconds\n"
         "  --threads N           worker threads (default: all cores)\n"
@@ -97,7 +97,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
         nora_render_stats rs;
         nora_render_get_stats(r, &rs);
         printf("nora: checkpoint %s (%lld %s)\n", path, (long long)rs.samples,
-               nora_render_settings(r)->integrator == NORA_INT_MLT ? "mutations" : "samples");
+               nora_render_settings(r)->integrator == NORA_INT_MLT || nora_render_settings(r)->integrator == NORA_INT_MMLT ? "mutations" : "samples");
     }
     return 0;
 }
@@ -138,7 +138,9 @@ int main(int argc, char **argv) {
             have_int = 1;
             if (!strcmp(m, "mlt") || !strcmp(m, "pssmlt")) cli.integrator = NORA_INT_MLT;
             else if (!strcmp(m, "pt") || !strcmp(m, "path")) cli.integrator = NORA_INT_PT;
-            else { fprintf(stderr, "nora-cli: unknown integrator '%s' (mlt, pt)\n", m); return 2; }
+            else if (!strcmp(m, "bdpt")) cli.integrator = NORA_INT_BDPT;
+            else if (!strcmp(m, "mmlt")) cli.integrator = NORA_INT_MMLT;
+            else { fprintf(stderr, "nora-cli: unknown integrator '%s' (mlt, pt, bdpt, mmlt)\n", m); return 2; }
         }
         else if (!strcmp(a, "--spp")) { cli.spp = atoi(NEXT()); have_spp = 1; }
         else if (!strcmp(a, "--time")) { cli.time_limit = (float)atof(NEXT()); have_time = 1; }
@@ -273,10 +275,10 @@ int main(int argc, char **argv) {
     if (!quiet)
         printf("nora: %s, %d triangles, %d emitters, %dx%d, %s, %s, %d %s\n", s->name, s->ntris, s->nlights, st.width, st.height,
                nora_mode_name(st.mode), nora_integrator_name(st.integrator), st.spp,
-               st.integrator == NORA_INT_MLT ? "mutations/pixel" : "spp");
+               st.integrator == NORA_INT_MLT || st.integrator == NORA_INT_MMLT ? "mutations/pixel" : "spp");
     if (resume && !quiet) {
         nora_render_get_stats(r, &stats);
-        printf("nora: resuming %s at %lld %s\n", resume, (long long)stats.samples, st.integrator == NORA_INT_MLT ? "mutations" : "samples");
+        printf("nora: resuming %s at %lld %s\n", resume, (long long)stats.samples, st.integrator == NORA_INT_MLT || st.integrator == NORA_INT_MMLT ? "mutations" : "samples");
     }
     img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
     if (!img) return 1;
@@ -307,8 +309,8 @@ int main(int argc, char **argv) {
     nora_render_get_stats(r, &stats);
     nora_render_destroy(r);
     if (!quiet) {
-        printf("nora: %.2f s, %lld %s", stats.elapsed, (long long)stats.samples, st.integrator == NORA_INT_MLT ? "mutations" : "samples");
-        if (st.integrator == NORA_INT_MLT)
+        printf("nora: %.2f s, %lld %s", stats.elapsed, (long long)stats.samples, st.integrator == NORA_INT_MLT || st.integrator == NORA_INT_MMLT ? "mutations" : "samples");
+        if (st.integrator == NORA_INT_MLT || st.integrator == NORA_INT_MMLT)
             printf(", acceptance %.1f%% (large %.1f%%, small %.1f%%), b = %.5g, %.0f mutations/s",
                    100.0 * stats.acceptance, 100.0 * stats.acceptance_large, 100.0 * stats.acceptance_small,
                    stats.b, stats.elapsed > 0.0 ? (double)stats.samples / stats.elapsed : 0.0);

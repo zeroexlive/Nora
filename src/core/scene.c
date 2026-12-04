@@ -689,8 +689,18 @@ static int build_lights(nora_scene *s) {
         }
     }
     if (build_env_distribution(s) != 0) { free(w); return -1; }
+    /* power-based environment vs mesh-light selection (roadmap phase 3):
+     * env_power is integral luminance over the sphere; a Lambertian area
+     * light radiates pi * area * Le. Clamped so both techniques stay alive. */
     s->env_prob = 0.0f;
-    if (s->env_power > 0.0f) s->env_prob = n > 0 ? 0.25f : 1.0f;
+    if (s->env_power > 0.0f) {
+        if (n > 0 && total > 0.0) {
+            double p = (double)s->env_power / ((double)s->env_power + 3.141592653589793 * total);
+            s->env_prob = (float)(p < 0.05 ? 0.05 : p > 0.95 ? 0.95 : p);
+        } else {
+            s->env_prob = 1.0f;
+        }
+    }
     s->light_cdf[0] = 0.0f;
     for (i = 0; i < n; i++) s->light_cdf[i + 1] = s->light_cdf[i] + (float)(w[i] / (total > 0 ? total : 1.0));
     if (n > 0) s->light_cdf[n] = 1.0f;
