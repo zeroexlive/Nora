@@ -280,6 +280,7 @@ typedef struct tctx {
     osl_exec *osl;
     float eps;
     int has_specular;   /* scene has smooth dielectric/conductor for MNEE */
+    int mnee_max_chain; /* longest successful MNEE chain (stats) */
     guide *guide;       /* path guiding (PT only), or NULL */
 } tctx;
 
@@ -479,8 +480,8 @@ static void guide_train(guide *g, int cell, int bin, float weight) {
 /* ------------------------------------------------- manifold next event estimation
  *
  * Phase 4 of docs/MLT-ROADMAP.md: MNEE (Hanika, Droske & Fascione 2015)
- * for caustics through one or two specular interfaces (e.g. entry and exit
- * of a glass sphere). At a non-delta vertex, sample a light point, take the
+ * for caustics through chains of up to MNEE_MAX_VERTS specular interfaces
+ * (e.g. entry and exit of stacked glass spheres). At a non-delta vertex, sample a light point, take the
  * specular vertices on the straight seed connection as the initial guess,
  * and Newton-solve the half-vector constraints in tangent coordinates.
  * The estimator is evaluated in half-vector space: the transfer Jacobian
@@ -491,7 +492,7 @@ static void guide_train(guide *g, int cell, int bin, float weight) {
  * wavelengths, as elsewhere. PT/MLT only; BDPT already reaches caustics
  * through its t=1 strategies. */
 
-#define MNEE_MAX_VERTS 2
+#define MNEE_MAX_VERTS 6
 
 typedef struct mvert {
     int tri;
@@ -650,7 +651,7 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     nora_isect lit;
     sp4 Le;
     mvert verts[MNEE_MAX_VERTS];
-    float uv[2 * MNEE_MAX_VERTS] = { 0, 0, 0, 0 };
+    float uv[2 * MNEE_MAX_VERTS] = { 0 };
     v3 pos[MNEE_MAX_VERTS];
     ray3 ray;
     float tmin = 0.0f, eta_cur = 1.0f;
@@ -858,6 +859,7 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     {
         float p_mnee = pdf_pos / det_jac;   /* solid-angle pdf at a */
         float wgt = power_heur(p_mnee, pdf_bsdf);
+        if (m > tc->mnee_max_chain) tc->mnee_max_chain = m;
         return sp_scale(sp_mul(sp_mul(sp_mul(beta, f0), kappa), Le),
                         wgt * det_jac / pdf_pos);
     }
@@ -2364,6 +2366,8 @@ void nora_render_get_stats(nora_render *r, nora_render_stats *o) {
         a += r->workers[i].accepted; p += r->workers[i].proposed;
         al += r->workers[i].accepted_large; pl += r->workers[i].proposed_large;
         as += r->workers[i].accepted_small; ps += r->workers[i].proposed_small;
+        if (r->workers[i].tc.mnee_max_chain > o->mnee_max_chain)
+            o->mnee_max_chain = r->workers[i].tc.mnee_max_chain;
     }
     o->acceptance = p > 0 ? (double)a / (double)p : 0.0;
     o->acceptance_large = pl > 0 ? (double)al / (double)pl : 0.0;

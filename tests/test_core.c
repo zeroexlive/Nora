@@ -398,6 +398,42 @@ void test_render(void) {
     CHECK(!has_nan(b, W * H));
     CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
     CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
+    /* MNEE longer chains: a second glass sphere stacked above the first
+     * makes floor->light caustics cross 4 specular interfaces */
+    {
+        nora_scene *s2 = nora_scene_cornell(1);
+        nora_render_stats stats;
+        int gi = -1, i2, mesh2;
+        CHECK(s2 != NULL);
+        for (i2 = 0; i2 < s2->nmeshes; i2++)
+            if (!strcmp(s2->meshes[i2].name, "Glass sphere")) gi = i2;
+        CHECK(gi >= 0);
+        mesh2 = nora_scene_add_mesh(s2, "Glass sphere 2", s2->ntris, 0);
+        {
+            int first = s2->meshes[gi].first_tri, count = s2->meshes[gi].tri_count, ti, k;
+            for (ti = 0; ti < count; ti++) {
+                nora_tri t = s2->tris[first + ti];
+                t.mesh = mesh2;
+                for (k = 0; k < 3; k++) {
+                    v3 pp = s2->pos[t.v[k]];
+                    t.v[k] = nora_scene_add_pos(s2, v3_make(pp.x, pp.y + 210.0f, pp.z));
+                }
+                nora_scene_add_tri(s2, &t);
+            }
+        }
+        s2->meshes[mesh2].tri_count = s2->ntris - s2->meshes[mesh2].first_tri;
+        CHECK(nora_scene_build(s2) == 0);
+        st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB; st.sms = 0;
+        CHECK(nora_render_blocking(s2, &st, b, &stats) == 0);
+        st.integrator = NORA_INT_BDPT;
+        CHECK(nora_render_blocking(s2, &st, c, NULL) == 0);
+        printf("  stacked glass mean luminance: pt+mnee %.4f, bdpt %.4f, mnee max chain %d\n",
+               mean_lum(b, W * H), mean_lum(c, W * H), stats.mnee_max_chain);
+        CHECK(stats.mnee_max_chain >= 4);
+        CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
+        CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
+        nora_scene_destroy(s2);
+    }
     /* homogeneous medium: PT and MLT agree in fog */
     s->medium_ss = 0.002f; s->medium_sa = 0.0005f; s->medium_g = 0.3f;
     st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB;

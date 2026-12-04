@@ -51,7 +51,7 @@ file carries the render settings).
   (s=1,t=1) and light-subpath-to-camera splats (t=1) for caustic paths. Environment starts feed the
   s=0/s=1 strategies; mesh-light vs environment selection is power-based. Depth is capped at 16.
 - Manifold next event estimation (Hanika et al. 2015) inside PT/MLT: at diffuse vertices, caustic
-  connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
+  connections through chains of up to six smooth specular interfaces (e.g. stacked glass spheres, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
 - SoA triangle acceleration layout for BVH traversal.
