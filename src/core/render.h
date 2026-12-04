@@ -79,6 +79,12 @@ int nora_render_save_checkpoint(nora_render *r, uint64_t scene_hash, const char 
 nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene_hash, const char *path, int threads,
                                          char *err, size_t errcap);
 
+/* First-hit AOVs for denoising: albedo (sum of BSDF lobe weights), shading
+ * normal mapped to [0,1], and hit distance, each w*h*3. Misses are black
+ * albedo/depth and mid-grey normal. Any output may be NULL. */
+int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
+                     float *albedo, float *normal, float *depth);
+
 /* Convenience: render synchronously into rgb (w*h*3). */
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats);
 

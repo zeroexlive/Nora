@@ -2109,6 +2109,47 @@ void nora_render_destroy(nora_render *r) {
     free(r);
 }
 
+
+int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
+                     float *albedo, float *normal, float *depth) {
+    int x, y;
+    if (!scene || !st || st->width <= 0 || st->height <= 0) return -1;
+    for (y = 0; y < st->height; y++) {
+        for (x = 0; x < st->width; x++) {
+            int idx = (y * st->width + x) * 3;
+            ray3 ray = nora_camera_ray(&scene->cam, st->width, st->height,
+                                       (float)x + 0.5f, (float)y + 0.5f, 0.5f, 0.5f);
+            nora_hit hit;
+            if (albedo) { albedo[idx] = albedo[idx + 1] = albedo[idx + 2] = 0.0f; }
+            if (normal) { normal[idx] = normal[idx + 1] = normal[idx + 2] = 0.5f; }
+            if (depth) { depth[idx] = depth[idx + 1] = depth[idx + 2] = 0.0f; }
+            if (nora_intersect(scene, &ray, &hit)) {
+                nora_isect it;
+                nora_bsdf b;
+                swl w;
+                int i;
+                nora_isect_fill(scene, &ray, &hit, &it);
+                swl_init_rgb(&w);
+                nora_shade(scene, NULL, &it, v3_neg(ray.d), &w, &b);
+                if (albedo) {
+                    sp4 sum = sp_const(0);
+                    v3 rgb;
+                    for (i = 0; i < b.n; i++) sum = sp_add(sum, b.l[i].w);
+                    rgb = sp_to_rgb(&w, sum);
+                    albedo[idx] = rgb.x; albedo[idx + 1] = rgb.y; albedo[idx + 2] = rgb.z;
+                }
+                if (normal) {
+                    normal[idx] = 0.5f + 0.5f * it.ns.x;
+                    normal[idx + 1] = 0.5f + 0.5f * it.ns.y;
+                    normal[idx + 2] = 0.5f + 0.5f * it.ns.z;
+                }
+                if (depth) depth[idx] = depth[idx + 1] = depth[idx + 2] = hit.t;
+            }
+        }
+    }
+    return 0;
+}
+
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats) {
     nora_render *r = nora_render_create(scene, st);
     if (!r) return -1;

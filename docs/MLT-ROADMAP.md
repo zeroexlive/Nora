@@ -229,7 +229,9 @@ mean channel value PT 0.0220 vs MLT 0.0210; pure absorption matches
 Beer-Lambert scaling. Grey scalar coefficients in spectral mode.
 Not yet: heterogeneous media, spectral tracking, medium in BDPT/MMLT,
 Disney/layered surface, thin film, measured spectral data, Nishita sky,
-texture MIP/normal maps, AOVs, furnace tests.
+texture MIP/normal maps. AOVs (first-hit albedo/normal/depth, `--aov
+PREFIX`) and furnace tests (diffuse 0.999, conductor 0.980 in a unit
+environment) implemented.
 
 ### Phase 7 - Performance architecture
 

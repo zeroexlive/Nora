@@ -563,4 +563,48 @@ void test_env(void) {
         CHECK(!has_nan(a, 32 * 32) && !has_nan(c, 32 * 32));
         free(a); free(b); free(c);
     }
+
+    /* furnace tests: unit-albedo surfaces in a unit environment return 1 */
+    {
+        float *a = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+        nora_settings st;
+        double lum;
+        nora_settings_default(&st);
+        st.width = 32; st.height = 32; st.threads = 2; st.spp = 256;
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB;
+        s = plane_scene();
+        s->mats[0].color = v3_make(1, 1, 1);
+        s->env_color = v3_make(1, 1, 1);
+        CHECK(nora_scene_build(s) == 0);
+        CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
+        lum = mean_lum(a, 32 * 32);
+        printf("  furnace diffuse mean luminance: %.4f\n", lum);
+        CHECK(lum > 0.97 && lum < 1.03);
+        /* AOVs on the same scene */
+        {
+            float *alb = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+            float *nrm = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+            float *dep = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+            int ci = (16 * 32 + 16) * 3;
+            CHECK(nora_render_aovs(s, &st, alb, nrm, dep) == 0);
+            CHECK_NEAR(alb[ci], 1.0, 0.05);
+            CHECK_NEAR(nrm[ci + 2], 1.0, 0.05);   /* normal toward camera (+Z) */
+            CHECK_NEAR(dep[ci], 5.0, 0.5);
+            CHECK(!has_nan(alb, 32 * 32) && !has_nan(nrm, 32 * 32) && !has_nan(dep, 32 * 32));
+            free(alb); free(nrm); free(dep);
+        }
+        nora_scene_destroy(s);
+        s = plane_scene();
+        s->mats[0].type = NORA_MAT_CONDUCTOR;
+        s->mats[0].color = v3_make(1, 1, 1);
+        s->mats[0].roughness = 0.3f;
+        s->env_color = v3_make(1, 1, 1);
+        CHECK(nora_scene_build(s) == 0);
+        CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
+        lum = mean_lum(a, 32 * 32);
+        printf("  furnace conductor mean luminance: %.4f\n", lum);
+        CHECK(lum > 0.90 && lum < 1.05);
+        nora_scene_destroy(s);
+        free(a);
+    }
 }
