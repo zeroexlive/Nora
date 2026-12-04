@@ -172,7 +172,7 @@ need the hero-wavelength treatment carried through the Newton solve.
 Gate: caustic/prism reference scenes; SMS biased variant labelled and off by
 default in final renders.
 
-Status: MNEE implemented in PT/MLT for chains of one or two smooth specular
+Status: MNEE implemented in PT/MLT for chains of up to six smooth specular
 interfaces (dielectric transmission/reflection, conductor reflection),
 seeded by the straight connection, Newton half-vector solve in tangent
 coordinates, numeric transfer Jacobian |d(omega_0)/d(light point)| for the
@@ -182,8 +182,11 @@ PT 0.048 -> 0.033 with MNEE, PSSMLT 0.082 -> 0.071; PT+MNEE mean channel
 value 0.129 vs reference 0.128. SMS seed sampling implemented as a
 biased variant, off by default (`--sms`): when the straight MNEE seed
 fails, a random specular seed point starts the Newton chain; Cornell
-glass mean agrees with MNEE within 0.1% at ~4x cost. Not yet: chains longer
-than two interfaces, rough specular, MNEE inside BDPT/MMLT, manifold
+glass mean agrees with MNEE within 0.1% at ~4x cost. Longer chains
+(up to six interfaces) implemented: a stacked-glass-spheres test crosses
+four interfaces (stats report the longest successful chain) and PT+MNEE
+mean agrees with BDPT within ~6% at 64 spp. Not yet: rough specular,
+MNEE inside BDPT/MMLT, manifold
 exploration MLT mutations, and a dedicated prism/dispersion reference
 scene. BSDF-sampled caustic paths are not MIS-weighted against MNEE
 (rare-event double count, small bias).
