@@ -214,7 +214,11 @@ reallocation after a uniform quarter budget) implemented for PT: Cornell
 64 spp RMSE vs 2048-spp reference uniform 0.031, Sobol 0.025-0.027,
 adaptive 0.038, Sobol+adaptive 0.033 at equal spp (adaptive variance
 estimate at 16 spp is too noisy on this scene; Sobol alone wins here).
-ReSTIR PT preview and gradient-domain rendering are not
+ReSTIR/RIS direct-light resampling preview implemented (`--restir`:
+8 candidates per NEE, reservoir selection by target luminance, visibility
+only for the winner; no spatial/temporal reuse yet). Cornell 64 spp RMSE
+Sobol+ReSTIR 0.028 vs Sobol 0.025 - single-light scene gains nothing;
+benefit is expected with many lights. Gradient-domain rendering is not
 implemented; SD-tree refinement and product-distribution sampling are
 the obvious guiding improvements.
 
