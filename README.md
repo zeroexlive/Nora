@@ -54,6 +54,10 @@ file carries the render settings).
   connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
+- Practical path guiding (`--guiding`, PT only): incident-radiance direction distributions learned
+  on a discarded training slice in a spatial grid with directional bins, then frozen; directions are
+  sampled from a guide/BSDF mixture with exact mixture pdfs. Opt-in; on the diffuse Cornell box it
+  does not yet beat plain PT at equal time (see roadmap).
 - Multiplexed MLT (`--integrator mmlt`, Hachisuka et al. 2014): the BDPT connection strategy is a
   primary-sample coordinate with a short-path prior, so PSSMLT chains explore techniques as well as
   paths; subpaths are generated only as long as the chosen strategy needs.
@@ -507,7 +511,7 @@ and progressive rendered viewport, based on LuisaRender's algorithms and the ren
 inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) and Phase 2
 (realtime viewport depth: shadow map, AO, SSR, bloom, TAA; software frame budget documented in the
 roadmap), Phase 3 (BDPT + multiplexed MLT, power-based environment selection) and Phase 4
-(manifold caustics via MNEE) are implemented;
+(manifold caustics via MNEE) and Phase 5's path-guiding slice are implemented;
 the next phases are:
 - **Manifold caustics** (MNEE, specular manifold sampling), **path guiding / ReSTIR preview /
   gradient-domain** rendering, and **volumes**.

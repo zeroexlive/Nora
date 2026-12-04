@@ -316,6 +316,13 @@ void test_render(void) {
     CHECK(fabs(lc - la) / la < 0.08);
     CHECK(fabs(ld - la) / la < 0.08);
     CHECK(!has_nan(a, W * H) && !has_nan(b, W * H) && !has_nan(c, W * H) && !has_nan(d, W * H));
+    /* path guiding agrees with PT on the diffuse scene */
+    st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB; st.guiding = 1;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    st.guiding = 0;
+    printf("  mean luminance: pt+guiding %.4f (pt %.4f)\n", mean_lum(b, W * H), la);
+    CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.08);
+    CHECK(!has_nan(b, W * H));
     /* BDPT and multiplexed MLT agree with PT on the diffuse scene */
     st.integrator = NORA_INT_BDPT; st.spp = 64; st.mode = NORA_MODE_RGB;
     CHECK(nora_render_blocking(s, &st, b, &rs) == 0);

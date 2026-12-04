@@ -214,12 +214,14 @@ static void mlt_reject(mlt_state *m) {
 
 /* ------------------------------------------------------------- tracing */
 
+typedef struct guide guide;
 typedef struct tctx {
     const nora_scene *s;
     const nora_settings *st;
     osl_exec *osl;
     float eps;
     int has_specular;   /* scene has smooth dielectric/conductor for MNEE */
+    guide *guide;       /* path guiding (PT only), or NULL */
 } tctx;
 
 static float power_heur(float a, float b) {
@@ -247,6 +249,136 @@ static sp4 env_radiance(const nora_scene *s, v3 dir, const swl *w) {
     return sp_from_rgb_illum(w, nora_scene_env_radiance(s, dir));
 }
 
+
+
+/* ------------------------------------------------- practical path guiding
+ *
+ * Phase 5 of docs/MLT-ROADMAP.md: a simplified practical path guiding
+ * (Muller, Gross & Novak 2017). Incident-radiance direction distributions
+ * are learned online in a spatial grid (8^3 cells over the scene bounds),
+ * each cell holding azimuth x cos-elevation directional bins. At non-delta
+ * vertices the next direction is sampled from a 50/50 mixture of the guide
+ * distribution and BSDF sampling, with the mixture pdf used for the
+ * throughput weight and for NEE MIS. Training records the direction taken
+ * at each vertex weighted by the path's final luminance relative to the
+ * throughput there. PT only: a time-varying guide would break MLT detailed
+ * balance and PSSMLT determinism. The guide is not checkpointed; a resumed
+ * render retrains it. */
+
+#define GUIDE_GRID 8
+#define GUIDE_AZ 16
+#define GUIDE_EL 8
+#define GUIDE_BINS (GUIDE_AZ * GUIDE_EL)
+#define GUIDE_CELLS (GUIDE_GRID * GUIDE_GRID * GUIDE_GRID)
+
+struct guide {
+    float *bins;        /* GUIDE_CELLS x GUIDE_BINS */
+    float *cell_total;
+    v3 bmin, inv_extent;
+    nmutex lock;
+    int frozen;
+};
+
+static guide *guide_create(const nora_scene *s) {
+    guide *g = (guide *)calloc(1, sizeof *g);
+    v3 ext;
+    if (!g) return NULL;
+    g->bins = (float *)calloc((size_t)GUIDE_CELLS * GUIDE_BINS, sizeof(float));
+    g->cell_total = (float *)calloc(GUIDE_CELLS, sizeof(float));
+    if (!g->bins || !g->cell_total) { free(g->bins); free(g->cell_total); free(g); return NULL; }
+    g->bmin = s->bmin;
+    ext = v3_sub(s->bmax, s->bmin);
+    g->inv_extent = v3_make(ext.x > 0 ? GUIDE_GRID / ext.x : 0.0f,
+                            ext.y > 0 ? GUIDE_GRID / ext.y : 0.0f,
+                            ext.z > 0 ? GUIDE_GRID / ext.z : 0.0f);
+    nmutex_init(&g->lock);
+    return g;
+}
+
+static void guide_destroy(guide *g) {
+    if (!g) return;
+    nmutex_destroy(&g->lock);
+    free(g->bins);
+    free(g->cell_total);
+    free(g);
+}
+
+static int guide_cell(const guide *g, v3 p) {
+    int ix = (int)((p.x - g->bmin.x) * g->inv_extent.x);
+    int iy = (int)((p.y - g->bmin.y) * g->inv_extent.y);
+    int iz = (int)((p.z - g->bmin.z) * g->inv_extent.z);
+    ix = ix < 0 ? 0 : ix >= GUIDE_GRID ? GUIDE_GRID - 1 : ix;
+    iy = iy < 0 ? 0 : iy >= GUIDE_GRID ? GUIDE_GRID - 1 : iy;
+    iz = iz < 0 ? 0 : iz >= GUIDE_GRID ? GUIDE_GRID - 1 : iz;
+    return (iz * GUIDE_GRID + iy) * GUIDE_GRID + ix;
+}
+
+static int guide_bin(v3 d) {
+    float az = atan2f(d.z, d.x);               /* -pi..pi */
+    int ia = (int)((az + NORA_PI) / (2.0f * NORA_PI) * GUIDE_AZ);
+    int ie = (int)((d.y + 1.0f) * 0.5f * GUIDE_EL);
+    ia = ia < 0 ? 0 : ia >= GUIDE_AZ ? GUIDE_AZ - 1 : ia;
+    ie = ie < 0 ? 0 : ie >= GUIDE_EL ? GUIDE_EL - 1 : ie;
+    return ie * GUIDE_AZ + ia;
+}
+
+#define GUIDE_BIN_SOLID_ANGLE ((2.0f * NORA_PI / GUIDE_AZ) * (2.0f / GUIDE_EL))
+#define GUIDE_SMOOTH 0.01f   /* uniform smoothing mass fraction */
+#define GUIDE_MIX 0.5f      /* probability of sampling from the guide */
+
+static float guide_pdf(guide *g, int cell, v3 d) {
+    float total, w;
+    if (!g->frozen) nmutex_lock(&g->lock);
+    total = g->cell_total[cell];
+    w = g->bins[cell * GUIDE_BINS + guide_bin(d)];
+    if (!g->frozen) nmutex_unlock(&g->lock);
+    if (total <= 0.0f) return 1.0f / (4.0f * NORA_PI);
+    return ((1.0f - GUIDE_SMOOTH) * (w / total) + GUIDE_SMOOTH / GUIDE_BINS) /
+           GUIDE_BIN_SOLID_ANGLE;
+}
+
+static int guide_sample(guide *g, int cell, float u1, float u2, float u3, float u4, float u5,
+                        v3 *dir, float *pdf) {
+    float snap[GUIDE_BINS];
+    float total = 0.0f, pick, acc = 0.0f;
+    int i, bin = GUIDE_BINS - 1;
+    if (!g->frozen) nmutex_lock(&g->lock);
+    memcpy(snap, &g->bins[cell * GUIDE_BINS], sizeof snap);
+    total = g->cell_total[cell];
+    if (!g->frozen) nmutex_unlock(&g->lock);
+    if (total <= 0.0f) {
+        float cy = 2.0f * u3 - 1.0f;
+        float az = 2.0f * NORA_PI * u2;
+        float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
+        *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
+        *pdf = 1.0f / (4.0f * NORA_PI);
+        return 1;
+    }
+    pick = u1 * total;
+    for (i = 0; i < GUIDE_BINS; i++) {
+        acc += snap[i];
+        if (pick < acc) { bin = i; break; }
+    }
+    if (u4 < GUIDE_SMOOTH) bin = (int)(u5 * GUIDE_BINS) % GUIDE_BINS;
+    {
+        int ia = bin % GUIDE_AZ, ie = bin / GUIDE_AZ;
+        float az = -NORA_PI + (ia + u2) * (2.0f * NORA_PI / GUIDE_AZ);
+        float cy = -1.0f + (ie + u3) * (2.0f / GUIDE_EL);
+        float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
+        *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
+        *pdf = ((1.0f - GUIDE_SMOOTH) * (snap[bin] / total) + GUIDE_SMOOTH / GUIDE_BINS) /
+               GUIDE_BIN_SOLID_ANGLE;
+    }
+    return 1;
+}
+
+static void guide_train(guide *g, int cell, int bin, float weight) {
+    if (g->frozen || !(weight > 0.0f) || weight > 1e6f) return;
+    nmutex_lock(&g->lock);
+    g->bins[cell * GUIDE_BINS + bin] += weight;
+    g->cell_total[cell] += weight;
+    nmutex_unlock(&g->lock);
+}
 
 /* ------------------------------------------------- manifold next event estimation
  *
@@ -580,6 +712,8 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
     float prev_pdf = 1.0f;
     v3 prev_p = v3_make(0, 0, 0);
     float u0 = smp_next(sm), u1 = smp_next(sm), lu = smp_next(sm), lv = smp_next(sm), ul = smp_next(sm);
+    struct { int cell, bin; float beta_lum, lum_before; } grec[24];
+    int ngrec = 0;
     *px = sm->fixed_film ? sm->fx : u0 * (float)st->width;
     *py = sm->fixed_film ? sm->fy : u1 * (float)st->height;
     if (st->mode == NORA_MODE_SPECTRAL) swl_sample(w, ul);
@@ -672,7 +806,10 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                         sr.tmin = 0.0f;
                         sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
                         if (!nora_occluded(s, &sr)) {
-                            float wgt = power_heur(pdf_l, bpdf);
+                            float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
+                                ? (1.0f - GUIDE_MIX) * bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), wi)
+                                : bpdf;
+                            float wgt = power_heur(pdf_l, mix_pdf);
                             L = sp_add(L, sp_scale(sp_mul(sp_mul(beta, f), Le), wgt / pdf_l));
                         }
                     }
@@ -688,7 +825,49 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         {
             float a0 = smp_next(sm), a1 = smp_next(sm), a2 = smp_next(sm), a3 = smp_next(sm);
             float urr = smp_next(sm);
-            if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
+            int guided = 0;
+            if (tc->guide && nora_bsdf_has_nondelta(&b)) {
+                float ug = smp_next(sm), ug1 = smp_next(sm), ug2 = smp_next(sm), ug3 = smp_next(sm), ug4 = smp_next(sm), ug5 = smp_next(sm);
+                int cell = guide_cell(tc->guide, it.p);
+                v3 gdir;
+                float gpdf = 0.0f;
+                if (ug < GUIDE_MIX && guide_sample(tc->guide, cell, ug1, ug2, ug3, ug4, ug5, &gdir, &gpdf)) {
+                    float bpdf = 0.0f;
+                    sp4 f = nora_bsdf_eval(&b, wo, gdir, &bpdf);
+                    float mix = GUIDE_MIX * gpdf + (1.0f - GUIDE_MIX) * bpdf;
+                    /* a guided direction with no BSDF response terminates
+                     * the path; falling back to BSDF sampling would break
+                     * the mixture pdf accounting */
+                    bs.wi = gdir;
+                    bs.weight = mix > 0.0f ? sp_scale(f, 1.0f / mix) : sp_const(0);
+                    bs.pdf = mix;
+                    bs.delta = 0;
+                    guided = 1;
+                }
+                if (!guided) {
+                    if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
+                    if (!bs.delta) {
+                        float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, cell, bs.wi);
+                        if (mix > 0.0f) {
+                            bs.weight = sp_scale(bs.weight, bs.pdf / mix);
+                            bs.pdf = mix;
+                        }
+                    }
+                }
+                if (!bs.delta && depth <= 1 && ngrec < 24) {
+                    v3 brgb = sp_to_rgb(w, beta);
+                    grec[ngrec].cell = cell;
+                    grec[ngrec].bin = guide_bin(bs.wi);
+                    grec[ngrec].beta_lum = 0.2126f * brgb.x + 0.7152f * brgb.y + 0.0722f * brgb.z;
+                    {
+                        v3 lrgb = sp_to_rgb(w, L);
+                        grec[ngrec].lum_before = 0.2126f * lrgb.x + 0.7152f * lrgb.y + 0.0722f * lrgb.z;
+                    }
+                    ngrec++;
+                }
+            } else {
+                if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
+            }
             beta = sp_mul(beta, bs.weight);
             specular = bs.delta;
             prev_pdf = bs.pdf;
@@ -707,6 +886,17 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
     }
     (void)prev_p;
     if (sp_has_nan(L)) return sp_const(0);
+    if (tc->guide && ngrec > 0) {
+        v3 lrgb = sp_to_rgb(w, L);
+        float llum = 0.2126f * lrgb.x + 0.7152f * lrgb.y + 0.0722f * lrgb.z;
+        int gi;
+        if (llum > 0.0f)
+            for (gi = 0; gi < ngrec; gi++) {
+                float wgt = grec[gi].beta_lum > 1e-6f ? (llum - grec[gi].lum_before) / grec[gi].beta_lum : 0.0f;
+                if (wgt > 10.0f) wgt = 10.0f;
+                guide_train(tc->guide, grec[gi].cell, grec[gi].bin, wgt);
+            }
+    }
     return L;
 }
 
@@ -1340,6 +1530,10 @@ struct nora_render {
     /* PT: next row unit to claim (all claimed units are completed when the workers stop) */
     volatile int64_t next_unit;
     /* MLT */
+    guide *guide;
+    int guide_trained;
+    int64_t pt_units_override;
+    double train_deadline;
     float *boot_I;
     double b;
     float *boot_cdf;
@@ -1366,6 +1560,7 @@ static void splat(float *film, int w, int h, float px, float py, v3 c) {
 
 static int time_up(nora_render *r) {
     if (r->stop) return 1;
+    if (r->train_deadline > 0.0 && ntime_now() >= r->train_deadline) return 1;
     if (r->st.time_limit > 0.0f && ntime_now() - r->t_start >= (double)r->st.time_limit) return 1;
     return 0;
 }
@@ -1391,7 +1586,7 @@ static void pt_worker(void *arg) {
     worker *wk = (worker *)arg;
     nora_render *r = wk->r;
     const int W = r->st.width, H = r->st.height;
-    const int64_t units = pt_units(r);
+    const int64_t units = r->pt_units_override > 0 ? r->pt_units_override : pt_units(r);
     smp sm;
     swl w;
     memset(&sm, 0, sizeof sm);
@@ -1561,7 +1756,28 @@ static void master_fn(void *arg) {
     r->t_start = ntime_now();
     if (integrator_is_ptlike(r->st.integrator)) {
         r->phase = PHASE_RENDER;
-        run_workers(r, pt_worker);
+        if (r->guide && !r->guide_trained && !r->stop) {
+            /* train on a discarded first slice, then freeze the guide so
+             * the rendered estimator uses a fixed distribution */
+            int i;
+            size_t npix = (size_t)r->st.width * r->st.height;
+            r->pt_units_override = pt_units(r) / 4;
+            if (r->pt_units_override < 1) r->pt_units_override = 1;
+            if (r->st.time_limit > 0.0f)
+                r->train_deadline = r->t_start + 0.2 * (double)r->st.time_limit;
+            run_workers(r, pt_worker);
+            r->train_deadline = 0.0;
+            r->pt_units_override = 0;
+            r->next_unit = 0;
+            r->done = 0;
+            for (i = 0; i < r->nthreads; i++) {
+                memset(r->workers[i].film, 0, npix * 3 * sizeof(float));
+                if (r->workers[i].count) memset(r->workers[i].count, 0, npix * sizeof(float));
+            }
+            r->guide->frozen = 1;
+            r->guide_trained = 1;
+        }
+        if (!r->stop) run_workers(r, pt_worker);
     } else {
         int i;
         if (!r->chains_ready) {
@@ -1599,6 +1815,7 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
     r = (nora_render *)calloc(1, sizeof *r);
     if (!r) return NULL;
     r->scene = scene;
+    if (st->guiding && st->integrator == NORA_INT_PT) r->guide = guide_create(scene);
     r->st = *st;
     if (r->st.spp <= 0) r->st.spp = 1;
     if (r->st.max_depth <= 0) r->st.max_depth = 10;
@@ -1625,6 +1842,7 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
             wk->tc.st = &r->st;
             wk->tc.osl = osl_exec_create();
             wk->tc.eps = 1e-4f * (e > 1.0f ? e : 1.0f);
+            wk->tc.guide = r->guide;
             wk->tc.has_specular = 0;
             {
                 int mi;
@@ -1780,6 +1998,7 @@ void nora_render_destroy(nora_render *r) {
         osl_exec_free(r->workers[i].tc.osl);
     }
     free(r->workers);
+    guide_destroy(r->guide);
     free(r->boot_I);
     free(r->boot_cdf);
     if (r->chains) for (i = 0; i < r->nchains; i++) free(r->chains[i].m.X);
