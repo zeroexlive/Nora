@@ -54,6 +54,7 @@ file carries the render settings).
   connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
+- First-hit AOVs (`--aov PREFIX`): albedo, shading normal and depth PFMs for denoising.
 - Homogeneous participating medium (`--medium SS,SA,G` or scene `medium`): analog free-flight
   sampling, Henyey-Greenstein phase sampling and volume next event estimation with transmittance,
   in PT/MLT. Grey (scalar) coefficients in spectral mode.

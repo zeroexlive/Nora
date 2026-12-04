@@ -40,6 +40,7 @@ static void usage(void) {
         "  --seed N              random seed\n"
         "  --guiding             practical path guiding (pt only)\n"
         "  --medium SS,SA,G      homogeneous medium scattering, absorption, HG g\n"
+        "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -108,7 +109,7 @@ int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
     int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, no_render = 0, interrupted = 0;
-    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL;
+    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL, *aov_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
     uint64_t hash;
@@ -176,6 +177,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
+        else if (!strcmp(a, "--aov")) aov_prefix = NEXT();
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
         else if (!strcmp(a, "--env-intensity")) { env_intensity = (float)atof(NEXT()); have_env_intensity = 1; }
@@ -329,6 +331,24 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!quiet) printf("nora: wrote %s\n", outputs[i]);
+    }
+    if (aov_prefix) {
+        float *alb = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
+        float *nrm = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
+        float *dep = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
+        char path[1024];
+        if (!alb || !nrm || !dep || nora_render_aovs(s, &st, alb, nrm, dep) != 0) {
+            fprintf(stderr, "nora-cli: AOV render failed\n");
+            return 1;
+        }
+        snprintf(path, sizeof path, "%s-albedo.pfm", aov_prefix);
+        nora_write_pfm(path, alb, st.width, st.height);
+        snprintf(path, sizeof path, "%s-normal.pfm", aov_prefix);
+        nora_write_pfm(path, nrm, st.width, st.height);
+        snprintf(path, sizeof path, "%s-depth.pfm", aov_prefix);
+        nora_write_pfm(path, dep, st.width, st.height);
+        if (!quiet) printf("nora: wrote AOVs %s-{albedo,normal,depth}.pfm\n", aov_prefix);
+        free(alb); free(nrm); free(dep);
     }
     free(img);
     nora_scene_destroy(s);
