@@ -80,6 +80,22 @@ void test_scenefile(void) {
     roundtrip(s, &st, "cornell-glass");
     nora_scene_destroy(s);
 
+    /* environment map: path, intensity and rotation round-trip, and the map
+     * file is a hot-reload dependency */
+    {
+        char grid[1024], deps[16][1024];
+        int nd, k, have_grid = 0;
+        snprintf(grid, sizeof grid, "%s/scenes/grid.png", NORA_SOURCE_DIR);
+        s = nora_scene_cornell(0);
+        CHECK(nora_scene_set_env_map(s, grid, 2.5f, 30.0f) == 0);
+        CHECK(nora_scene_set_env_map(s, "missing-env-map.hdr", 1.0f, 0.0f) != 0);
+        roundtrip(s, &st, "cornell + environment map");
+        nd = nora_scene_dependencies(s, deps, 16);
+        for (k = 0; k < nd; k++) if (strstr(deps[k], "grid.png")) have_grid = 1;
+        CHECK(have_grid);
+        nora_scene_destroy(s);
+    }
+
     /* OBJ with MTL, a texture and an OSL file; plus an inline OSL and an inline graph material */
     {
         char obj[1024], dir[1024];

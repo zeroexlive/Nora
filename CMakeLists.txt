@@ -130,7 +130,7 @@ if(NORA_BUILD_TESTS)
     target_link_libraries(nora_tests PRIVATE nora_core nora_graph)
     target_compile_definitions(nora_tests PRIVATE NORA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     nora_warnings(nora_tests)
-    foreach(suite spectrum bsdf bvh obj osl graph render scenefile edit watch raster checkpoint)
+    foreach(suite spectrum bsdf bvh obj osl graph render env scenefile edit watch raster checkpoint)
         add_test(NAME ${suite} COMMAND nora_tests ${suite})
     endforeach()
 
@@ -160,6 +160,9 @@ if(NORA_BUILD_TESTS)
              --shader ${CMAKE_CURRENT_SOURCE_DIR}/examples/shaders/checker.osl --material Floor -o ${CMAKE_CURRENT_BINARY_DIR}/smoke_obj.png)
     add_test(NAME cli_graph COMMAND nora-cli cornell --integrator pt --spp 2 --width 48 --height 48 -q
              --graph ${CMAKE_CURRENT_SOURCE_DIR}/examples/graphs/copper.json --material White -o ${CMAKE_CURRENT_BINARY_DIR}/smoke_graph.png)
+    add_test(NAME cli_env_map COMMAND nora-cli cornell --integrator pt --spp 2 --width 48 --height 48 -q
+             --env-map ${CMAKE_CURRENT_SOURCE_DIR}/scenes/grid.png --env-intensity 2 --env-rotation 30
+             -o ${CMAKE_CURRENT_BINARY_DIR}/smoke_env_map.png)
 endif()
 
 install(TARGETS nora-cli RUNTIME DESTINATION bin)

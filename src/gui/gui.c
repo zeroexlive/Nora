@@ -148,6 +148,7 @@ struct nora_gui {
     char scene_path[512];       /* path fields used when there is no file dialog */
     char import_path[512];
     char export_path[512];
+    char env_path[512];         /* equirectangular environment map */
     char ckpt_path[512];
     char err[512];
     gui_log log;
@@ -289,6 +290,21 @@ static void scene_changed(nora_gui *g) {
     nora_scene_invalidate(g->scene);
     if (g->view_mode == VIEW_RENDER) nora_scene_build(g->scene);
     restart_preview(g);
+}
+
+static void watch_update(nora_gui *g);
+
+static void load_env_map(nora_gui *g, const char *path) {
+    if (nora_scene_set_env_map(g->scene, path, g->scene->env_intensity, g->scene->env_rotation) != 0) {
+        logf_(g, "environment map: cannot load %s", path);
+        snprintf(g->err, sizeof g->err, "cannot load environment map %.400s", path);
+        return;
+    }
+    g->scene->env_color = v3_make(0, 0, 0);   /* the map replaces the constant environment */
+    logf_(g, "environment map %s (%dx%d)", path,
+          g->scene->texs[g->scene->env_tex].w, g->scene->texs[g->scene->env_tex].h);
+    scene_changed(g);
+    if (g->hot_reload) watch_update(g);
 }
 
 static void camera_changed(nora_gui *g) {
@@ -980,6 +996,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     snprintf(g->scene_path, sizeof g->scene_path, "scene.nora");
     snprintf(g->import_path, sizeof g->import_path, "model.obj");
     snprintf(g->export_path, sizeof g->export_path, "export.obj");
+    snprintf(g->env_path, sizeof g->env_path, "sky.hdr");
     snprintf(g->ckpt_path, sizeof g->ckpt_path, "render.nrck");
     for (i = 0; i < 7; i++) g->open[i] = true;
     logf_(g, "Nora 0.2.0 - Metropolis light transport, RGB and spectral");
@@ -1543,6 +1560,18 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
     cui_separator(ui);
     if (cui_slider(ui, "Exposure (EV)", &g->exposure, -5, 5, .show_value = true, .format = "%.1f")) g->tex_dirty = 1;
     if (cui_select(ui, "tonemap", tms, 3, &g->tonemap_idx, .label = "Tone mapping")) g->tex_dirty = 1;
+    cui_separator(ui);
+    cui_label(ui, "Environment");
+    cui_input(ui, "env_path", g->env_path, sizeof g->env_path, .label = "Environment map (.hdr, .png, .jpg)");
+    if (cui_button(ui, "Load environment map", .size = CUI_SIZE_SM)) load_env_map(g, g->env_path);
+    if (g->scene->env_tex >= 0 && g->scene->env_tex < g->scene->ntexs) {
+        cui_textf(ui, "%s (%dx%d)", g->scene->texs[g->scene->env_tex].path,
+                  g->scene->texs[g->scene->env_tex].w, g->scene->texs[g->scene->env_tex].h);
+        if (cui_slider(ui, "Environment intensity", &g->scene->env_intensity, 0.0f, 4.0f,
+                       .show_value = true, .format = "%.2f")) scene_changed(g);
+        if (cui_slider(ui, "Environment rotation", &g->scene->env_rotation, -180.0f, 180.0f,
+                       .show_value = true, .format = "%.0f deg")) scene_changed(g);
+    }
     cui_separator(ui);
     cui_label(ui, "Files");
     if (cui_switch(ui, "Hot reload (watch the scene's files)", &g->hot_reload) && g->hot_reload) watch_update(g);

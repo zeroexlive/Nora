@@ -207,8 +207,8 @@ static sp4 light_emission(tctx *tc, int tri, float b1, float b2, v3 dir, const s
     return lb.Le;
 }
 
-static sp4 env_radiance(const nora_scene *s, const swl *w) {
-    return sp_from_rgb_illum(w, s->env_color);
+static sp4 env_radiance(const nora_scene *s, v3 dir, const swl *w) {
+    return sp_from_rgb_illum(w, nora_scene_env_radiance(s, dir));
 }
 
 /* One path. Consumes the sampler in a fixed order per vertex. Writes film position. */
@@ -233,10 +233,11 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         nora_bsdf_sample bs;
         v3 wo;
         if (!nora_intersect(s, &ray, &hit)) {
-            if (v3_maxc(s->env_color) > 0.0f) {
-                sp4 Le = env_radiance(s, w);
+            if (nora_scene_has_env(s)) {
+                sp4 Le = env_radiance(s, ray.d, w);
                 float wgt = 1.0f;
-                if (!specular && s->env_prob > 0.0f) wgt = power_heur(prev_pdf, s->env_prob / (4.0f * NORA_PI));
+                if (!specular && s->env_prob > 0.0f)
+                    wgt = power_heur(prev_pdf, s->env_prob * nora_scene_env_pdf(s, ray.d));
                 L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt));
             }
             break;
@@ -271,10 +272,11 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 float dist = NORA_INFF, pdf_l = 0.0f;
                 sp4 Le = sp_const(0);
                 if (s->env_prob > 0.0f && uls < s->env_prob) {
-                    float z = 1.0f - 2.0f * ua, r = nsafe_sqrt(1.0f - z * z), phi = 2.0f * NORA_PI * ub;
-                    wi = v3_make(r * cosf(phi), r * sinf(phi), z);
-                    pdf_l = s->env_prob / (4.0f * NORA_PI);
-                    Le = env_radiance(s, w);
+                    float pdf_env = 0.0f;
+                    if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
+                        pdf_l = s->env_prob * pdf_env;
+                        Le = env_radiance(s, wi, w);
+                    }
                 } else if (s->nlights > 0) {
                     float uu = s->env_prob > 0.0f ? (uls - s->env_prob) / (1.0f - s->env_prob) : uls;
                     int lo = 0, hi = s->nlights - 1, li, tri;
