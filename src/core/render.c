@@ -827,6 +827,44 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
 }
 
 /* One path. Consumes the sampler in a fixed order per vertex. Writes film position. */
+
+/* Heterogeneous medium density: value-noise fbm in [0,1], mean ~0.5. */
+static float med_hash(int x, int y, int z) {
+    uint32_t h = (uint32_t)(x * 374761393 + y * 668265263 + z * 2147483647);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) >> 8) * (1.0f / 16777216.0f);
+}
+static float med_noise(v3 p) {
+    int xi = (int)floorf(p.x), yi = (int)floorf(p.y), zi = (int)floorf(p.z);
+    float xf = p.x - xi, yf = p.y - yi, zf = p.z - zi;
+    float u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+    float c000 = med_hash(xi, yi, zi), c100 = med_hash(xi + 1, yi, zi);
+    float c010 = med_hash(xi, yi + 1, zi), c110 = med_hash(xi + 1, yi + 1, zi);
+    float c001 = med_hash(xi, yi, zi + 1), c101 = med_hash(xi + 1, yi, zi + 1);
+    float c011 = med_hash(xi, yi + 1, zi + 1), c111 = med_hash(xi + 1, yi + 1, zi + 1);
+    return ((c000 * (1 - u) + c100 * u) * (1 - v) + (c010 * (1 - u) + c110 * u) * v) * (1 - w) +
+           ((c001 * (1 - u) + c101 * u) * (1 - v) + (c011 * (1 - u) + c111 * u) * v) * w;
+}
+static float med_density(const nora_scene *s, v3 p) {
+    float sc = s->medium_hetero;
+    v3 q = v3_scale(p, sc);
+    float d = 0.65f * med_noise(q) + 0.35f * med_noise(v3_scale(q, 2.7f));
+    return d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+}
+static float med_transmittance(const nora_scene *s, v3 o, v3 d, float dist) {
+    float sigma_t = s->medium_ss + s->medium_sa;
+    if (sigma_t <= 0.0f || dist >= NORA_INFF) return sigma_t <= 0.0f ? 1.0f : 0.0f;
+    if (s->medium_hetero <= 0.0f) return expf(-sigma_t * dist);
+    {
+        /* ratio-tracking style estimate: average density along segment */
+        float acc = 0.0f;
+        int i;
+        for (i = 0; i < 8; i++)
+            acc += med_density(s, v3_add(o, v3_scale(d, dist * ((float)i + 0.5f) / 8.0f)));
+        return expf(-sigma_t * dist * acc / 8.0f);
+    }
+}
+
 static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
     const nora_scene *s = tc->s;
     const nora_settings *st = tc->st;
@@ -854,9 +892,26 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         /* homogeneous medium: analog free-flight sampling */
         if (s->medium_ss + s->medium_sa > 0.0f) {
             float sigma_t = s->medium_ss + s->medium_sa;
-            float uff = smp_next(sm);
-            float t_scat = -logf(1.0f - uff * 0.999999f) / sigma_t;
             float t_surf = has_hit ? hit.t : NORA_INFF;
+            float t_scat;
+            if (s->medium_hetero > 0.0f) {
+                /* delta tracking against majorant sigma_t (density <= 1) */
+                float t = 0.0f;
+                int steps;
+                t_scat = NORA_INFF;
+                for (steps = 0; steps < 256; steps++) {
+                    float uff = smp_next(sm);
+                    t += -logf(1.0f - uff * 0.999999f) / sigma_t;
+                    if (t >= t_surf) break;
+                    if (smp_next(sm) < med_density(s, v3_add(ray.o, v3_scale(ray.d, t)))) {
+                        t_scat = t;
+                        break;
+                    }
+                }
+            } else {
+                float uff = smp_next(sm);
+                t_scat = -logf(1.0f - uff * 0.999999f) / sigma_t;
+            }
             if (t_scat < t_surf) {
                 v3 vp = v3_add(ray.o, v3_scale(ray.d, t_scat));
                 float albedo = s->medium_ss / sigma_t;
@@ -910,7 +965,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                         sr.o = vp; sr.d = wi; sr.tmin = tc->eps;
                         sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
                         if (!nora_occluded(s, &sr)) {
-                            float tr = dist < NORA_INFF ? expf(-sigma_t * dist) : 0.0f;
+                            float tr = med_transmittance(s, vp, wi, dist);
                             float wgt = power_heur(pdf_l, phase);
                             L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt * phase * tr / pdf_l));
                         }
@@ -1051,8 +1106,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 sr.tmin = 0.0f;
                 sr.tmax = sel_dist < NORA_INFF ? sel_dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
                 if (!nora_occluded(s, &sr)) {
-                    float med_tr = (s->medium_ss + s->medium_sa > 0.0f && sel_dist < NORA_INFF)
-                        ? expf(-(s->medium_ss + s->medium_sa) * sel_dist) : 1.0f;
+                    float med_tr = med_transmittance(s, it.p, sel_wi, sel_dist);
                     float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
                         ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), sel_wi)
                         : sel_bpdf;

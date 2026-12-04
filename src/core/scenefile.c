@@ -137,6 +137,7 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         jb_puts(&b, ",\n  \"medium\": { \"sigma_s\": "); wf(&b, s->medium_ss);
         jb_puts(&b, ", \"sigma_a\": "); wf(&b, s->medium_sa);
         jb_puts(&b, ", \"g\": "); wf(&b, s->medium_g);
+        jb_puts(&b, ", \"hetero\": "); wf(&b, s->medium_hetero);
         jb_puts(&b, " }");
     }
     if (s->env_tex >= 0 && s->env_tex < s->ntexs) {
@@ -384,6 +385,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             s->medium_ss = rf(med, "sigma_s", 0.0f);
             s->medium_sa = rf(med, "sigma_a", 0.0f);
             s->medium_g = rf(med, "g", 0.0f);
+            s->medium_hetero = rf(med, "hetero", 0.0f);
         }
     }
     {
