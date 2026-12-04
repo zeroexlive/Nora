@@ -103,11 +103,14 @@ typedef struct mlt_state {
 } mlt_state;
 
 typedef struct smp {
-    int kind;          /* 0 independent, 1 MLT */
+    int kind;          /* 0 independent, 1 MLT, 2 Sobol */
     pcg32 rng;
     mlt_state *m;
     int fixed_film;    /* PT: the film position is given (stratified per pixel) */
     float fx, fy;
+    uint32_t sobol_n;      /* sample index within pixel */
+    int sobol_dim;
+    uint32_t sobol_scramble;
 } smp;
 
 static void mlt_reset(mlt_state *m, uint64_t seed, uint64_t index, float p_large, float sigma) {
@@ -188,8 +191,64 @@ static void mlt_ensure(mlt_state *m, int i) {
     x->mod = m->iter;
 }
 
+
+/* Sobol low-discrepancy sequence (dims up to 32). Direction numbers from
+ * primitive polynomials over GF(2) with unit initial values; digital-shift
+ * scrambling per pixel preserves the net property. */
+static const uint32_t sobol_poly[32] = {
+    1, 3, 7, 11, 13, 19, 25, 37, 41, 47, 55, 59, 61, 67, 71, 79,
+    87, 91, 97, 103, 109, 115, 121, 131, 137, 143, 145, 157, 167, 171, 179, 185
+};
+static float sobol_value(uint32_t n, int dim, uint32_t scramble) {
+    uint32_t v[32];
+    int k;
+    uint32_t g, x = 0;
+    if (dim <= 0) {
+        /* van der Corput radical inverse */
+        uint32_t bits = n;
+        bits = (bits << 16) | (bits >> 16);
+        bits = ((bits & 0x00ff00ffu) << 8) | ((bits & 0xff00ff00u) >> 8);
+        bits = ((bits & 0x0f0f0f0fu) << 4) | ((bits & 0xf0f0f0f0u) >> 4);
+        bits = ((bits & 0x33333333u) << 2) | ((bits & 0xccccccccu) >> 2);
+        bits = ((bits & 0x55555555u) << 1) | ((bits & 0xaaaaaaaau) >> 1);
+        return (float)((bits ^ scramble) >> 8) * (1.0f / 16777216.0f);
+    }
+    if (dim > 31) dim = 31;
+    {
+        static uint32_t cache[32][32];
+        static int cache_ready = 0;
+        if (!cache_ready) {
+            int d;
+            for (d = 1; d < 32; d++) {
+                uint32_t p2 = sobol_poly[d];
+                int s2 = 0, k2;
+                while ((p2 >> (s2 + 1)) != 0) s2++;
+                for (k2 = 0; k2 < s2; k2++) cache[d][k2] = 1u << (31 - k2);
+                for (k2 = s2; k2 < 32; k2++) {
+                    uint32_t val = cache[d][k2 - s2] ^ (cache[d][k2 - s2] >> s2);
+                    int j;
+                    for (j = 1; j < s2; j++)
+                        if ((p2 >> (s2 - j)) & 1u) val ^= cache[d][k2 - j];
+                    cache[d][k2] = val;
+                }
+            }
+            cache_ready = 1;
+        }
+        for (k = 0; k < 32; k++) v[k] = cache[dim][k];
+    }
+    g = n ^ (n >> 1);
+    for (k = 0; g; k++, g >>= 1)
+        if (g & 1u) x ^= v[k];
+    return (float)((x ^ scramble) >> 8) * (1.0f / 16777216.0f);
+}
+
 static float smp_next(smp *s) {
     if (s->kind == 0) return pcg32_float(&s->rng);
+    if (s->kind == 2) {
+        int dim = s->sobol_dim++;
+        uint32_t scr = (uint32_t)nhash64((uint64_t)s->sobol_scramble * 0x9E3779B97F4A7C15ULL + (uint64_t)dim * 0xBF58476D1CE4E5B9ULL);
+        return sobol_value(s->sobol_n, dim, scr);
+    }
     {
         mlt_state *m = s->m;
         int i = m->index++;
@@ -1667,6 +1726,7 @@ typedef struct worker {
     nthread th;
     float *film;      /* rgb */
     float *count;     /* PT: samples per pixel */
+    float *adapt_m2;  /* adaptive: sum of squared luminance (phase 1) */
     tctx tc;
     int64_t accepted, proposed;
     int64_t accepted_large, proposed_large, accepted_small, proposed_small;
@@ -1703,6 +1763,9 @@ struct nora_render {
     guide *guide;
     int guide_trained;
     int64_t pt_units_override;
+    float *adapt_p;        /* adaptive keep probability per pixel, or NULL */
+    int adapt_start_pass;
+    int adapt_done;
     double train_deadline;
     float *boot_I;
     double b;
@@ -1768,20 +1831,45 @@ static void pt_worker(void *arg) {
         if (u >= units) { natomic_add64(&r->next_unit, -1); break; }
         pass = (int)(u / H);
         y = (int)(u % H);
-        sm.kind = 0;
+        sm.kind = r->st.sobol ? 2 : 0;
         pcg32_seed(&sm.rng, nhash64(r->st.seed ^ ((uint64_t)u * 0x2545F4914F6CDD1DULL)), (uint64_t)pass * 2654435761u + 1u);
         for (x = 0; x < W; x++) {
-            float px, py;
+            float px, py, weight = 1.0f;
             sp4 L;
             v3 c;
+            size_t pidx = (size_t)y * W + x;
+            {
+            int reps = 1, rep;
+            if (r->adapt_p && pass >= r->adapt_start_pass) {
+                float q = r->adapt_p[pidx];
+                uint32_t h = (uint32_t)nhash64(r->st.seed ^ ((uint64_t)pass * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)pidx);
+                reps = (int)q + ((float)(h >> 8) * (1.0f / 16777216.0f) < q - (float)(int)q ? 1 : 0);
+                weight = 1.0f / q;
+                if (reps == 0) { wk->count[pidx] += 1.0f; continue; }
+            }
+            for (rep = 0; rep < reps; rep++) {
+            sm.sobol_n = (uint32_t)(pass * 4 + rep);
+            sm.sobol_dim = 0;
+            sm.sobol_scramble = (uint32_t)nhash64(r->st.seed ^ (uint64_t)pidx * 0x2545F4914F6CDD1DULL);
             sm.fixed_film = 1;
-            sm.fx = (float)x + pcg32_float(&sm.rng);
-            sm.fy = (float)y + pcg32_float(&sm.rng);
+            if (r->st.sobol) {
+                sm.fx = (float)x + sobol_value((uint32_t)pass, 0, sm.sobol_scramble);
+                sm.fy = (float)y + sobol_value((uint32_t)pass, 1, sm.sobol_scramble ^ 0x85ebca6bu);
+            } else {
+                sm.fx = (float)x + pcg32_float(&sm.rng);
+                sm.fy = (float)y + pcg32_float(&sm.rng);
+            }
             L = trace_any(&wk->tc, &sm, &w, &px, &py, wk->film);
             c = sp_to_rgb(&w, L);
             if (!(c.x == c.x) || !(c.y == c.y) || !(c.z == c.z)) c = v3_make(0, 0, 0);
-            splat(wk->film, W, H, px, py, c);
-            wk->count[(size_t)y * W + x] += 1.0f;
+            if (wk->adapt_m2 && !r->adapt_p) {
+                float lum = rgb_lum(c);
+                wk->adapt_m2[pidx] += lum * lum;
+            }
+            splat(wk->film, W, H, px, py, v3_scale(c, weight));
+            }
+            wk->count[pidx] += 1.0f;
+            }
         }
         natomic_add64(&r->done, W);
     }
@@ -1947,6 +2035,53 @@ static void master_fn(void *arg) {
             r->guide->frozen = 1;
             r->guide_trained = 1;
         }
+        if (r->st.adaptive && r->st.integrator == NORA_INT_PT && r->st.spp >= 16 &&
+            !r->adapt_done && !r->stop) {
+            /* phase 1: uniform quarter of the budget, estimate per-pixel
+             * variance; phase 2 keeps samples with probability proportional
+             * to stddev (weight-corrected, so the estimator stays unbiased) */
+            int i;
+            size_t npix = (size_t)r->st.width * r->st.height, pi;
+            double mean_sd = 0.0;
+            r->adapt_start_pass = r->st.spp / 4;
+            r->pt_units_override = (int64_t)r->adapt_start_pass * r->st.height;
+            run_workers(r, pt_worker);
+            r->pt_units_override = 0;
+            r->adapt_p = (float *)malloc(npix * sizeof(float));
+            if (r->adapt_p) {
+                for (pi = 0; pi < npix; pi++) {
+                    double sum = 0.0, m2 = 0.0, cnt = 0.0, mean, var, sd;
+                    for (i = 0; i < r->nthreads; i++) {
+                        sum += rgb_lum(v3_make(r->workers[i].film[pi * 3], r->workers[i].film[pi * 3 + 1], r->workers[i].film[pi * 3 + 2]));
+                        if (r->workers[i].adapt_m2) m2 += r->workers[i].adapt_m2[pi];
+                        if (r->workers[i].count) cnt += r->workers[i].count[pi];
+                    }
+                    mean = cnt > 0.0 ? sum / cnt : 0.0;
+                    var = cnt > 1.0 ? m2 / cnt - mean * mean : 0.0;
+                    sd = var > 0.0 ? sqrt(var) : 0.0;
+                    r->adapt_p[pi] = (float)sd;
+                    mean_sd += sd;
+                }
+                mean_sd /= (double)npix;
+                {
+                    int iter;
+                    for (pi = 0; pi < npix; pi++)
+                        r->adapt_p[pi] = mean_sd > 0.0 ? (float)(r->adapt_p[pi] / mean_sd) : 1.0f;
+                    for (iter = 0; iter < 4; iter++) {
+                        double mq = 0.0;
+                        for (pi = 0; pi < npix; pi++) {
+                            float q = r->adapt_p[pi];
+                            r->adapt_p[pi] = q < 0.25f ? 0.25f : (q > 4.0f ? 4.0f : q);
+                            mq += r->adapt_p[pi];
+                        }
+                        mq /= (double)npix;
+                        if (mq <= 0.0) break;
+                        for (pi = 0; pi < npix; pi++) r->adapt_p[pi] = (float)(r->adapt_p[pi] / mq);
+                    }
+                }
+            }
+            r->adapt_done = 1;
+        }
         if (!r->stop) run_workers(r, pt_worker);
     } else {
         int i;
@@ -2008,6 +2143,7 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
             wk->id = i;
             wk->film = (float *)calloc(npix * 3, sizeof(float));
             wk->count = integrator_is_ptlike(r->st.integrator) ? (float *)calloc(npix, sizeof(float)) : NULL;
+            wk->adapt_m2 = (r->st.adaptive && r->st.integrator == NORA_INT_PT) ? (float *)calloc(npix, sizeof(float)) : NULL;
             wk->tc.s = scene;
             wk->tc.st = &r->st;
             wk->tc.osl = osl_exec_create();
@@ -2165,10 +2301,12 @@ void nora_render_destroy(nora_render *r) {
     for (i = 0; i < r->nthreads; i++) {
         free(r->workers[i].film);
         free(r->workers[i].count);
+        free(r->workers[i].adapt_m2);
         osl_exec_free(r->workers[i].tc.osl);
     }
     free(r->workers);
     guide_destroy(r->guide);
+    free(r->adapt_p);
     free(r->boot_I);
     free(r->boot_cdf);
     if (r->chains) for (i = 0; i < r->nchains; i++) free(r->chains[i].m.X);

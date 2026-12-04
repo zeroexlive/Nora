@@ -321,6 +321,16 @@ void test_render(void) {
     CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
     st.guiding = 0;
     printf("  mean luminance: pt+guiding %.4f (pt %.4f)\n", mean_lum(b, W * H), la);
+    st.sobol = 1; st.spp = 64;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    printf("  mean luminance: pt+sobol %.4f (pt %.4f)\n", mean_lum(b, W * H), la);
+    CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.08);
+    st.adaptive = 1;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    printf("  mean luminance: pt+sobol+adaptive %.4f (pt %.4f)\n", mean_lum(b, W * H), la);
+    CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.08);
+    CHECK(!has_nan(b, W * H));
+    st.sobol = 0; st.adaptive = 0;
     CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.08);
     CHECK(!has_nan(b, W * H));
     /* BDPT and multiplexed MLT agree with PT on the diffuse scene */

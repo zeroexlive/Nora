@@ -54,6 +54,7 @@ file carries the render settings).
   connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
+- Sobol low-discrepancy sampler (`--sobol`) and variance-guided adaptive sampling (`--adaptive`, PT).
 - Nishita-style analytic sky (`--sky ELEV,AZIM[,TURB]`) and thin-film interference (`film_thickness` nm on conductor/Disney).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.
