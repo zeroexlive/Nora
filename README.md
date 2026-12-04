@@ -50,6 +50,10 @@ file carries the render settings).
   strategies and balance-heuristic MIS weights from a pdf-ratio walk, including direct light view
   (s=1,t=1) and light-subpath-to-camera splats (t=1) for caustic paths. Environment starts feed the
   s=0/s=1 strategies; mesh-light vs environment selection is power-based. Depth is capped at 16.
+- Manifold next event estimation (Hanika et al. 2015) inside PT/MLT: at diffuse vertices, caustic
+  connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
+  Newton-solving the half-vector constraints from the straight seed connection, with a numeric
+  transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
 - Multiplexed MLT (`--integrator mmlt`, Hachisuka et al. 2014): the BDPT connection strategy is a
   primary-sample coordinate with a short-path prior, so PSSMLT chains explore techniques as well as
   paths; subpaths are generated only as long as the chosen strategy needs.
@@ -502,7 +506,8 @@ and progressive rendered viewport, based on LuisaRender's algorithms and the ren
 [docs/MLT-ROADMAP.md](docs/MLT-ROADMAP.md); [docs/LUISA.md](docs/LUISA.md) tracks the Luisa algorithm
 inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) and Phase 2
 (realtime viewport depth: shadow map, AO, SSR, bloom, TAA; software frame budget documented in the
-roadmap) and Phase 3 (BDPT + multiplexed MLT, power-based environment selection) are implemented;
+roadmap), Phase 3 (BDPT + multiplexed MLT, power-based environment selection) and Phase 4
+(manifold caustics via MNEE) are implemented;
 the next phases are:
 - **Manifold caustics** (MNEE, specular manifold sampling), **path guiding / ReSTIR preview /
   gradient-domain** rendering, and **volumes**.
