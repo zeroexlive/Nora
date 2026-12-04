@@ -151,6 +151,7 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         jb_printf(&b, ", \"sms\": %d", st->sms ? 1 : 0);
         jb_printf(&b, ", \"sobol\": %d", st->sobol ? 1 : 0);
         jb_printf(&b, ", \"adaptive\": %d", st->adaptive ? 1 : 0);
+        jb_printf(&b, ", \"restir\": %d", st->restir ? 1 : 0);
         jb_printf(&b, ", \"bootstrap\": %d, \"chains\": %d, \"seed\": %llu, \"time_limit\": ", st->bootstrap, st->chains,
                   (unsigned long long)st->seed);
         wf(&b, st->time_limit);
@@ -407,6 +408,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             st->sms = js_num(js_get(rnd, "sms"), st->sms) != 0.0;
             st->sobol = js_num(js_get(rnd, "sobol"), st->sobol) != 0.0;
             st->adaptive = js_num(js_get(rnd, "adaptive"), st->adaptive) != 0.0;
+            st->restir = js_num(js_get(rnd, "restir"), st->restir) != 0.0;
             st->bootstrap = (int)js_num(js_get(rnd, "bootstrap"), st->bootstrap);
             st->chains = (int)js_num(js_get(rnd, "chains"), st->chains);
             st->seed = (uint64_t)js_num(js_get(rnd, "seed"), (double)st->seed);

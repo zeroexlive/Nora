@@ -982,8 +982,16 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         }
         if (depth >= st->max_depth) break;
         if (b.n == 0) break;
-        /* next event estimation */
+        /* next event estimation (optionally ReSTIR/RIS resampled: K light
+         * candidates, reservoir-selected by target luminance, visibility
+         * traced only for the winner) */
         {
+            int cand, ncand = st->restir ? 8 : 1;
+            v3 sel_wi = v3_make(0, 0, 1);
+            float sel_dist = NORA_INFF, sel_pdf = 0.0f, sel_phat = 0.0f, wsum = 0.0f;
+            sp4 sel_Le = sp_const(0), sel_f = sp_const(0);
+            float sel_bpdf = 0.0f;
+            for (cand = 0; cand < ncand; cand++) {
             float uls = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
             if (nora_bsdf_has_nondelta(&b) && (s->nlights > 0 || s->env_prob > 0.0f)) {
                 v3 wi = v3_make(0, 0, 1);
@@ -1025,21 +1033,32 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     float bpdf;
                     sp4 f = nora_bsdf_eval(&b, wo, wi, &bpdf);
                     if (!sp_is_black(f)) {
-                        ray3 sr;
-                        sr.o = offset_origin(it.p, it.ng, wi, tc->eps);
-                        sr.d = wi;
-                        sr.tmin = 0.0f;
-                        sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
-                        if (!nora_occluded(s, &sr)) {
-                            float med_tr = (s->medium_ss + s->medium_sa > 0.0f && dist < NORA_INFF)
-                                ? expf(-(s->medium_ss + s->medium_sa) * dist) : 1.0f;
-                            float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
-                                ? (1.0f - GUIDE_MIX) * bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), wi)
-                                : bpdf;
-                            float wgt = power_heur(pdf_l, mix_pdf);
-                            L = sp_add(L, sp_scale(sp_mul(sp_mul(beta, f), Le), wgt * med_tr / pdf_l));
+                        float phat = 0.0f; { v3 pc = sp_to_rgb(w, sp_mul(f, Le)); phat = 0.2126f * pc.x + 0.7152f * pc.y + 0.0722f * pc.z; }
+                        float wi_ris = phat / pdf_l;
+                        wsum += wi_ris;
+                        if (phat > 0.0f && smp_next(sm) * wsum < wi_ris) {
+                            sel_wi = wi; sel_dist = dist; sel_pdf = pdf_l;
+                            sel_Le = Le; sel_f = f; sel_bpdf = bpdf; sel_phat = phat;
                         }
                     }
+                }
+            }
+            }
+            if (sel_pdf > 0.0f && sel_phat > 0.0f) {
+                ray3 sr;
+                sr.o = offset_origin(it.p, it.ng, sel_wi, tc->eps);
+                sr.d = sel_wi;
+                sr.tmin = 0.0f;
+                sr.tmax = sel_dist < NORA_INFF ? sel_dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
+                if (!nora_occluded(s, &sr)) {
+                    float med_tr = (s->medium_ss + s->medium_sa > 0.0f && sel_dist < NORA_INFF)
+                        ? expf(-(s->medium_ss + s->medium_sa) * sel_dist) : 1.0f;
+                    float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
+                        ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), sel_wi)
+                        : sel_bpdf;
+                    float wgt = power_heur(sel_pdf, mix_pdf);
+                    float ris_w = (wsum / (float)ncand) / sel_phat;
+                    L = sp_add(L, sp_scale(sp_mul(sp_mul(beta, sel_f), sel_Le), wgt * med_tr * ris_w));
                 }
             }
         }

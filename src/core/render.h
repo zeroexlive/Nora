@@ -28,6 +28,7 @@ typedef struct nora_settings {
     int sms;                   /* SMS seed sampling fallback for MNEE (biased, off by default) */
     int sobol;                 /* Sobol low-discrepancy sampler (PT/BDPT) */
     int adaptive;              /* variance-guided adaptive sampling (PT) */
+    int restir;                /* ReSTIR/RIS direct-light resampling preview (PT) */
 } nora_settings;
 
 void nora_settings_default(nora_settings *s);
