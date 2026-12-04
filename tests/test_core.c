@@ -376,6 +376,12 @@ void test_render(void) {
     st.integrator = NORA_INT_BDPT;
     CHECK(nora_render_blocking(s, &st, c, NULL) == 0);
     printf("  glass mean luminance: pt+mnee %.4f, bdpt %.4f\n", mean_lum(b, W * H), mean_lum(c, W * H));
+    st.integrator = NORA_INT_PT; st.sms = 1;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    st.sms = 0;
+    printf("  glass mean luminance: pt+sms %.4f\n", mean_lum(b, W * H));
+    CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
+    CHECK(!has_nan(b, W * H));
     CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
     CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
     /* homogeneous medium: PT and MLT agree in fog */

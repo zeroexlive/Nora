@@ -25,6 +25,7 @@ typedef struct nora_settings {
     int chains;                /* MLT Markov chains (default 64) */
     uint64_t seed;
     int guiding;               /* practical path guiding (PT only) */
+    int sms;                   /* SMS seed sampling fallback for MNEE (biased, off by default) */
 } nora_settings;
 
 void nora_settings_default(nora_settings *s);
