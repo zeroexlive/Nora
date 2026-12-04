@@ -325,8 +325,8 @@ static sp4 env_radiance(const nora_scene *s, v3 dir, const swl *w) {
  * render retrains it. */
 
 #define GUIDE_GRID 8
-#define GUIDE_AZ 16
-#define GUIDE_EL 8
+#define GUIDE_AZ 32
+#define GUIDE_EL 16
 #define GUIDE_BINS (GUIDE_AZ * GUIDE_EL)
 #define GUIDE_CELLS (GUIDE_GRID * GUIDE_GRID * GUIDE_GRID)
 
@@ -385,19 +385,39 @@ static int guide_bin(v3 d) {
 #define GUIDE_SMOOTH 0.01f   /* uniform smoothing mass fraction */
 #define GUIDE_MIX 0.5f      /* probability of sampling from the guide */
 
-static float guide_pdf(guide *g, int cell, v3 d) {
-    float total, w;
+static v3 guide_bin_center(int bin) {
+    int ia = bin % GUIDE_AZ, ie = bin / GUIDE_AZ;
+    float az = -NORA_PI + (ia + 0.5f) * (2.0f * NORA_PI / GUIDE_AZ);
+    float cy = -1.0f + (ie + 0.5f) * (2.0f / GUIDE_EL);
+    float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
+    return v3_make(sy * cosf(az), cy, sy * sinf(az));
+}
+/* Product distribution: guide bins weighted by cosine with the shading
+ * normal (SD-tree style directional distribution x BSDF lobe proxy). */
+static float guide_pdf(guide *g, int cell, v3 d, v3 ns) {
+    float total, w, norm = 0.0f;
+    int i;
     if (!g->frozen) nmutex_lock(&g->lock);
     total = g->cell_total[cell];
     w = g->bins[cell * GUIDE_BINS + guide_bin(d)];
+    if (total > 0.0f) {
+        for (i = 0; i < GUIDE_BINS; i++) {
+            float c = v3_dot(guide_bin_center(i), ns);
+            norm += g->bins[cell * GUIDE_BINS + i] * (c > 0.0f ? c : 0.0f);
+        }
+    }
     if (!g->frozen) nmutex_unlock(&g->lock);
-    if (total <= 0.0f) return 1.0f / (4.0f * NORA_PI);
-    return ((1.0f - GUIDE_SMOOTH) * (w / total) + GUIDE_SMOOTH / GUIDE_BINS) /
-           GUIDE_BIN_SOLID_ANGLE;
+    if (total <= 0.0f || norm <= 0.0f) return 1.0f / (4.0f * NORA_PI);
+    {
+        float c = v3_dot(d, ns);
+        float prod = w * (c > 0.0f ? c : 0.0f) / norm;
+        return ((1.0f - GUIDE_SMOOTH) * prod + GUIDE_SMOOTH / GUIDE_BINS) /
+               GUIDE_BIN_SOLID_ANGLE;
+    }
 }
 
 static int guide_sample(guide *g, int cell, float u1, float u2, float u3, float u4, float u5,
-                        v3 *dir, float *pdf) {
+                        v3 ns, v3 *dir, float *pdf) {
     float snap[GUIDE_BINS];
     float total = 0.0f, pick, acc = 0.0f;
     int i, bin = GUIDE_BINS - 1;
@@ -412,6 +432,23 @@ static int guide_sample(guide *g, int cell, float u1, float u2, float u3, float 
         *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
         *pdf = 1.0f / (4.0f * NORA_PI);
         return 1;
+    }
+    {
+        float norm = 0.0f;
+        for (i = 0; i < GUIDE_BINS; i++) {
+            float c = v3_dot(guide_bin_center(i), ns);
+            snap[i] *= c > 0.0f ? c : 0.0f;
+            norm += snap[i];
+        }
+        if (norm <= 0.0f) {
+            float cy = 2.0f * u3 - 1.0f;
+            float az = 2.0f * NORA_PI * u2;
+            float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
+            *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
+            *pdf = 1.0f / (4.0f * NORA_PI);
+            return 1;
+        }
+        total = norm;
     }
     pick = u1 * total;
     for (i = 0; i < GUIDE_BINS; i++) {
@@ -1108,7 +1145,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 if (!nora_occluded(s, &sr)) {
                     float med_tr = med_transmittance(s, it.p, sel_wi, sel_dist);
                     float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
-                        ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), sel_wi)
+                        ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), sel_wi, it.ns)
                         : sel_bpdf;
                     float wgt = power_heur(sel_pdf, mix_pdf);
                     float ris_w = (wsum / (float)ncand) / sel_phat;
@@ -1133,7 +1170,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 int cell = guide_cell(tc->guide, it.p);
                 v3 gdir;
                 float gpdf = 0.0f;
-                if (ug < GUIDE_MIX && guide_sample(tc->guide, cell, ug1, ug2, ug3, ug4, ug5, &gdir, &gpdf)) {
+                if (ug < GUIDE_MIX && guide_sample(tc->guide, cell, ug1, ug2, ug3, ug4, ug5, it.ns, &gdir, &gpdf)) {
                     float bpdf = 0.0f;
                     sp4 f = nora_bsdf_eval(&b, wo, gdir, &bpdf);
                     float mix = GUIDE_MIX * gpdf + (1.0f - GUIDE_MIX) * bpdf;
@@ -1149,7 +1186,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 if (!guided) {
                     if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
                     if (!bs.delta) {
-                        float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, cell, bs.wi);
+                        float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, cell, bs.wi, it.ns);
                         if (mix > 0.0f) {
                             bs.weight = sp_scale(bs.weight, bs.pdf / mix);
                             bs.pdf = mix;

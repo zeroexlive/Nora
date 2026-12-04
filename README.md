@@ -54,6 +54,7 @@ file carries the render settings).
   connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
+- Path guiding upgraded: 32x16 directional bins with cosine product distribution.
 - Heterogeneous media via delta tracking (`--medium-hetero SCALE`, value-noise density).
 - Gradient-domain screened-Poisson reconstruction (`--gradient LAMBDA`).
 - Texture MIP chains with trilinear LOD sampling and tangent-space normal maps (`normal_texture`/`normal_strength` in scene files).
