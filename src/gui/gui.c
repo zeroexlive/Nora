@@ -72,7 +72,7 @@ struct nora_gui {
 
     /* render settings (UI side) */
     int mode_idx, integrator_idx;
-    float p_large, exposure;
+    float p_large, sigma, exposure;
     double spp, time_limit, threads, max_depth, width, height;
     bool auto_mlt;
     int tonemap_idx;
@@ -215,6 +215,7 @@ static void base_settings(nora_gui *g, nora_settings *st) {
     st->mode = g->mode_idx ? NORA_MODE_SPECTRAL : NORA_MODE_RGB;
     st->integrator = g->integrator_idx ? NORA_INT_PT : NORA_INT_MLT;
     st->p_large = g->p_large;
+    st->sigma = g->sigma;
     st->spp = (int)g->spp;
     st->time_limit = (float)g->time_limit;
     st->threads = (int)g->threads;
@@ -227,6 +228,7 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
     g->mode_idx = st->mode == NORA_MODE_SPECTRAL;
     g->integrator_idx = st->integrator == NORA_INT_PT;
     g->p_large = st->p_large;
+    g->sigma = st->sigma;
     g->spp = st->spp;
     g->time_limit = st->time_limit;
     g->max_depth = st->max_depth;
@@ -975,6 +977,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->mode_idx = 0;
     g->integrator_idx = 0;
     g->p_large = 0.3f;
+    g->sigma = 0.005f;
     g->spp = 256;
     g->time_limit = 0;
     g->threads = 0;
@@ -1546,6 +1549,7 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
     cui_segmented(ui, "mode", modes, 2, &g->mode_idx, .full_width = true);
     cui_select(ui, "integrator", ints, 2, &g->integrator_idx, .label = "Integrator");
     cui_slider(ui, "Large step probability", &g->p_large, 0.01f, 1.0f, .show_value = true, .format = "%.2f");
+    cui_slider(ui, "MLT sigma", &g->sigma, 0.0005f, 0.05f, .show_value = true, .format = "%.4f");
     if (cui_number(ui, "spp", &g->spp, 1, 1e6, .label = g->integrator_idx ? "Samples per pixel" : "Mutations per pixel", .step = 16)) {
         if (g->render && g->render_kind == 2 && !nora_render_is_running(g->render)) nora_render_set_spp(g->render, (int)g->spp);
     }

@@ -55,7 +55,7 @@ void test_scenefile(void) {
     nora_scene *s;
     char err[512];
     nora_settings_default(&st);
-    st.width = 320; st.height = 240; st.spp = 128; st.mode = NORA_MODE_SPECTRAL; st.integrator = NORA_INT_PT; st.seed = 42;
+    st.width = 320; st.height = 240; st.spp = 128; st.mode = NORA_MODE_SPECTRAL; st.integrator = NORA_INT_PT; st.seed = 42; st.sigma = 0.0123f;
 
     /* Cornell boxes, untouched and with moved / rotated / scaled objects */
     s = nora_scene_cornell(0);
@@ -363,6 +363,62 @@ void test_raster(void) {
     }
     free(rgba); free(depth); free(ids);
     nora_scene_destroy(s);
+
+    /* material preview: interpolated normals/UVs and a base-colour texture give
+     * per-pixel variation (not one flat colour), and the environment is the
+     * background */
+    {
+        nora_scene *ts = nora_scene_create();
+        nora_material mt;
+        nora_tri tri;
+        char grid[1100];
+        int x, y, distinct = 0;
+        unsigned char seen[256];
+        memset(seen, 0, sizeof seen);
+        snprintf(grid, sizeof grid, "%s/scenes/grid.png", NORA_SOURCE_DIR);
+        nora_material_default(&mt, "preview");
+        mt.color = v3_make(1, 1, 1);
+        mt.roughness = 0.4f;
+        mt.color_tex = nora_scene_load_texture(ts, grid);
+        CHECK(mt.color_tex >= 0);
+        memset(&tri, 0, sizeof tri);
+        tri.v[0] = nora_scene_add_pos(ts, v3_make(-1.2f, -1.0f, 4.0f));
+        tri.v[1] = nora_scene_add_pos(ts, v3_make(1.2f, -1.0f, 4.0f));
+        tri.v[2] = nora_scene_add_pos(ts, v3_make(0.0f, 1.2f, 4.0f));
+        tri.n[0] = nora_scene_add_nrm(ts, v3_norm(v3_make(-0.6f, 0.0f, -1.0f)));
+        tri.n[1] = nora_scene_add_nrm(ts, v3_norm(v3_make(0.6f, 0.0f, -1.0f)));
+        tri.n[2] = nora_scene_add_nrm(ts, v3_norm(v3_make(0.0f, 0.6f, -1.0f)));
+        tri.t[0] = nora_scene_add_uv(ts, 0.0f, 0.0f);
+        tri.t[1] = nora_scene_add_uv(ts, 1.0f, 0.0f);
+        tri.t[2] = nora_scene_add_uv(ts, 0.5f, 1.0f);
+        tri.mat = nora_scene_add_material(ts, &mt);
+        tri.mesh = 0;
+        nora_scene_add_tri(ts, &tri);
+        nora_scene_add_mesh(ts, "tri", 0, 1);
+        ts->cam.pos = v3_make(0, 0, 0);
+        ts->cam.target = v3_make(0, 0, 1);
+        ts->cam.up = v3_make(0, 1, 0);
+        ts->cam.vfov_deg = 50.0f;
+        ts->env_color = v3_make(0.05f, 0.1f, 0.4f);
+        rgba = (unsigned char *)malloc((size_t)W * H * 4);
+        depth = (float *)malloc(sizeof(float) * W * H);
+        ids = (int *)malloc(sizeof(int) * W * H);
+        memset(&o, 0, sizeof o);
+        o.selected = -1;
+        CHECK(nora_raster(ts, &ts->cam, W, H, &o, rgba, depth, ids) == 1);
+        CHECK(ids[(H / 2) * W + W / 2] == 0);
+        for (y = 0; y < H; y++)
+            for (x = 0; x < W; x++)
+                if (ids[y * W + x] == 0 && !seen[rgba[(y * W + x) * 4]]) {
+                    seen[rgba[(y * W + x) * 4]] = 1;
+                    distinct++;
+                }
+        CHECK(distinct > 4);   /* texture + interpolated shading, not flat */
+        /* corner pixel is environment background: blue-dominant */
+        CHECK(ids[0] < 0 && rgba[2] > rgba[0] + 40);
+        free(rgba); free(depth); free(ids);
+        nora_scene_destroy(ts);
+    }
 }
 
 static double rel_diff(const float *a, const float *b, int n) {
@@ -383,7 +439,7 @@ void test_checkpoint(void) {
     char err[512];
     int n;
     nora_settings_default(&st);
-    st.width = 48; st.height = 48; st.bootstrap = 4000; st.threads = 2; st.chains = 16;
+    st.width = 48; st.height = 48; st.bootstrap = 4000; st.threads = 2; st.chains = 16; st.sigma = 0.01f;
     n = st.width * st.height * 3;
     direct = (float *)malloc(sizeof(float) * n);
     resumed = (float *)malloc(sizeof(float) * n);
@@ -407,6 +463,7 @@ void test_checkpoint(void) {
     CHECK(r != NULL);
     if (r) {
         nora_render_stats rs;
+        CHECK_NEAR(nora_render_settings(r)->sigma, 0.01, 1e-6);   /* checkpoint v2 stores sigma */
         CHECK(nora_render_resume(r) == 1);            /* nothing left at N */
         CHECK(nora_render_set_spp(r, N + M) == 0);
         CHECK(nora_render_resume(r) == 0);

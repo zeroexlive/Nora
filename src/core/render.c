@@ -1,11 +1,13 @@
-/* Nora - path tracing with NEE and Kelemen-style PSSMLT. MIT License.
+/* Nora - path tracing with NEE and PSSMLT. MIT License.
  *
- * PSSMLT: Kelemen, Szirmay-Kalos, Antal, Csonka, "A Simple and Robust Mutation
- * Strategy for the Metropolis Light Transport Algorithm" (2002). Primary sample
- * vectors are mutated lazily (as in pbrt-v3's MLTSampler), small steps use
- * Kelemen's exponential perturbation (s1 = 1/1024, s2 = 1/64), large steps draw
- * fresh uniform numbers. The normalisation b comes from a bootstrap pass of
- * independent paths, and the initial chain states are resampled from it.
+ * PSSMLT after Kelemen et al. (2002), with the two LuisaRender refinements
+ * (docs/MLT-ROADMAP.md phase 1): small steps are Gaussian mutations with
+ * effective sigma * sqrt(n_small) for a coordinate untouched for n_small
+ * iterations (sigma defaults to LuisaRender's 0.005), and contributions are
+ * splatted with the Kelemen & Szirmay-Kalos (2001) MIS weights instead of
+ * a/I and (1-a)/I_old. Primary sample vectors are mutated lazily, large steps
+ * draw fresh uniform numbers. The normalisation b comes from a bootstrap pass
+ * of independent paths, and the initial chain states are resampled from it.
  */
 #include "render.h"
 #include "bsdf.h"
@@ -41,6 +43,7 @@ void nora_settings_default(nora_settings *s) {
     s->threads = 0;
     s->max_depth = 10;
     s->p_large = 0.3f;
+    s->sigma = 0.005f;
     s->bootstrap = 100000;
     s->chains = 64;
     s->seed = 1;
@@ -92,6 +95,7 @@ typedef struct mlt_state {
     int large;
     int index;
     float p_large;
+    float sigma;
 } mlt_state;
 
 typedef struct smp {
@@ -102,7 +106,7 @@ typedef struct smp {
     float fx, fy;
 } smp;
 
-static void mlt_reset(mlt_state *m, uint64_t seed, uint64_t index, float p_large) {
+static void mlt_reset(mlt_state *m, uint64_t seed, uint64_t index, float p_large, float sigma) {
     pcg32_seed(&m->rng, nhash64(seed * 0x9E3779B97F4A7C15ULL + index), index * 2u + 1u);
     m->n = 0;
     m->iter = 0;
@@ -110,14 +114,38 @@ static void mlt_reset(mlt_state *m, uint64_t seed, uint64_t index, float p_large
     m->large = 1;
     m->index = 0;
     m->p_large = p_large;
+    m->sigma = sigma;
 }
 
-static float kelemen_mutate(float v, float u_sign, float u_mag) {
-    const float s1 = 1.0f / 1024.0f, s2 = 1.0f / 64.0f;
-    float dv = s2 * expf(-logf(s2 / s1) * u_mag);
-    if (u_sign < 0.5f) { v += dv; if (v >= 1.0f) v -= 1.0f; }
-    else { v -= dv; if (v < 0.0f) v += 1.0f; }
-    return v;
+/* Inverse standard normal CDF (Acklam's rational approximation, |error| < 1.2e-9
+ * in the quantile). One uniform per coordinate, as in LuisaRender's erf_inv. */
+static float normsinv(float u) {
+    static const float a[6] = { -3.969683028665376e+01f, 2.209460984245205e+02f, -2.759285984469534e+02f,
+                                1.383577518672690e+02f, -3.066479806614716e+01f, 2.506628277459239e+00f };
+    static const float b[5] = { -5.447609879822406e+01f, 1.615858368580409e+02f, -1.556989798598866e+02f,
+                                6.680131188771972e+01f, -1.328068155288572e+01f };
+    static const float c[6] = { -7.784894002430293e-03f, -3.223964580411365e-01f, -2.400758277161838e+00f,
+                                -2.549732539343734e+00f, 4.374664141464968e+00f, 2.938163982698783e+00f };
+    static const float d[4] = { 7.784695709041462e-03f, 3.224671290700398e-01f, 2.445134137142996e+00f,
+                                3.754408661907416e+00f };
+    const float plow = 0.02425f, phigh = 1.0f - plow;
+    float q, r;
+    if (u < 1e-7f) u = 1e-7f;
+    if (u > 1.0f - 1e-7f) u = 1.0f - 1e-7f;
+    if (u < plow) {
+        q = sqrtf(-2.0f * logf(u));
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0f);
+    }
+    if (u > phigh) {
+        q = sqrtf(-2.0f * logf(1.0f - u));
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0f);
+    }
+    q = u - 0.5f;
+    r = q * q;
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+           (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0f);
 }
 
 static void mlt_ensure(mlt_state *m, int i) {
@@ -143,12 +171,15 @@ static void mlt_ensure(mlt_state *m, int i) {
     if (m->large) {
         x->value = pcg32_float(&m->rng);
     } else {
-        int64_t ns = m->iter - x->mod, k;
-        if (ns > 32) ns = 32;   /* the perturbation is local: older coordinates are near-uniform anyway */
-        for (k = 0; k < ns; k++) {
-            float a = pcg32_float(&m->rng), b = pcg32_float(&m->rng);
-            x->value = kelemen_mutate(x->value, a, b);
-        }
+        /* Gaussian small step, LuisaRender style: a coordinate untouched for
+         * ns iterations has accumulated ns mutations, which is one normal
+         * sample with sigma * sqrt(ns) (wrapped onto the unit torus). */
+        int64_t ns = m->iter - x->mod;
+        float eff, v;
+        if (ns < 1) ns = 1;
+        eff = m->sigma * sqrtf((float)ns);
+        v = x->value + normsinv(pcg32_float(&m->rng)) * eff;
+        x->value = v - floorf(v);
     }
     x->mod = m->iter;
 }
@@ -356,6 +387,7 @@ typedef struct worker {
     float *count;     /* PT: samples per pixel */
     tctx tc;
     int64_t accepted, proposed;
+    int64_t accepted_large, proposed_large, accepted_small, proposed_small;
 } worker;
 
 typedef struct chain {
@@ -483,7 +515,7 @@ static void mlt_boot_worker(void *arg) {
         float px, py;
         sp4 L;
         if (i >= r->st.bootstrap || r->stop) break;
-        mlt_reset(&m, r->st.seed, (uint64_t)i, r->st.p_large);
+        mlt_reset(&m, r->st.seed, (uint64_t)i, r->st.p_large, r->st.sigma);
         L = trace_path(&wk->tc, &sm, &w, &px, &py);
         r->boot_I[i] = fmaxf(0.0f, rgb_lum(sp_to_rgb(&w, L)));
         if (!(r->boot_I[i] == r->boot_I[i]) || r->boot_I[i] > 1e20f) r->boot_I[i] = 0.0f;
@@ -508,7 +540,7 @@ static int init_chains(nora_render *r) {
         pcg32_seed(&cr, nhash64(r->st.seed * 31u + (uint64_t)c), (uint64_t)c + 17u);
         u = pcg32_float(&cr);
         while (lo < hi) { int mid = (lo + hi) / 2; if (r->boot_cdf[mid + 1] <= u) lo = mid + 1; else hi = mid; }
-        mlt_reset(&ch->m, r->st.seed, (uint64_t)lo, r->st.p_large);
+        mlt_reset(&ch->m, r->st.seed, (uint64_t)lo, r->st.p_large, r->st.sigma);
         sm.m = &ch->m;
         ch->L = trace_path(tc, &sm, &ch->w, &ch->px, &ch->py);
         ch->rgb = sp_to_rgb(&ch->w, ch->L);
@@ -551,13 +583,23 @@ static void mlt_chain_worker(void *arg) {
                 I = fmaxf(0.0f, rgb_lum(rgb));
                 if (!(I == I) || I > 1e20f) I = 0.0f;
                 a = cc->I > 0.0f ? fminf(1.0f, I / cc->I) : 1.0f;
-                if (I > 0.0f) splat(wk->film, W, H, px, py, v3_scale(rgb, a / I));
-                if (cc->I > 0.0f) splat(wk->film, W, H, cc->px, cc->py, v3_scale(cc->rgb, (1.0f - a) / cc->I));
+                /* Kelemen & Szirmay-Kalos MIS weights (as in LuisaRender): the
+                 * film sums w*L and resolve scales by npix/done; b is inside w. */
+                if (I > 0.0f) {
+                    float w_new = (a + (cc->m.large ? 1.0f : 0.0f)) / (float)(I / r->b + r->st.p_large);
+                    splat(wk->film, W, H, px, py, v3_scale(rgb, w_new));
+                }
+                if (cc->I > 0.0f) {
+                    float w_old = (1.0f - a) / (float)(cc->I / r->b + r->st.p_large);
+                    splat(wk->film, W, H, cc->px, cc->py, v3_scale(cc->rgb, w_old));
+                }
                 wk->proposed++;
+                if (cc->m.large) wk->proposed_large++; else wk->proposed_small++;
                 if (pcg32_float(&cc->m.rng) < a) {
                     cc->px = px; cc->py = py; cc->rgb = rgb; cc->I = I; cc->L = L; cc->w = w;
                     mlt_accept(&cc->m);
                     wk->accepted++;
+                    if (cc->m.large) wk->accepted_large++; else wk->accepted_small++;
                 } else {
                     mlt_reject(&cc->m);
                 }
@@ -639,6 +681,7 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
     if (r->st.spp <= 0) r->st.spp = 1;
     if (r->st.max_depth <= 0) r->st.max_depth = 10;
     if (r->st.p_large <= 0.0f || r->st.p_large > 1.0f) r->st.p_large = 0.3f;
+    if (!(r->st.sigma > 0.0f) || r->st.sigma > 0.5f) r->st.sigma = 0.005f;
     if (r->st.bootstrap <= 0) r->st.bootstrap = 100000;
     if (r->st.chains <= 0) r->st.chains = 64;
     r->nchains = r->st.chains;
@@ -741,7 +784,7 @@ float nora_render_progress(nora_render *r) {
 
 void nora_render_get_stats(nora_render *r, nora_render_stats *o) {
     int i;
-    int64_t a = 0, p = 0;
+    int64_t a = 0, p = 0, al = 0, pl = 0, as = 0, ps = 0;
     memset(o, 0, sizeof *o);
     if (!r) return;
     o->elapsed = r->elapsed_before + (natomic_load_int(&r->running) ? ntime_now() - r->t_start : 0.0);
@@ -749,8 +792,14 @@ void nora_render_get_stats(nora_render *r, nora_render_stats *o) {
     o->target = r->target;
     o->b = r->b;
     o->phase = r->phase;
-    for (i = 0; i < r->nthreads; i++) { a += r->workers[i].accepted; p += r->workers[i].proposed; }
+    for (i = 0; i < r->nthreads; i++) {
+        a += r->workers[i].accepted; p += r->workers[i].proposed;
+        al += r->workers[i].accepted_large; pl += r->workers[i].proposed_large;
+        as += r->workers[i].accepted_small; ps += r->workers[i].proposed_small;
+    }
     o->acceptance = p > 0 ? (double)a / (double)p : 0.0;
+    o->acceptance_large = pl > 0 ? (double)al / (double)pl : 0.0;
+    o->acceptance_small = ps > 0 ? (double)as / (double)ps : 0.0;
 }
 
 int nora_render_resolve(nora_render *r, float *rgb) {
@@ -774,7 +823,7 @@ int nora_render_resolve(nora_render *r, float *rgb) {
         int64_t done = natomic_load64(&r->done);
         double scale;
         if (done <= 0 || r->b <= 0.0) return 0;
-        scale = r->b * (double)npix / (double)done;
+        scale = (double)npix / (double)done;   /* b is already inside the MIS splat weights */
         for (t = 0; t < r->nthreads; t++) {
             const float *f = r->workers[t].film;
             for (i = 0; i < npix * 3; i++) rgb[i] += f[i];
@@ -877,14 +926,20 @@ int nora_render_save_checkpoint(nora_render *r, uint64_t scene_hash, const char 
     wb_i32(&b, r->st.spp); wb_i32(&b, r->st.max_depth);
     wb_f32(&b, r->st.p_large); wb_i32(&b, r->st.bootstrap); wb_i32(&b, r->nchains);
     wb_u64(&b, r->st.seed);
+    wb_f32(&b, r->st.sigma);   /* v2 */
     /* normalisation and counters */
     wb_f64(&b, r->b);
     wb_i64(&b, natomic_load64(&r->done));
     wb_i64(&b, natomic_load64(&r->next_unit));
     {
-        int64_t a = 0, p = 0;
-        for (t = 0; t < r->nthreads; t++) { a += r->workers[t].accepted; p += r->workers[t].proposed; }
+        int64_t a = 0, p = 0, al = 0, pl = 0, as = 0, ps = 0;
+        for (t = 0; t < r->nthreads; t++) {
+            a += r->workers[t].accepted; p += r->workers[t].proposed;
+            al += r->workers[t].accepted_large; pl += r->workers[t].proposed_large;
+            as += r->workers[t].accepted_small; ps += r->workers[t].proposed_small;
+        }
         wb_i64(&b, a); wb_i64(&b, p);
+        wb_i64(&b, al); wb_i64(&b, pl); wb_i64(&b, as); wb_i64(&b, ps);   /* v2 */
     }
     wb_f64(&b, r->elapsed_before);
     /* film: per-pixel sums over all threads, then PT sample counts */
@@ -963,7 +1018,7 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
     if (len < 16 || memcmp(data, NRCK_MAGIC, 4) != 0) { free(data); snprintf(err, errcap, "%s is not a Nora checkpoint", path); return NULL; }
     b.at = 4;
     ver = rb_u32(&b);
-    if (ver != NORA_CHECKPOINT_VERSION) { free(data); snprintf(err, errcap, "checkpoint version %u is not supported (expected %d)", ver, NORA_CHECKPOINT_VERSION); return NULL; }
+    if (ver != 1 && ver != NORA_CHECKPOINT_VERSION) { free(data); snprintf(err, errcap, "checkpoint version %u is not supported (expected 1 or %d)", ver, NORA_CHECKPOINT_VERSION); return NULL; }
     hash = rb_u64(&b);
     if (hash != scene_hash) {
         free(data);
@@ -977,6 +1032,7 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
     st.spp = rb_i32(&b); st.max_depth = rb_i32(&b);
     st.p_large = rb_f32(&b); st.bootstrap = rb_i32(&b); st.chains = rb_i32(&b);
     st.seed = rb_u64(&b);
+    if (ver >= 2) st.sigma = rb_f32(&b);   /* v1: default sigma */
     st.threads = threads;
     if (b.fail || st.width <= 0 || st.height <= 0 || st.width > 65536 || st.height > 65536 || st.chains <= 0) {
         free(data); snprintf(err, errcap, "corrupt checkpoint header"); return NULL;
@@ -989,11 +1045,21 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
     r->next_unit = rb_i64(&b);
     r->workers[0].accepted = rb_i64(&b);
     r->workers[0].proposed = rb_i64(&b);
+    if (ver >= 2) {
+        r->workers[0].accepted_large = rb_i64(&b);
+        r->workers[0].proposed_large = rb_i64(&b);
+        r->workers[0].accepted_small = rb_i64(&b);
+        r->workers[0].proposed_small = rb_i64(&b);
+    }
     r->accepted = r->workers[0].accepted;
     r->proposed = r->workers[0].proposed;
     r->elapsed_before = rb_f64(&b);
     if (rb_u32(&b) != 3) b.fail = 1;
     for (i = 0; i < npix * 3 && !b.fail; i++) r->workers[0].film[i] = rb_f32(&b);
+    if (ver == 1 && st.integrator == NORA_INT_MLT && !b.fail) {
+        /* v1 film sums are in a/I units; v2 resolve expects MIS-weight units (x b) */
+        for (i = 0; i < npix * 3; i++) r->workers[0].film[i] = (float)(r->workers[0].film[i] * r->b);
+    }
     if (st.integrator == NORA_INT_PT) for (i = 0; i < npix && !b.fail; i++) r->workers[0].count[i] = rb_f32(&b);
     nch = rb_i32(&b);
     if (nch != 0 && nch != r->nchains) b.fail = 1;
@@ -1008,6 +1074,7 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
             m->iter = rb_i64(&b); m->last_large = rb_i64(&b);
             m->large = rb_i32(&b); m->index = rb_i32(&b);
             m->p_large = st.p_large;
+            m->sigma = r->st.sigma;
             ch->rgb.x = rb_f32(&b); ch->rgb.y = rb_f32(&b); ch->rgb.z = rb_f32(&b);
             ch->I = rb_f32(&b); ch->px = rb_f32(&b); ch->py = rb_f32(&b);
             ch->done = rb_i64(&b);

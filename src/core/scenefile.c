@@ -136,6 +136,7 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
                   st->width, st->height, nora_mode_name(st->mode), nora_integrator_name(st->integrator), st->spp);
         jb_printf(&b, "    \"max_depth\": %d, \"large_step_probability\": ", st->max_depth);
         wf(&b, st->p_large);
+        jb_puts(&b, ", \"sigma\": "); wf(&b, st->sigma);
         jb_printf(&b, ", \"bootstrap\": %d, \"chains\": %d, \"seed\": %llu, \"time_limit\": ", st->bootstrap, st->chains,
                   (unsigned long long)st->seed);
         wf(&b, st->time_limit);
@@ -374,6 +375,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             st->spp = (int)js_num(js_get(rnd, "spp"), st->spp);
             st->max_depth = (int)js_num(js_get(rnd, "max_depth"), st->max_depth);
             st->p_large = rf(rnd, "large_step_probability", st->p_large);
+            st->sigma = rf(rnd, "sigma", st->sigma);
             st->bootstrap = (int)js_num(js_get(rnd, "bootstrap"), st->bootstrap);
             st->chains = (int)js_num(js_get(rnd, "chains"), st->chains);
             st->seed = (uint64_t)js_num(js_get(rnd, "seed"), (double)st->seed);
