@@ -1,8 +1,14 @@
-/* Nora - edit-mode software rasterizer: solid/material preview shading
- * (interpolated normals and UVs, base-colour textures, GGX specular, and
- * environment ambient/reflection/background) with a z-buffer, optional
- * wireframe and an object ID buffer for picking. It is the realtime preview
- * tier of docs/MLT-ROADMAP.md; it never touches the path tracer. MIT License. */
+/* Nora - edit-mode software rasterizer, phase 2 of docs/MLT-ROADMAP.md:
+ * deferred G-buffer material preview (interpolated normals/UVs, textures),
+ * key-light shadow map with 3x3 PCF, GTAO-style screen-space ambient
+ * occlusion, GGX specular, environment-probe ambient/reflection,
+ * screen-space reflections (and a screen-space refraction offset for
+ * dielectrics) with environment fallback, bloom and ACES tone mapping,
+ * plus Halton-jitter temporal antialiasing through nora_viewport. All of
+ * it is biased preview-only; the path tracer is the exact tier. The GPU
+ * decision for this phase: stay on the software rasterizer behind this
+ * API (CUI presents through OpenGL but exposes no raster pipeline), with
+ * a documented frame budget in docs/MLT-ROADMAP.md. MIT License. */
 #include "raster.h"
 #include "image.h"
 #include <stdlib.h>
@@ -14,7 +20,7 @@ void nora_camera_basis(const nora_camera *c, v3 *f, v3 *r, v3 *u) {
     *u = v3_cross(*r, *f);
 }
 
-typedef struct cam_xf { v3 o, f, r, u; float sx, sy, th; int w, h; } cam_xf;
+typedef struct cam_xf { v3 o, f, r, u; float sx, sy, th, jx, jy; int w, h; } cam_xf;
 
 static void cam_setup(cam_xf *c, const nora_camera *cam, int w, int h) {
     float th = tanf(0.5f * cam->vfov_deg * NORA_PI / 180.0f);
@@ -23,14 +29,14 @@ static void cam_setup(cam_xf *c, const nora_camera *cam, int w, int h) {
     c->th = th;
     c->sy = 1.0f / th;
     c->sx = 1.0f / (th * (float)w / (float)h);
+    c->jx = c->jy = 0.0f;
     c->w = w; c->h = h;
 }
 
-/* camera space: x right, y up, z forward */
 static v3 to_cam(const cam_xf *c, v3 p) { v3 d = v3_sub(p, c->o); return v3_make(v3_dot(d, c->r), v3_dot(d, c->u), v3_dot(d, c->f)); }
 static void to_screen(const cam_xf *c, v3 q, float *px, float *py) {
-    *px = (q.x * c->sx / q.z + 1.0f) * 0.5f * (float)c->w;
-    *py = (1.0f - q.y * c->sy / q.z) * 0.5f * (float)c->h;
+    *px = (q.x * c->sx / q.z + 1.0f) * 0.5f * (float)c->w + c->jx;
+    *py = (1.0f - q.y * c->sy / q.z) * 0.5f * (float)c->h + c->jy;
 }
 
 int nora_project(const nora_camera *cam, int w, int h, v3 p, float *px, float *py, float *z) {
@@ -44,27 +50,34 @@ int nora_project(const nora_camera *cam, int w, int h, v3 p, float *px, float *p
     return 1;
 }
 
-typedef struct rvert {
-    v3 cam;                     /* camera space (z forward) */
-    v3 world;
-    v3 nrm;
-    float u, v;
-} rvert;
+typedef struct rvert { v3 cam, world, nrm; float u, v; } rvert;
+
+/* G-buffer layout, 23 floats per pixel */
+enum { GB_ALB = 0, GB_NRM = 3, GB_WORLD = 6, GB_F0 = 9, GB_EMIS = 12,
+       GB_ROUGH = 15, GB_DIFF = 16, GB_SEL = 17, GB_TYPE = 18,
+       GB_ENV = 19, GB_REFLW = 22, GB_STRIDE = 23 };
+
+#define SHADOW_RES 512
 
 typedef struct rctx {
     const nora_scene *s;
     cam_xf c;
     v3 key;                     /* world direction toward the preview key light */
-    int w, h;
-    unsigned char *rgba;
+    int w, h, effects;
     float *depth;               /* 1/z, larger is closer; 0 = empty */
     int *ids;
+    float *gbuf;
+    float *color;               /* linear HDR, 3 per pixel */
+    float *ao;
+    float diag;                 /* scene bounds diagonal */
+    /* shadow map: orthographic from the key light, depth = distance toward it */
+    float *shadow;
+    v3 sh_center, sh_r, sh_u;
+    float sh_radius;
 } rctx;
 
 static float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (by - ay) * (px - ax); }
-static unsigned char to8(float c) { return (unsigned char)(nclampf(nora_linear_to_srgb(nclampf(c, 0, 1)), 0, 1) * 255.0f + 0.5f); }
 
-/* GGX specular for one light direction, Schlick Fresnel with the given F0. */
 static v3 ggx_spec(v3 n, v3 v, v3 l, v3 f0, float roughness) {
     float ndl = v3_dot(n, l), ndv = v3_dot(n, v);
     v3 h;
@@ -84,56 +97,73 @@ static v3 ggx_spec(v3 n, v3 v, v3 l, v3 f0, float roughness) {
     return v3_scale(f, d * g * ndl / fmaxf(4.0f * ndv * ndl, 1e-4f));
 }
 
-/* Material preview shading for one fragment. Approximate by design (the
- * rendered preview is the exact tier), but it uses the same material colour,
- * texture, roughness, IOR and environment as the path tracer. */
-static v3 shade_fragment(const rctx *r, const nora_material *mt, int has_uv, v3 world, v3 n, float u, float v, int selected) {
-    const nora_scene *s = r->s;
-    v3 view = v3_norm(v3_sub(r->c.o, world));
-    v3 base = v3_make(0.7f, 0.7f, 0.7f), f0 = v3_make(0.04f, 0.04f, 0.04f), col;
-    float roughness = 0.5f, diffuse_w = 1.0f, ndl;
-    int has_env = nora_scene_has_env(s);
-    if (v3_dot(n, view) < 0.0f) n = v3_neg(n);
-    if (mt) {
-        base = mt->color;
-        roughness = mt->roughness;
-        if (mt->shader >= 0) base = v3_make(0.62f, 0.62f, 0.66f);   /* OSL is not evaluated in the preview */
-        else if (has_uv && mt->color_tex >= 0 && mt->color_tex < s->ntexs)
-            base = v3_mul(base, nora_texture_sample(&s->texs[mt->color_tex], u, 1.0f - v));
-        if (mt->type == NORA_MAT_CONDUCTOR) {
-            f0 = base;
-            diffuse_w = 0.0f;
-        } else if (mt->type == NORA_MAT_DIELECTRIC) {
-            float ior = mt->ior > 0.0f ? mt->ior : 1.5f;
-            float f = (ior - 1.0f) / (ior + 1.0f);
-            f0 = v3_splat(f * f);
-            diffuse_w = 0.15f;
-        } else if (mt->type == NORA_MAT_PLASTIC) {
-            f0 = v3_splat(0.04f);
-        } else {
-            f0 = v3_splat(0.02f);
-            roughness = fmaxf(roughness, 0.35f);
+/* ------------------------------------------------------------ shadow map */
+
+static void shadow_build(rctx *r) {
+    v3 bmn, bmx, up;
+    int t, k;
+    r->shadow = (float *)malloc(sizeof(float) * SHADOW_RES * SHADOW_RES);
+    if (!r->shadow) return;
+    for (t = 0; t < SHADOW_RES * SHADOW_RES; t++) r->shadow[t] = -1e30f;
+    nora_scene_bounds(r->s, &bmn, &bmx);
+    r->sh_center = v3_scale(v3_add(bmn, bmx), 0.5f);
+    r->sh_radius = fmaxf(0.5f * v3_len(v3_sub(bmx, bmn)), 1e-4f);
+    up = fabsf(r->key.y) > 0.95f ? v3_make(1, 0, 0) : v3_make(0, 1, 0);
+    r->sh_r = v3_norm(v3_cross(up, r->key));
+    r->sh_u = v3_cross(r->key, r->sh_r);
+    for (t = 0; t < r->s->ntris; t++) {
+        const nora_tri *tr = &r->s->tris[t];
+        float sx[3], sy[3], sd[3], area;
+        int x0, x1, y0, y1, x, y, m = tr->mesh;
+        if (m >= 0 && m < r->s->nmeshes && r->s->meshes[m].hidden) continue;
+        for (k = 0; k < 3; k++) {
+            v3 d = v3_sub(r->s->pos[tr->v[k]], r->sh_center);
+            sx[k] = (v3_dot(d, r->sh_r) / r->sh_radius * 0.5f + 0.5f) * SHADOW_RES;
+            sy[k] = (0.5f - v3_dot(d, r->sh_u) / r->sh_radius * 0.5f) * SHADOW_RES;
+            sd[k] = v3_dot(d, r->key);
         }
+        area = edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+        if (area == 0.0f || !(area == area)) continue;
+        x0 = (int)floorf(fminf(sx[0], fminf(sx[1], sx[2]))); if (x0 < 0) x0 = 0;
+        x1 = (int)ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2]))); if (x1 > SHADOW_RES - 1) x1 = SHADOW_RES - 1;
+        y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2]))); if (y0 < 0) y0 = 0;
+        y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))); if (y1 > SHADOW_RES - 1) y1 = SHADOW_RES - 1;
+        for (y = y0; y <= y1; y++)
+            for (x = x0; x <= x1; x++) {
+                float px = (float)x + 0.5f, py = (float)y + 0.5f;
+                float w0 = edge(sx[1], sy[1], sx[2], sy[2], px, py) / area;
+                float w1 = edge(sx[2], sy[2], sx[0], sy[0], px, py) / area;
+                float w2 = 1.0f - w0 - w1, d;
+                size_t i;
+                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                d = w0 * sd[0] + w1 * sd[1] + w2 * sd[2];
+                i = (size_t)y * SHADOW_RES + x;
+                if (d > r->shadow[i]) r->shadow[i] = d;
+            }
     }
-    ndl = fmaxf(v3_dot(n, r->key), 0.0f);
-    col = v3_scale(base, diffuse_w * 0.75f * ndl);
-    if (has_env) {
-        v3 amb = nora_scene_env_radiance(s, n);
-        v3 refl_dir = v3_sub(v3_scale(n, 2.0f * v3_dot(n, view)), view);
-        v3 refl = nora_scene_env_radiance(s, refl_dir);
-        float ndv = fmaxf(v3_dot(n, view), 0.0f);
-        v3 fres = v3_add(f0, v3_scale(v3_sub(v3_make(1, 1, 1), f0), powf(1.0f - ndv, 5.0f)));
-        col = v3_add(col, v3_scale(v3_mul(base, amb), diffuse_w * 0.45f));
-        col = v3_add(col, v3_scale(v3_mul(refl, fres), 0.65f * (1.0f - 0.7f * nclampf(roughness, 0.0f, 1.0f))));
-    } else {
-        col = v3_add(col, v3_scale(base, diffuse_w * (0.20f + 0.10f * fmaxf(n.y, 0.0f))));
-    }
-    col = v3_add(col, v3_scale(ggx_spec(n, view, r->key, f0, roughness), 0.9f));
-    if (mt && mt->emission_strength > 0.0f && v3_maxc(mt->emission) > 0.0f)
-        col = v3_add(col, v3_scale(mt->emission, fminf(mt->emission_strength, 2.0f) * 0.5f));
-    if (selected) col = v3_lerp(col, v3_make(1.0f, 0.55f, 0.12f), 0.35f);
-    return col;
 }
+
+static float shadow_factor(const rctx *r, v3 world, v3 n) {
+    v3 d;
+    float u, v, dist, bias, lit = 0.0f;
+    int cx, cy, dx, dy;
+    if (!r->shadow) return 1.0f;
+    /* normal-offset bias against acne, scaled to the shadow texel size */
+    world = v3_add(world, v3_scale(n, r->sh_radius * 2.0f / SHADOW_RES));
+    d = v3_sub(world, r->sh_center);
+    u = (v3_dot(d, r->sh_r) / r->sh_radius * 0.5f + 0.5f) * SHADOW_RES;
+    v = (0.5f - v3_dot(d, r->sh_u) / r->sh_radius * 0.5f) * SHADOW_RES;
+    dist = v3_dot(d, r->key);
+    bias = r->sh_radius * 0.004f;
+    cx = (int)floorf(u); cy = (int)floorf(v);
+    if (cx < 1 || cy < 1 || cx >= SHADOW_RES - 1 || cy >= SHADOW_RES - 1) return 1.0f;
+    for (dy = -1; dy <= 1; dy++)
+        for (dx = -1; dx <= 1; dx++)
+            if (dist + bias >= r->shadow[(size_t)(cy + dy) * SHADOW_RES + (cx + dx)]) lit += 1.0f;
+    return lit / 9.0f;
+}
+
+/* ------------------------------------------------------------- G-buffer */
 
 static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has_uv, int id, int selected) {
     float sx[3], sy[3], iz[3], area;
@@ -144,14 +174,10 @@ static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has
     }
     area = edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
     if (area == 0.0f || !(area == area)) return;
-    x0 = (int)floorf(fminf(sx[0], fminf(sx[1], sx[2])));
-    x1 = (int)ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2])));
-    y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2])));
-    y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2])));
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > r->w - 1) x1 = r->w - 1;
-    if (y1 > r->h - 1) y1 = r->h - 1;
+    x0 = (int)floorf(fminf(sx[0], fminf(sx[1], sx[2]))); if (x0 < 0) x0 = 0;
+    x1 = (int)ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2]))); if (x1 > r->w - 1) x1 = r->w - 1;
+    y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2]))); if (y0 < 0) y0 = 0;
+    y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))); if (y1 > r->h - 1) y1 = r->h - 1;
     for (y = y0; y <= y1; y++) {
         float py = (float)y + 0.5f;
         for (x = x0; x <= x1; x++) {
@@ -159,15 +185,15 @@ static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has
             float w0 = edge(sx[1], sy[1], sx[2], sy[2], px, py) / area;
             float w1 = edge(sx[2], sy[2], sx[0], sy[0], px, py) / area;
             float w2 = 1.0f - w0 - w1;
-            float z, inv;
+            float z, inv, u, vv, *g;
             size_t i;
-            v3 world, nrm, col;
-            float u, vv;
+            v3 world, nrm, base, f0, emis;
+            float roughness, diffuse_w;
+            int type;
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
             z = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
             i = (size_t)y * r->w + x;
             if (z <= r->depth[i]) continue;
-            /* perspective-correct attribute interpolation */
             inv = 1.0f / z;
             world = v3_scale(v3_add(v3_add(v3_scale(v[0].world, w0 * iz[0]), v3_scale(v[1].world, w1 * iz[1])),
                                     v3_scale(v[2].world, w2 * iz[2])), inv);
@@ -175,28 +201,38 @@ static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has
                                           v3_scale(v[2].nrm, w2 * iz[2])), inv));
             u = (w0 * iz[0] * v[0].u + w1 * iz[1] * v[1].u + w2 * iz[2] * v[2].u) * inv;
             vv = (w0 * iz[0] * v[0].v + w1 * iz[1] * v[1].v + w2 * iz[2] * v[2].v) * inv;
-            col = shade_fragment(r, mt, has_uv, world, nrm, u, vv, selected);
+            /* material resolve, same inputs as the path tracer */
+            base = v3_make(0.7f, 0.7f, 0.7f); f0 = v3_splat(0.04f); emis = v3_make(0, 0, 0);
+            roughness = 0.5f; diffuse_w = 1.0f; type = -1;
+            if (mt) {
+                base = mt->color;
+                roughness = mt->roughness;
+                type = mt->type;
+                if (mt->shader >= 0) base = v3_make(0.62f, 0.62f, 0.66f);
+                else if (has_uv && mt->color_tex >= 0 && mt->color_tex < r->s->ntexs)
+                    base = v3_mul(base, nora_texture_sample(&r->s->texs[mt->color_tex], u, 1.0f - vv));
+                if (mt->type == NORA_MAT_CONDUCTOR) { f0 = base; diffuse_w = 0.0f; }
+                else if (mt->type == NORA_MAT_DIELECTRIC) {
+                    float ior = mt->ior > 0.0f ? mt->ior : 1.5f;
+                    float f = (ior - 1.0f) / (ior + 1.0f);
+                    f0 = v3_splat(f * f); diffuse_w = 0.15f;
+                } else if (mt->type == NORA_MAT_PLASTIC) f0 = v3_splat(0.04f);
+                else { f0 = v3_splat(0.02f); roughness = fmaxf(roughness, 0.35f); }
+                if (mt->emission_strength > 0.0f && v3_maxc(mt->emission) > 0.0f)
+                    emis = v3_scale(mt->emission, fminf(mt->emission_strength, 2.0f) * 0.5f);
+            }
             r->depth[i] = z;
-            r->rgba[i * 4] = to8(col.x); r->rgba[i * 4 + 1] = to8(col.y); r->rgba[i * 4 + 2] = to8(col.z); r->rgba[i * 4 + 3] = 255;
             if (r->ids) r->ids[i] = id;
+            g = r->gbuf + i * GB_STRIDE;
+            g[GB_ALB] = base.x; g[GB_ALB + 1] = base.y; g[GB_ALB + 2] = base.z;
+            g[GB_NRM] = nrm.x; g[GB_NRM + 1] = nrm.y; g[GB_NRM + 2] = nrm.z;
+            g[GB_WORLD] = world.x; g[GB_WORLD + 1] = world.y; g[GB_WORLD + 2] = world.z;
+            g[GB_F0] = f0.x; g[GB_F0 + 1] = f0.y; g[GB_F0 + 2] = f0.z;
+            g[GB_EMIS] = emis.x; g[GB_EMIS + 1] = emis.y; g[GB_EMIS + 2] = emis.z;
+            g[GB_ROUGH] = roughness; g[GB_DIFF] = diffuse_w;
+            g[GB_SEL] = selected ? 1.0f : 0.0f; g[GB_TYPE] = (float)type;
+            g[GB_ENV] = g[GB_ENV + 1] = g[GB_ENV + 2] = 0.0f; g[GB_REFLW] = 0.0f;
         }
-    }
-}
-
-static void draw_line(rctx *r, float ax, float ay, float az, float bx, float by, float bz, const unsigned char col[3]) {
-    float dx = bx - ax, dy = by - ay;
-    int n = (int)ceilf(fmaxf(fabsf(dx), fabsf(dy))), k;
-    if (n <= 0) n = 1;
-    if (n > 8192) n = 8192;
-    for (k = 0; k <= n; k++) {
-        float t = (float)k / (float)n;
-        int x = (int)floorf(ax + dx * t), y = (int)floorf(ay + dy * t);
-        float z = az + (bz - az) * t;
-        size_t i;
-        if (x < 0 || y < 0 || x >= r->w || y >= r->h) continue;
-        i = (size_t)y * r->w + x;
-        if (z < r->depth[i] * 0.995f) continue;   /* hidden behind another surface */
-        r->rgba[i * 4] = col[0]; r->rgba[i * 4 + 1] = col[1]; r->rgba[i * 4 + 2] = col[2];
     }
 }
 
@@ -212,7 +248,6 @@ static rvert rvert_lerp(const rvert *a, const rvert *b, float t) {
     return o;
 }
 
-/* clips a camera-space triangle against z = near; returns the vertex count (0, 3 or 4) */
 static int clip_near(const rvert in[3], rvert out[4], float nearz) {
     int i, n = 0;
     for (i = 0; i < 3; i++) {
@@ -224,48 +259,339 @@ static int clip_near(const rvert in[3], rvert out[4], float nearz) {
     return n;
 }
 
-int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const nora_raster_opts *o,
-                unsigned char *rgba, float *depth, int *ids) {
+/* ------------------------------------------------- GTAO-style screen AO */
+
+/* Horizon-based occlusion in the spirit of GTAO: march a few screen
+ * directions, track how far neighbouring surfaces rise above the tangent
+ * plane, and convert the horizon to an occlusion factor. */
+static void compute_ao(rctx *r) {
+    /* half resolution: AO is low frequency, and this is the expensive pass */
+    int aw = (r->w + 1) / 2, ah = (r->h + 1) / 2, x, y, dir, step;
+    float radius = fmaxf(r->diag * 0.12f, 1e-4f);
+    float *tmp = (float *)malloc(sizeof(float) * (size_t)aw * ah);
+    float *blur = (float *)malloc(sizeof(float) * (size_t)aw * ah);
+    if (!tmp || !blur) {
+        free(tmp); free(blur);
+        for (x = 0; x < r->w * r->h; x++) r->ao[x] = 1.0f;
+        return;
+    }
+    for (y = 0; y < ah; y++)
+        for (x = 0; x < aw; x++) {
+            int fx = x * 2 < r->w ? x * 2 : r->w - 1;
+            int fy = y * 2 < r->h ? y * 2 : r->h - 1;
+            size_t i = (size_t)fy * r->w + fx;
+            const float *g = r->gbuf + i * GB_STRIDE;
+            v3 p, n;
+            float z, rpx, occ = 0.0f, rot, cr, sr;
+            if (r->depth[i] <= 0.0f) { tmp[(size_t)y * aw + x] = 1.0f; continue; }
+            p = v3_make(g[GB_WORLD], g[GB_WORLD + 1], g[GB_WORLD + 2]);
+            n = v3_make(g[GB_NRM], g[GB_NRM + 1], g[GB_NRM + 2]);
+            if (v3_dot(n, v3_sub(r->c.o, p)) < 0.0f) n = v3_neg(n);
+            z = 1.0f / r->depth[i];
+            rpx = nclampf(radius * r->c.sy * 0.5f * (float)r->h / z, 3.0f, 48.0f);
+            rot = (float)(((unsigned)fx * 73856093u ^ (unsigned)fy * 19349663u) & 1023u) * (2.0f * NORA_PI / 1024.0f);
+            cr = cosf(rot); sr = sinf(rot);
+            for (dir = 0; dir < 6; dir++) {
+                float ang = (float)dir * (NORA_PI / 3.0f);
+                float bx = cosf(ang), by = sinf(ang);
+                float dx = bx * cr - by * sr, dy = bx * sr + by * cr, horizon = 0.0f;
+                for (step = 1; step <= 4; step++) {
+                    float f = (float)step / 4.0f;
+                    int sx = fx + (int)(dx * rpx * f), sy = fy + (int)(dy * rpx * f);
+                    size_t j;
+                    v3 q, dv;
+                    float dist, hgt;
+                    if (sx < 0 || sy < 0 || sx >= r->w || sy >= r->h) break;
+                    j = (size_t)sy * r->w + sx;
+                    if (r->depth[j] <= 0.0f) continue;
+                    q = v3_make(r->gbuf[j * GB_STRIDE + GB_WORLD], r->gbuf[j * GB_STRIDE + GB_WORLD + 1],
+                                r->gbuf[j * GB_STRIDE + GB_WORLD + 2]);
+                    dv = v3_sub(q, p);
+                    dist = v3_len(dv);
+                    if (dist < 1e-6f || dist > radius) continue;
+                    hgt = v3_dot(dv, n) / dist;
+                    hgt *= 1.0f - dist / radius;
+                    if (hgt > horizon) horizon = hgt;
+                }
+                occ += horizon;
+            }
+            tmp[(size_t)y * aw + x] = nclampf(1.0f - occ * 0.8f, 0.10f, 1.0f);
+        }
+    for (y = 0; y < ah; y++)
+        for (x = 0; x < aw; x++) {
+            float sum = 0.0f;
+            int dx, dy, cnt = 0;
+            for (dy = -1; dy <= 1; dy++)
+                for (dx = -1; dx <= 1; dx++) {
+                    int sx = x + dx, sy = y + dy;
+                    if (sx < 0 || sy < 0 || sx >= aw || sy >= ah) continue;
+                    sum += tmp[(size_t)sy * aw + sx]; cnt++;
+                }
+            blur[(size_t)y * aw + x] = sum / (float)cnt;
+        }
+    for (y = 0; y < r->h; y++)
+        for (x = 0; x < r->w; x++)
+            r->ao[(size_t)y * r->w + x] = blur[(size_t)(y / 2) * aw + (x / 2)];
+    free(tmp); free(blur);
+}
+
+/* ------------------------------------------------------------ shading */
+
+static void shade_pass(rctx *r) {
+    int x, y, has_env = nora_scene_has_env(r->s);
+    for (y = 0; y < r->h; y++)
+        for (x = 0; x < r->w; x++) {
+            size_t i = (size_t)y * r->w + x;
+            float *g = r->gbuf + i * GB_STRIDE;
+            v3 col, base, n, world, view, f0;
+            float roughness, diffuse_w, ndl, shadow = 1.0f, ao = 1.0f;
+            if (r->depth[i] <= 0.0f) continue;   /* background already in color */
+            base = v3_make(g[GB_ALB], g[GB_ALB + 1], g[GB_ALB + 2]);
+            n = v3_make(g[GB_NRM], g[GB_NRM + 1], g[GB_NRM + 2]);
+            world = v3_make(g[GB_WORLD], g[GB_WORLD + 1], g[GB_WORLD + 2]);
+            f0 = v3_make(g[GB_F0], g[GB_F0 + 1], g[GB_F0 + 2]);
+            roughness = g[GB_ROUGH]; diffuse_w = g[GB_DIFF];
+            view = v3_norm(v3_sub(r->c.o, world));
+            if (v3_dot(n, view) < 0.0f) n = v3_neg(n);
+            if (r->effects & NORA_FX_SHADOW) shadow = shadow_factor(r, world, n);
+            if (r->effects & NORA_FX_AO) ao = r->ao[i];
+            ndl = fmaxf(v3_dot(n, r->key), 0.0f);
+            col = v3_scale(base, diffuse_w * 0.75f * ndl * shadow * (0.45f + 0.55f * ao));
+            if (has_env) {
+                /* environment probe: irradiance approximated by the radiance
+                 * in the normal direction, reflection by the mirror dir */
+                v3 amb = nora_scene_env_radiance(r->s, n);
+                v3 refl_dir = v3_sub(v3_scale(n, 2.0f * v3_dot(n, view)), view);
+                v3 refl = nora_scene_env_radiance(r->s, refl_dir);
+                float ndv = fmaxf(v3_dot(n, view), 0.0f);
+                v3 fres = v3_add(f0, v3_scale(v3_sub(v3_make(1, 1, 1), f0), powf(1.0f - ndv, 5.0f)));
+                float rw = 0.65f * (1.0f - 0.7f * nclampf(roughness, 0.0f, 1.0f));
+                col = v3_add(col, v3_scale(v3_mul(base, amb), diffuse_w * 0.45f * ao));
+                col = v3_add(col, v3_scale(v3_mul(refl, fres), rw));
+                g[GB_ENV] = refl.x; g[GB_ENV + 1] = refl.y; g[GB_ENV + 2] = refl.z;
+                g[GB_REFLW] = rw * v3_maxc(fres);
+            } else {
+                col = v3_add(col, v3_scale(base, diffuse_w * (0.20f + 0.10f * fmaxf(n.y, 0.0f)) * ao));
+            }
+            col = v3_add(col, v3_scale(ggx_spec(n, view, r->key, f0, roughness), 0.9f * shadow));
+            col = v3_add(col, v3_make(g[GB_EMIS], g[GB_EMIS + 1], g[GB_EMIS + 2]));
+            if (g[GB_SEL] > 0.5f) col = v3_lerp(col, v3_make(1.0f, 0.55f, 0.12f), 0.35f);
+            r->color[i * 3] = col.x; r->color[i * 3 + 1] = col.y; r->color[i * 3 + 2] = col.z;
+        }
+}
+
+/* ------------------------------------------- screen-space reflections */
+
+static void ssr_pass(rctx *r) {
+    int x, y;
+    size_t npix = (size_t)r->w * r->h;
+    float *base = (float *)malloc(sizeof(float) * npix * 3);
+    if (!base) return;
+    memcpy(base, r->color, sizeof(float) * npix * 3);
+    for (y = 0; y < r->h; y++)
+        for (x = 0; x < r->w; x++) {
+            size_t i = (size_t)y * r->w + x;
+            const float *g = r->gbuf + i * GB_STRIDE;
+            v3 n, world, view;
+            float roughness;
+            if (r->depth[i] <= 0.0f) continue;
+            roughness = g[GB_ROUGH];
+            n = v3_make(g[GB_NRM], g[GB_NRM + 1], g[GB_NRM + 2]);
+            world = v3_make(g[GB_WORLD], g[GB_WORLD + 1], g[GB_WORLD + 2]);
+            view = v3_norm(v3_sub(r->c.o, world));
+            if (v3_dot(n, view) < 0.0f) n = v3_neg(n);
+            /* dielectrics: cheap screen-space refraction offset, env fallback */
+            if ((int)g[GB_TYPE] == NORA_MAT_DIELECTRIC && roughness < 0.4f) {
+                float off = 14.0f * (1.0f - roughness);
+                int sx = x + (int)(v3_dot(n, r->c.r) * off);
+                int sy = y - (int)(v3_dot(n, r->c.u) * off);
+                if (sx >= 0 && sy >= 0 && sx < r->w && sy < r->h) {
+                    size_t j = (size_t)sy * r->w + sx;
+                    if (r->depth[j] < r->depth[i]) {   /* behind the surface */
+                        float k = 0.35f;
+                        r->color[i * 3] += (base[j * 3] - r->color[i * 3]) * k;
+                        r->color[i * 3 + 1] += (base[j * 3 + 1] - r->color[i * 3 + 1]) * k;
+                        r->color[i * 3 + 2] += (base[j * 3 + 2] - r->color[i * 3 + 2]) * k;
+                    }
+                }
+            }
+            if (roughness > 0.55f || g[GB_REFLW] <= 0.01f) continue;
+            {
+                v3 dir = v3_sub(v3_scale(n, 2.0f * v3_dot(n, view)), view);
+                v3 p = v3_add(world, v3_scale(n, r->diag * 0.001f));
+                float step = r->diag * 0.01f, travelled = 0.0f;
+                int s2, hit = 0;
+                size_t hit_i = 0;
+                float fade = 1.0f;
+                for (s2 = 0; s2 < 56 && travelled < r->diag * 1.5f; s2++) {
+                    v3 q;
+                    float px, py;
+                    int sx, sy;
+                    size_t j;
+                    p = v3_add(p, v3_scale(dir, step));
+                    travelled += step;
+                    step *= 1.16f;
+                    q = to_cam(&r->c, p);
+                    if (q.z <= 1e-4f) break;
+                    to_screen(&r->c, q, &px, &py);
+                    sx = (int)px; sy = (int)py;
+                    if (sx < 0 || sy < 0 || sx >= r->w || sy >= r->h) break;
+                    if (sx == x && sy == y) continue;
+                    j = (size_t)sy * r->w + sx;
+                    if (r->depth[j] <= 0.0f) continue;
+                    /* ray passed behind the surface at this pixel */
+                    if (q.z > 1.0f / r->depth[j] && q.z < 1.0f / r->depth[j] + step * 2.0f + r->diag * 0.01f) {
+                        hit = 1; hit_i = j;
+                        fade = nclampf(1.0f - travelled / (r->diag * 1.5f), 0.0f, 1.0f);
+                        fade *= nclampf(fminf((float)sx, (float)(r->w - 1 - sx)) / 24.0f, 0.0f, 1.0f);
+                        fade *= nclampf(fminf((float)sy, (float)(r->h - 1 - sy)) / 24.0f, 0.0f, 1.0f);
+                        break;
+                    }
+                }
+                if (hit && fade > 0.0f) {
+                    /* replace the environment reflection with what is on screen */
+                    float k = g[GB_REFLW] * fade;
+                    r->color[i * 3] += (base[hit_i * 3] - g[GB_ENV]) * k;
+                    r->color[i * 3 + 1] += (base[hit_i * 3 + 1] - g[GB_ENV + 1]) * k;
+                    r->color[i * 3 + 2] += (base[hit_i * 3 + 2] - g[GB_ENV + 2]) * k;
+                }
+            }
+        }
+    free(base);
+}
+
+/* ------------------------------------------------------- finalisation */
+
+static float aces(float c) {
+    c = fmaxf(c, 0.0f) * 1.15f;
+    return nclampf(c * (2.51f * c + 0.03f) / (c * (2.43f * c + 0.59f) + 0.14f), 0.0f, 1.0f);
+}
+static unsigned char to8(float c) { return (unsigned char)(nclampf(nora_linear_to_srgb(aces(c)), 0, 1) * 255.0f + 0.5f); }
+
+/* bloom (bright-pass, quarter-res blur) + ACES + sRGB into rgba */
+static void finalize(const float *color, int w, int h, int effects, unsigned char *rgba) {
+    size_t npix = (size_t)w * h, i;
+    float *bloom = NULL;
+    int bw = w / 4, bh = h / 4, x, y, pass;
+    if ((effects & NORA_FX_BLOOM) && bw > 2 && bh > 2) {
+        float *tmp = (float *)malloc(sizeof(float) * (size_t)bw * bh * 3);
+        bloom = (float *)calloc((size_t)bw * bh * 3, sizeof(float));
+        if (tmp && bloom) {
+            for (y = 0; y < bh; y++)
+                for (x = 0; x < bw; x++) {
+                    float acc[3] = { 0, 0, 0 };
+                    int dx, dy;
+                    for (dy = 0; dy < 4; dy++)
+                        for (dx = 0; dx < 4; dx++) {
+                            const float *c = color + ((size_t)(y * 4 + dy) * w + (x * 4 + dx)) * 3;
+                            float lum = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+                            float k = nclampf((lum - 0.85f) / 0.6f, 0.0f, 1.0f) / 16.0f;
+                            acc[0] += c[0] * k; acc[1] += c[1] * k; acc[2] += c[2] * k;
+                        }
+                    memcpy(bloom + ((size_t)y * bw + x) * 3, acc, sizeof acc);
+                }
+            for (pass = 0; pass < 3; pass++) {
+                for (y = 0; y < bh; y++)
+                    for (x = 0; x < bw; x++) {
+                        float acc[3] = { 0, 0, 0 };
+                        int dx, dy, cnt = 0;
+                        for (dy = -1; dy <= 1; dy++)
+                            for (dx = -1; dx <= 1; dx++) {
+                                int sx = x + dx, sy = y + dy;
+                                const float *c;
+                                if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) continue;
+                                c = bloom + ((size_t)sy * bw + sx) * 3;
+                                acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; cnt++;
+                            }
+                        tmp[((size_t)y * bw + x) * 3] = acc[0] / cnt;
+                        tmp[((size_t)y * bw + x) * 3 + 1] = acc[1] / cnt;
+                        tmp[((size_t)y * bw + x) * 3 + 2] = acc[2] / cnt;
+                    }
+                memcpy(bloom, tmp, sizeof(float) * (size_t)bw * bh * 3);
+            }
+        }
+        free(tmp);
+    }
+    for (i = 0; i < npix; i++) {
+        float c[3] = { color[i * 3], color[i * 3 + 1], color[i * 3 + 2] };
+        if (bloom) {
+            int bx = (int)(i % (size_t)w) / 4, by = (int)(i / (size_t)w) / 4;
+            const float *b = bloom + ((size_t)by * bw + bx) * 3;
+            c[0] += b[0] * 0.55f; c[1] += b[1] * 0.55f; c[2] += b[2] * 0.55f;
+        }
+        rgba[i * 4] = to8(c[0]); rgba[i * 4 + 1] = to8(c[1]); rgba[i * 4 + 2] = to8(c[2]); rgba[i * 4 + 3] = 255;
+    }
+    free(bloom);
+}
+
+static void draw_line(const rctx *r, unsigned char *rgba, float ax, float ay, float az,
+                      float bx, float by, float bz, const unsigned char col[3]) {
+    float dx = bx - ax, dy = by - ay;
+    int n = (int)ceilf(fmaxf(fabsf(dx), fabsf(dy))), k;
+    if (n <= 0) n = 1;
+    if (n > 8192) n = 8192;
+    for (k = 0; k <= n; k++) {
+        float t = (float)k / (float)n;
+        int x = (int)floorf(ax + dx * t), y = (int)floorf(ay + dy * t);
+        float z = az + (bz - az) * t;
+        size_t i;
+        if (x < 0 || y < 0 || x >= r->w || y >= r->h) continue;
+        i = (size_t)y * r->w + x;
+        if (z < r->depth[i] * 0.995f) continue;
+        rgba[i * 4] = col[0]; rgba[i * 4 + 1] = col[1]; rgba[i * 4 + 2] = col[2];
+    }
+}
+
+/* Renders one linear HDR frame; caller frees *out_color. */
+static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int h,
+                         const nora_raster_opts *o, float jx, float jy,
+                         float *depth, int *ids, float **out_color) {
     rctx r;
-    int t, k, drawn = 0, sel = o ? o->selected : -1, wire = o ? o->wireframe : 0;
-    float *own_depth = NULL, nearz;
+    int t, k, drawn = 0, sel = o ? o->selected : -1;
+    float nearz;
     size_t npix = (size_t)w * h, i;
     v3 bmn, bmx;
-    if (w <= 0 || h <= 0 || !rgba) return 0;
-    if (!depth) { own_depth = (float *)malloc(sizeof(float) * npix); depth = own_depth; if (!depth) return 0; }
+    *out_color = NULL;
     memset(&r, 0, sizeof r);
-    r.s = s; r.w = w; r.h = h; r.rgba = rgba; r.depth = depth; r.ids = ids;
+    r.s = s; r.w = w; r.h = h; r.depth = depth; r.ids = ids;
+    r.effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
+    r.gbuf = (float *)calloc(npix * GB_STRIDE, sizeof(float));
+    r.color = (float *)calloc(npix * 3, sizeof(float));
+    r.ao = (float *)malloc(sizeof(float) * npix);
+    if (!r.gbuf || !r.color || !r.ao) { free(r.gbuf); free(r.color); free(r.ao); return 0; }
     cam_setup(&r.c, cam, w, h);
-    /* key light above and to the left of the camera, like a studio softbox */
+    r.c.jx = jx; r.c.jy = jy;
     r.key = v3_norm(v3_add(v3_add(v3_scale(r.c.f, -0.55f), v3_scale(r.c.u, 0.75f)), v3_scale(r.c.r, -0.35f)));
-    /* background: the environment when there is one, else a vertical gradient */
+    nora_scene_bounds(s, &bmn, &bmx);
+    r.diag = fmaxf(v3_len(v3_sub(bmx, bmn)), 1e-4f);
+    nearz = fmaxf(NEAR_Z, 1e-5f * r.diag);
+    /* background in linear HDR */
     if (nora_scene_has_env(s)) {
         float aspect = (float)w / (float)h;
         int x, y;
         for (y = 0; y < h; y++) {
-            float fy = (1.0f - 2.0f * ((float)y + 0.5f) / (float)h) * r.c.th;
+            float fy = (1.0f - 2.0f * ((float)y + 0.5f + jy) / (float)h) * r.c.th;
             for (x = 0; x < w; x++) {
-                float fx = (2.0f * ((float)x + 0.5f) / (float)w - 1.0f) * r.c.th * aspect;
+                float fx = (2.0f * ((float)x + 0.5f + jx) / (float)w - 1.0f) * r.c.th * aspect;
                 v3 d = v3_norm(v3_add(r.c.f, v3_add(v3_scale(r.c.r, fx), v3_scale(r.c.u, fy))));
                 v3 col = nora_scene_env_radiance(s, d);
-                unsigned char *p = rgba + ((size_t)y * w + x) * 4;
-                p[0] = to8(col.x); p[1] = to8(col.y); p[2] = to8(col.z); p[3] = 255;
+                float *p = r.color + ((size_t)y * w + x) * 3;
+                p[0] = col.x; p[1] = col.y; p[2] = col.z;
             }
         }
     } else {
-        for (k = 0; k < h; k++) {
-            float tt = (float)k / (float)(h > 1 ? h - 1 : 1);
-            unsigned char g = (unsigned char)(46 - 22 * tt), b2 = (unsigned char)(52 - 24 * tt);
-            for (t = 0; t < w; t++) {
-                unsigned char *p = rgba + ((size_t)k * w + t) * 4;
-                p[0] = g; p[1] = g; p[2] = b2; p[3] = 255;
+        int x, y;
+        for (y = 0; y < h; y++) {
+            float tt = (float)y / (float)(h > 1 ? h - 1 : 1);
+            float g = 0.030f - 0.018f * tt, b2 = 0.040f - 0.022f * tt;
+            for (x = 0; x < w; x++) {
+                float *p = r.color + ((size_t)y * w + x) * 3;
+                p[0] = g; p[1] = g; p[2] = b2;
             }
         }
     }
-    for (i = 0; i < npix; i++) depth[i] = 0.0f;
+    for (i = 0; i < npix; i++) { depth[i] = 0.0f; r.ao[i] = 1.0f; }
     if (ids) for (i = 0; i < npix; i++) ids[i] = -1;
-    nora_scene_bounds(s, &bmn, &bmx);
-    nearz = fmaxf(NEAR_Z, 1e-5f * v3_len(v3_sub(bmx, bmn)));
     for (t = 0; t < s->ntris; t++) {
         const nora_tri *tr = &s->tris[t];
         rvert v[3], poly[4];
@@ -282,10 +608,7 @@ int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const
             if (tr->t[k] >= 0 && tr->t[k] < s->nuv) {
                 v[k].u = s->uv[tr->t[k] * 2];
                 v[k].v = s->uv[tr->t[k] * 2 + 1];
-            } else {
-                v[k].u = v[k].v = 0.0f;
-                has_uv = 0;
-            }
+            } else { v[k].u = v[k].v = 0.0f; has_uv = 0; }
         }
         if (v[0].cam.z < nearz && v[1].cam.z < nearz && v[2].cam.z < nearz) continue;
         nv = clip_near(v, poly, nearz);
@@ -296,27 +619,159 @@ int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const
         }
         drawn++;
     }
-    /* edges: everything in wireframe mode, the selection always */
-    if (wire || sel >= 0) {
-        static const unsigned char wcol[3] = { 200, 205, 215 }, scol[3] = { 255, 150, 40 };
-        for (t = 0; t < s->ntris; t++) {
-            const nora_tri *tr = &s->tris[t];
-            int m = tr->mesh;
-            v3 q[3];
-            if (m >= 0 && m < s->nmeshes && s->meshes[m].hidden) continue;
-            if (!wire && m != sel) continue;
-            for (k = 0; k < 3; k++) q[k] = to_cam(&r.c, s->pos[tr->v[k]]);
-            for (k = 0; k < 3; k++) {
-                v3 a = q[k], b = q[(k + 1) % 3];
-                float ax, ay, bx, by;
-                if (a.z < nearz && b.z < nearz) continue;
-                if (a.z < nearz) a = v3_lerp(a, b, (nearz - a.z) / (b.z - a.z));
-                if (b.z < nearz) b = v3_lerp(b, a, (nearz - b.z) / (a.z - b.z));
-                to_screen(&r.c, a, &ax, &ay);
-                to_screen(&r.c, b, &bx, &by);
-                draw_line(&r, ax, ay, 1.0f / a.z, bx, by, 1.0f / b.z, m == sel ? scol : wcol);
-            }
+    if (r.effects & NORA_FX_SHADOW) shadow_build(&r);
+    if (r.effects & NORA_FX_AO) compute_ao(&r);
+    shade_pass(&r);
+    if (r.effects & NORA_FX_SSR) ssr_pass(&r);
+    /* wireframe / selection edges are drawn by the caller over the
+     * finalised image, using this depth buffer */
+    free(r.gbuf); free(r.ao); free(r.shadow);
+    *out_color = r.color;
+    (void)nearz;
+    return drawn;
+}
+
+static void draw_edges(const nora_scene *s, const nora_camera *cam, int w, int h,
+                       const nora_raster_opts *o, unsigned char *rgba, float *depth) {
+    rctx r;
+    int t, k, sel = o ? o->selected : -1, wire = o ? o->wireframe : 0;
+    float nearz;
+    v3 bmn, bmx;
+    static const unsigned char wcol[3] = { 200, 205, 215 }, scol[3] = { 255, 150, 40 };
+    if (!wire && sel < 0) return;
+    memset(&r, 0, sizeof r);
+    r.s = s; r.w = w; r.h = h; r.depth = depth;
+    cam_setup(&r.c, cam, w, h);
+    nora_scene_bounds(s, &bmn, &bmx);
+    nearz = fmaxf(NEAR_Z, 1e-5f * v3_len(v3_sub(bmx, bmn)));
+    for (t = 0; t < s->ntris; t++) {
+        const nora_tri *tr = &s->tris[t];
+        int m = tr->mesh;
+        v3 q[3];
+        if (m >= 0 && m < s->nmeshes && s->meshes[m].hidden) continue;
+        if (!wire && m != sel) continue;
+        for (k = 0; k < 3; k++) q[k] = to_cam(&r.c, s->pos[tr->v[k]]);
+        for (k = 0; k < 3; k++) {
+            v3 a = q[k], b = q[(k + 1) % 3];
+            float ax, ay, bx, by;
+            if (a.z < nearz && b.z < nearz) continue;
+            if (a.z < nearz) a = v3_lerp(a, b, (nearz - a.z) / (b.z - a.z));
+            if (b.z < nearz) b = v3_lerp(b, a, (nearz - b.z) / (a.z - b.z));
+            to_screen(&r.c, a, &ax, &ay);
+            to_screen(&r.c, b, &bx, &by);
+            draw_line(&r, rgba, ax, ay, 1.0f / a.z, bx, by, 1.0f / b.z, m == sel ? scol : wcol);
         }
+    }
+}
+
+int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const nora_raster_opts *o,
+                unsigned char *rgba, float *depth, int *ids) {
+    float *own_depth = NULL, *color = NULL;
+    int drawn, effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
+    if (w <= 0 || h <= 0 || !rgba) return 0;
+    if (!depth) {
+        own_depth = (float *)malloc(sizeof(float) * (size_t)w * h);
+        depth = own_depth;
+        if (!depth) return 0;
+    }
+    drawn = render_linear(s, cam, w, h, o, 0.0f, 0.0f, depth, ids, &color);
+    if (color) {
+        finalize(color, w, h, effects, rgba);
+        draw_edges(s, cam, w, h, o, rgba, depth);
+        free(color);
+    }
+    free(own_depth);
+    return drawn;
+}
+
+/* ------------------------------------------------------------- TAA state */
+
+#define TAA_MAX_FRAMES 16
+
+struct nora_viewport {
+    float *history;             /* linear HDR average, 3 per pixel */
+    int w, h, frames;
+    /* signature of the last frame; any change resets accumulation */
+    v3 cam_pos, cam_target, cam_up;
+    float vfov;
+    int selected, wireframe, effects, ntris;
+    v3 bmn, bmx;
+    const nora_scene *scene;
+};
+
+nora_viewport *nora_viewport_create(void) { return (nora_viewport *)calloc(1, sizeof(nora_viewport)); }
+
+void nora_viewport_destroy(nora_viewport *vp) {
+    if (!vp) return;
+    free(vp->history);
+    free(vp);
+}
+
+void nora_viewport_reset(nora_viewport *vp) { if (vp) vp->frames = 0; }
+int nora_viewport_frames(const nora_viewport *vp) { return vp ? vp->frames : 0; }
+
+static float halton(int index, int base) {
+    float f = 1.0f, r = 0.0f;
+    while (index > 0) { f /= (float)base; r += f * (float)(index % base); index /= base; }
+    return r;
+}
+
+int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_camera *cam, int w, int h,
+                         const nora_raster_opts *o, unsigned char *rgba, float *depth, int *ids) {
+    float *own_depth = NULL, *color = NULL, jx = 0.0f, jy = 0.0f;
+    int drawn, effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
+    size_t npix, i;
+    v3 bmn, bmx;
+    if (!vp) return nora_raster(s, cam, w, h, o, rgba, depth, ids);
+    if (w <= 0 || h <= 0 || !rgba) return 0;
+    if (!depth) {
+        own_depth = (float *)malloc(sizeof(float) * (size_t)w * h);
+        depth = own_depth;
+        if (!depth) return 0;
+    }
+    nora_scene_bounds(s, &bmn, &bmx);
+    if (vp->w != w || vp->h != h || vp->scene != s || vp->ntris != s->ntris ||
+        vp->selected != (o ? o->selected : -1) || vp->wireframe != (o ? o->wireframe : 0) ||
+        vp->effects != effects || vp->vfov != cam->vfov_deg ||
+        v3_len(v3_sub(vp->cam_pos, cam->pos)) > 1e-9f ||
+        v3_len(v3_sub(vp->cam_target, cam->target)) > 1e-9f ||
+        v3_len(v3_sub(vp->bmn, bmn)) > 1e-9f || v3_len(v3_sub(vp->bmx, bmx)) > 1e-9f)
+        vp->frames = 0;
+    if (vp->w != w || vp->h != h) {
+        free(vp->history);
+        vp->history = (float *)calloc((size_t)w * h * 3, sizeof(float));
+        vp->w = w; vp->h = h;
+        vp->frames = 0;
+    }
+    vp->scene = s; vp->ntris = s->ntris;
+    vp->selected = o ? o->selected : -1; vp->wireframe = o ? o->wireframe : 0;
+    vp->effects = effects; vp->vfov = cam->vfov_deg;
+    vp->cam_pos = cam->pos; vp->cam_target = cam->target; vp->cam_up = cam->up;
+    vp->bmn = bmn; vp->bmx = bmx;
+    if ((effects & NORA_FX_TAA) && vp->history && vp->frames < TAA_MAX_FRAMES) {
+        jx = halton(vp->frames + 1, 2) - 0.5f;
+        jy = halton(vp->frames + 1, 3) - 0.5f;
+    }
+    drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color);
+    if (color) {
+        npix = (size_t)w * h;
+        if ((effects & NORA_FX_TAA) && vp->history) {
+            float k;
+            if (vp->frames >= TAA_MAX_FRAMES) {
+                /* converged: keep showing the accumulated image */
+            } else {
+                k = 1.0f / (float)(vp->frames + 1);
+                for (i = 0; i < npix * 3; i++)
+                    vp->history[i] += (color[i] - vp->history[i]) * k;
+                vp->frames++;
+            }
+            finalize(vp->history, w, h, effects, rgba);
+        } else {
+            vp->frames = 0;
+            finalize(color, w, h, effects, rgba);
+        }
+        draw_edges(s, cam, w, h, o, rgba, depth);
+        free(color);
     }
     free(own_depth);
     return drawn;

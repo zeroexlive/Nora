@@ -95,8 +95,10 @@ file carries the render settings).
   The top row is +Y, the centre column faces +Z and u increases toward +X.
 
 **Workflow**
-- Edit mode in the GUI: a software-rasterized solid/material preview (interpolated normals and UVs,
-  textures, GGX specular, environment reflection/background) / wireframe, click picking, move / rotate / scale
+- Edit mode in the GUI: a deferred software-rasterized solid/material preview (interpolated normals
+  and UVs, textures, GGX specular, key-light shadow map, screen-space AO and reflections with
+  environment fallback, bloom, ACES tone mapping, temporal antialiasing) / wireframe, click picking,
+  move / rotate / scale
   gizmos, numeric transforms, undo / redo, duplicate and delete. The path tracer does not run in this mode.
 - Hot reload: the `.nora` file and every OBJ, MTL, `.osl`, shader graph and environment map file it uses are
   polled every 0.5 s; a change reloads the scene, keeping the selection and the camera.
@@ -194,8 +196,11 @@ The panels are:
     at full resolution (this can be turned off in Render Settings). A click picks the object under the
     mouse with a ray through the BVH. *Pause* / *Resume* appear next to the switch during a render.
   - **Edit mode**: no path tracing. Nora's own triangle rasterizer with a z-buffer
-    ([src/core/raster.c](src/core/raster.c)) draws a solid/material preview (interpolated normals and UVs,
-    base-colour textures, GGX specular, environment ambient/reflection/background), optionally with
+    ([src/core/raster.c](src/core/raster.c)) draws a deferred solid/material preview (G-buffer with
+    interpolated normals and UVs, base-colour textures, GGX specular, a PCF shadow map for the key
+    light, half-resolution GTAO-style ambient occlusion, screen-space reflections/refraction with
+    environment-probe fallback, bloom, ACES tone mapping and Halton-jitter temporal antialiasing that
+    converges while the camera is still; each effect toggles in the View menu), optionally with
     wireframe, into an
     RGBA image that goes through the same texture path as the render, so it also works with CUI's software
     renderer. It also writes an object ID buffer: a click selects the object under the mouse, a click on
@@ -465,7 +470,8 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 - `watch`: hot reload detection with an injected file system (polling interval, new mtime, new size,
   deleted and recreated files, each change reported once) and with real files; path helpers.
 - `raster`: the Edit mode rasterizer and its ID buffer (picking, hidden objects, near-plane clipping,
-  textured material preview shading, environment background).
+  textured material preview shading, environment background, shadow/AO/SSR/bloom/TAA effect checks and
+  a viewport frame-time report).
 - `checkpoint`: N + checkpoint + M equals N + M (MLT and PT) within 0.1% while an independently seeded
   render differs by more than 1%; pausing repeatedly mid-render; a checkpoint taken mid-render resumes in
   another renderer; a changed scene and garbage files are refused.
@@ -486,11 +492,9 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 The phased plan for a high-performance MLT renderer (RGB and spectral) with a realtime solid/material
 and progressive rendered viewport, based on LuisaRender's algorithms and the rendering literature, is in
 [docs/MLT-ROADMAP.md](docs/MLT-ROADMAP.md); [docs/LUISA.md](docs/LUISA.md) tracks the Luisa algorithm
-inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) is implemented;
-the next phases are:
-
-- **Realtime viewport depth**: shadow maps, ambient occlusion, screen-space reflections, temporal
-  antialiasing, light probes, and a GPU raster backend decision.
+inventory. Phase 1 (Gaussian MLT mutation, Kelemen MIS splat weights, material viewport) and Phase 2
+(realtime viewport depth: shadow map, AO, SSR, bloom, TAA; software frame budget documented in the
+roadmap) are implemented; the next phases are:
 - **Multiplexed MLT over bidirectional path tracing (MMLT/BDPT).** Not implemented yet. The lazy primary
   sample space sampler, the bootstrap and the splatting would carry over; BDPT itself (light subpaths,
   connection MIS) and per-strategy stream splitting are the missing parts.

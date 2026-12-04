@@ -92,6 +92,8 @@ struct nora_gui {
     /* viewport mode and edit-mode raster */
     int view_mode;
     bool wireframe;
+    bool fx_shadow, fx_ao, fx_ssr, fx_bloom, fx_taa;
+    nora_viewport *vp;          /* TAA history for the edit viewport */
     int gizmo_mode;
     unsigned char *ed_rgba;
     float *ed_depth;
@@ -946,6 +948,7 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
     if (h > 2048) h = 2048;
     if (w != g->ed_w || h != g->ed_h) {
         free(g->ed_rgba); free(g->ed_depth); free(g->ed_ids);
+    nora_viewport_destroy(g->vp);
         g->ed_rgba = (unsigned char *)malloc((size_t)w * h * 4);
         g->ed_depth = (float *)malloc(sizeof(float) * (size_t)w * h);
         g->ed_ids = (int *)malloc(sizeof(int) * (size_t)w * h);
@@ -953,13 +956,21 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
         g->ed_dirty = 1;
     }
     if (!g->ed_dirty || !g->ed_rgba) return;
+    /* ed_dirty == 1: scene/camera/options changed, restart TAA.
+     * ed_dirty == 2: TAA accumulation frame, keep going until converged. */
+    if (g->ed_dirty == 1 && g->vp) nora_viewport_reset(g->vp);
     memset(&o, 0, sizeof o);
     o.wireframe = g->wireframe;
     o.selected = g->sel_mesh;
-    nora_raster(g->scene, &g->scene->cam, w, h, &o, g->ed_rgba, g->ed_depth, g->ed_ids);
+    o.effects = (g->fx_shadow ? NORA_FX_SHADOW : 0) | (g->fx_ao ? NORA_FX_AO : 0) |
+                (g->fx_ssr ? NORA_FX_SSR : 0) | (g->fx_bloom ? NORA_FX_BLOOM : 0) |
+                (g->fx_taa ? NORA_FX_TAA : 0);
+    if (!o.effects) o.effects = NORA_FX_NONE;   /* 0 would mean "all" */
+    if (!g->vp) g->vp = nora_viewport_create();
+    nora_viewport_render(g->vp, g->scene, &g->scene->cam, w, h, &o, g->ed_rgba, g->ed_depth, g->ed_ids);
     if (g->ed_tex) cui_image_destroy(ui, g->ed_tex);
     g->ed_tex = cui_image_create(ui, w, h, g->ed_rgba);
-    g->ed_dirty = 0;
+    g->ed_dirty = (g->fx_taa && g->vp && nora_viewport_frames(g->vp) < 16) ? 2 : 0;
 }
 
 /* ------------------------------------------------------------- creation */
@@ -991,6 +1002,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->giz_drag = -1;
     g->giz_hover = -1;
     g->hot_reload = true;
+    g->fx_shadow = g->fx_ao = g->fx_ssr = g->fx_bloom = g->fx_taa = true;
     g->add_type = ng_type_by_id("diffuse");
     nora_history_init(&g->hist);
     nora_watch_init(&g->watch, 0.5);
@@ -1178,6 +1190,11 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Render mode", .shortcut = "Tab", .checked = g->view_mode == VIEW_RENDER)) set_view_mode(g, VIEW_RENDER);
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Wireframe", .checked = g->wireframe)) { g->wireframe = !g->wireframe; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Viewport shadows", .checked = g->fx_shadow)) { g->fx_shadow = !g->fx_shadow; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Viewport AO", .checked = g->fx_ao)) { g->fx_ao = !g->fx_ao; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Viewport reflections", .checked = g->fx_ssr)) { g->fx_ssr = !g->fx_ssr; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Viewport bloom", .checked = g->fx_bloom)) { g->fx_bloom = !g->fx_bloom; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Viewport TAA", .checked = g->fx_taa)) { g->fx_taa = !g->fx_taa; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "Move gizmo", .shortcut = "W", .checked = g->gizmo_mode == GIZMO_MOVE)) g->gizmo_mode = GIZMO_MOVE;
             if (cui_menu_item(ui, "Rotate gizmo", .shortcut = "E", .checked = g->gizmo_mode == GIZMO_ROTATE)) g->gizmo_mode = GIZMO_ROTATE;
             if (cui_menu_item(ui, "Scale gizmo", .shortcut = "R", .checked = g->gizmo_mode == GIZMO_SCALE)) g->gizmo_mode = GIZMO_SCALE;

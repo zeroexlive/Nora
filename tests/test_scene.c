@@ -326,6 +326,29 @@ void test_watch(void) {
     }
 }
 
+
+/* one quad (two triangles) with a flat normal, for viewport effect tests */
+static void add_quad(nora_scene *s, v3 a, v3 b, v3 c, v3 d, v3 n, int mat, int mesh) {
+    nora_tri t;
+    int pa = nora_scene_add_pos(s, a), pb = nora_scene_add_pos(s, b);
+    int pc = nora_scene_add_pos(s, c), pd = nora_scene_add_pos(s, d);
+    int nn = nora_scene_add_nrm(s, n);
+    memset(&t, 0, sizeof t);
+    t.v[0] = pa; t.v[1] = pb; t.v[2] = pc;
+    t.n[0] = t.n[1] = t.n[2] = nn; t.t[0] = t.t[1] = t.t[2] = -1;
+    t.mat = mat; t.mesh = mesh;
+    nora_scene_add_tri(s, &t);
+    t.v[0] = pa; t.v[1] = pc; t.v[2] = pd;
+    nora_scene_add_tri(s, &t);
+}
+
+static double mean_chan(const unsigned char *rgba, const int *ids, int n, int mesh, int chan) {
+    double sum = 0; int i, cnt = 0;
+    for (i = 0; i < n; i++)
+        if (!ids || ids[i] == mesh) { sum += rgba[i * 4 + chan]; cnt++; }
+    return cnt ? sum / cnt : 0.0;
+}
+
 void test_raster(void) {
     nora_scene *s = nora_scene_cornell(0);
     const int W = 96, H = 96;
@@ -418,6 +441,159 @@ void test_raster(void) {
         CHECK(ids[0] < 0 && rgba[2] > rgba[0] + 40);
         free(rgba); free(depth); free(ids);
         nora_scene_destroy(ts);
+    }
+
+    /* phase 2 viewport effects: shadow map, AO, SSR, bloom, TAA */
+    {
+        const int VW = 160, VH = 120;
+        unsigned char *img = (unsigned char *)malloc((size_t)VW * VH * 4);
+        int *vids = (int *)malloc(sizeof(int) * VW * VH);
+        nora_raster_opts vo;
+        nora_material mt;
+        double on, off;
+        memset(&vo, 0, sizeof vo);
+        vo.selected = -1;
+
+        /* shadow: a floating occluder darkens the floor under the key light */
+        {
+            nora_scene *fs = nora_scene_create();
+            int floor_mat, occ_mat;
+            nora_material_default(&mt, "floor"); mt.color = v3_make(0.45f, 0.45f, 0.45f); mt.roughness = 0.9f;
+            floor_mat = nora_scene_add_material(fs, &mt);
+            nora_material_default(&mt, "occ"); mt.color = v3_make(0.5f, 0.5f, 0.5f);
+            occ_mat = nora_scene_add_material(fs, &mt);
+            add_quad(fs, v3_make(-6, 0, -2), v3_make(6, 0, -2), v3_make(6, 0, 8), v3_make(-6, 0, 8),
+                     v3_make(0, 1, 0), floor_mat, 0);
+            add_quad(fs, v3_make(-1.5f, 2.2f, 2.0f), v3_make(1.5f, 2.2f, 2.0f), v3_make(1.5f, 2.2f, 5.0f),
+                     v3_make(-1.5f, 2.2f, 5.0f), v3_make(0, 1, 0), occ_mat, 1);
+            nora_scene_add_mesh(fs, "floor", 0, 2);
+            nora_scene_add_mesh(fs, "occ", 2, 2);
+            fs->cam.pos = v3_make(0, 3.5f, -6); fs->cam.target = v3_make(0, 0, 3);
+            fs->cam.up = v3_make(0, 1, 0); fs->cam.vfov_deg = 55.0f;
+            vo.effects = NORA_FX_NONE;
+            nora_raster(fs, &fs->cam, VW, VH, &vo, img, NULL, vids);
+            off = mean_chan(img, vids, VW * VH, 0, 0);
+            vo.effects = NORA_FX_SHADOW;
+            nora_raster(fs, &fs->cam, VW, VH, &vo, img, NULL, vids);
+            on = mean_chan(img, vids, VW * VH, 0, 0);
+            printf("  viewport shadow: floor mean %.1f -> %.1f\n", off, on);
+            CHECK(on < off - 3.0);
+            /* AO: floor/wall corner darkens with AO on */
+            add_quad(fs, v3_make(-6, 0, 8), v3_make(6, 0, 8), v3_make(6, 6, 8), v3_make(-6, 6, 8),
+                     v3_make(0, 0, -1), floor_mat, 2);
+            nora_scene_add_mesh(fs, "wall", 4, 2);
+            vo.effects = NORA_FX_NONE;
+            nora_raster(fs, &fs->cam, VW, VH, &vo, img, NULL, vids);
+            off = mean_chan(img, vids, VW * VH, 0, 0);
+            vo.effects = NORA_FX_AO;
+            nora_raster(fs, &fs->cam, VW, VH, &vo, img, NULL, vids);
+            on = mean_chan(img, vids, VW * VH, 0, 0);
+            printf("  viewport ao: floor mean %.1f -> %.1f\n", off, on);
+            CHECK(on < off - 1.0);
+            nora_scene_destroy(fs);
+        }
+
+        /* SSR: a polished floor picks up the red wall on screen */
+        {
+            nora_scene *ms = nora_scene_create();
+            int mir, red;
+            nora_material_default(&mt, "mirror");
+            mt.type = NORA_MAT_CONDUCTOR; mt.color = v3_make(0.9f, 0.9f, 0.9f); mt.roughness = 0.05f;
+            mir = nora_scene_add_material(ms, &mt);
+            nora_material_default(&mt, "red"); mt.color = v3_make(1.0f, 0.05f, 0.05f); mt.roughness = 0.9f;
+            red = nora_scene_add_material(ms, &mt);
+            add_quad(ms, v3_make(-6, 0, -2), v3_make(6, 0, -2), v3_make(6, 0, 8), v3_make(-6, 0, 8),
+                     v3_make(0, 1, 0), mir, 0);
+            add_quad(ms, v3_make(-6, 0, 8), v3_make(6, 0, 8), v3_make(6, 7, 8), v3_make(-6, 7, 8),
+                     v3_make(0, 0, -1), red, 1);
+            nora_scene_add_mesh(ms, "floor", 0, 2);
+            nora_scene_add_mesh(ms, "wall", 2, 2);
+            ms->cam.pos = v3_make(0, 2.5f, -5); ms->cam.target = v3_make(0, 0.5f, 4);
+            ms->cam.up = v3_make(0, 1, 0); ms->cam.vfov_deg = 55.0f;
+            ms->env_color = v3_make(0.02f, 0.02f, 0.10f);
+            vo.effects = NORA_FX_NONE;
+            nora_raster(ms, &ms->cam, VW, VH, &vo, img, NULL, vids);
+            off = mean_chan(img, vids, VW * VH, 0, 0) - mean_chan(img, vids, VW * VH, 0, 2);
+            vo.effects = NORA_FX_SSR;
+            nora_raster(ms, &ms->cam, VW, VH, &vo, img, NULL, vids);
+            on = mean_chan(img, vids, VW * VH, 0, 0) - mean_chan(img, vids, VW * VH, 0, 2);
+            printf("  viewport ssr: floor red-blue %.1f -> %.1f\n", off, on);
+            CHECK(on > off + 2.0);
+            nora_scene_destroy(ms);
+        }
+
+        /* bloom: an emissive quad bleeds into neighbouring pixels */
+        {
+            nora_scene *bs = nora_scene_create();
+            int em;
+            nora_material_default(&mt, "lamp");
+            mt.color = v3_make(0.1f, 0.1f, 0.1f);
+            mt.emission = v3_make(1, 1, 1); mt.emission_strength = 2.0f;
+            em = nora_scene_add_material(bs, &mt);
+            add_quad(bs, v3_make(-0.5f, -0.5f, 5), v3_make(0.5f, -0.5f, 5), v3_make(0.5f, 0.5f, 5),
+                     v3_make(-0.5f, 0.5f, 5), v3_make(0, 0, -1), em, 0);
+            nora_scene_add_mesh(bs, "lamp", 0, 2);
+            bs->cam.pos = v3_make(0, 0, 0); bs->cam.target = v3_make(0, 0, 1);
+            bs->cam.up = v3_make(0, 1, 0); bs->cam.vfov_deg = 50.0f;
+            vo.effects = NORA_FX_NONE;
+            nora_raster(bs, &bs->cam, VW, VH, &vo, img, NULL, vids);
+            off = mean_chan(img, vids, VW * VH, -1, 0);
+            vo.effects = NORA_FX_BLOOM;
+            nora_raster(bs, &bs->cam, VW, VH, &vo, img, NULL, vids);
+            on = mean_chan(img, vids, VW * VH, -1, 0);
+            printf("  viewport bloom: background mean %.2f -> %.2f\n", off, on);
+            CHECK(on > off + 0.3);
+            nora_scene_destroy(bs);
+        }
+
+        /* TAA: jittered accumulation softens a diagonal edge, resets on move */
+        {
+            nora_scene *ts2 = nora_scene_create();
+            nora_viewport *vp = nora_viewport_create();
+            int wm, i, edge1 = 0, edge16 = 0;
+            nora_material_default(&mt, "white"); mt.color = v3_make(1, 1, 1); mt.roughness = 0.9f;
+            wm = nora_scene_add_material(ts2, &mt);
+            add_quad(ts2, v3_make(-3, -3, 6), v3_make(3, -3, 6), v3_make(3, 3, 6), v3_make(-3, 3, 6),
+                     v3_make(0.35f, 0.35f, -0.87f), wm, 0);
+            nora_scene_add_mesh(ts2, "quad", 0, 2);
+            ts2->cam.pos = v3_make(0, 0, 0); ts2->cam.target = v3_make(0, 0, 1);
+            ts2->cam.up = v3_make(0, 1, 0); ts2->cam.vfov_deg = 50.0f;
+            vo.effects = NORA_FX_TAA;
+            nora_viewport_render(vp, ts2, &ts2->cam, VW, VH, &vo, img, NULL, vids);
+            CHECK(nora_viewport_frames(vp) == 1);
+            for (i = 0; i < VW * VH; i++)
+                if (img[i * 4] > 40 && img[i * 4] < 200) edge1++;
+            for (i = 0; i < 15; i++)
+                nora_viewport_render(vp, ts2, &ts2->cam, VW, VH, &vo, img, NULL, vids);
+            CHECK(nora_viewport_frames(vp) == 16);
+            for (i = 0; i < VW * VH; i++)
+                if (img[i * 4] > 40 && img[i * 4] < 200) edge16++;
+            printf("  viewport taa: soft edge pixels %d -> %d\n", edge1, edge16);
+            CHECK(edge16 >= edge1);
+            ts2->cam.pos.x += 0.25f;
+            nora_viewport_render(vp, ts2, &ts2->cam, VW, VH, &vo, img, NULL, vids);
+            CHECK(nora_viewport_frames(vp) == 1);   /* camera move resets history */
+            nora_viewport_destroy(vp);
+            nora_scene_destroy(ts2);
+        }
+
+        /* frame-time report on the benchmark scene (software budget) */
+        {
+            nora_scene *cs = nora_scene_cornell(1);
+            const int BW = 640, BH = 480, FR = 5;
+            unsigned char *bimg = (unsigned char *)malloc((size_t)BW * BH * 4);
+            double t0;
+            int i;
+            vo.effects = 0;   /* all effects */
+            nora_raster(cs, &cs->cam, BW, BH, &vo, bimg, NULL, NULL);
+            t0 = ntime_now();
+            for (i = 0; i < FR; i++) nora_raster(cs, &cs->cam, BW, BH, &vo, bimg, NULL, NULL);
+            printf("  viewport frame: cornell-glass %dx%d all effects %.1f ms/frame (software)\n",
+                   BW, BH, (ntime_now() - t0) * 1000.0 / FR);
+            free(bimg);
+            nora_scene_destroy(cs);
+        }
+        free(img); free(vids);
     }
 }
 

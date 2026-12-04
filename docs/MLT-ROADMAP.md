@@ -112,6 +112,22 @@ Gate: viewport frame-time report on the benchmark scenes; material preview
 matches final-render colours for diffuse/conductor/dielectric test spheres
 within a stated tolerance.
 
+Status: implemented on the software rasterizer. Deferred G-buffer, 512x512
+key-light shadow map with 3x3 PCF and normal-offset bias, half-resolution
+horizon-based (GTAO-style) AO, screen-space reflections plus a refraction
+offset for dielectrics with environment-probe fallback (the environment
+radiance in the normal/mirror direction is the probe; local probe grids are
+deferred to the GPU backend), bloom, ACES tone mapping, and Halton-jitter
+TAA accumulating up to 16 frames while the camera is still (any camera,
+scene or option change resets it). Each effect toggles in the View menu.
+GPU decision: CUI presents through OpenGL but exposes no raster pipeline,
+so the software rasterizer stays behind the viewport API for now; a GPU
+backend slots in behind the same API when CUI exposes one. Software frame
+budget, measured on the VM (Cornell glass, 640x480, all effects):
+about 110-160 ms/frame single-threaded under VM load, reported by the raster test. That is
+an editing preview, not 60 fps; the material-colour match gate against
+final renders is not yet measured.
+
 ### Phase 3 - BDPT and multiplexed MLT
 
 The largest algorithmic step. Bidirectional path tracing with light subpaths
