@@ -122,6 +122,12 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
     jb_puts(&b, ", \"aperture\": "); wf(&b, s->cam.aperture);
     jb_puts(&b, ", \"focus_distance\": "); wf(&b, s->cam.focus_dist);
     jb_puts(&b, " },\n  \"environment\": "); wv3(&b, s->env_color);
+    if (s->medium_ss + s->medium_sa > 0.0f) {
+        jb_puts(&b, ",\n  \"medium\": { \"sigma_s\": "); wf(&b, s->medium_ss);
+        jb_puts(&b, ", \"sigma_a\": "); wf(&b, s->medium_sa);
+        jb_puts(&b, ", \"g\": "); wf(&b, s->medium_g);
+        jb_puts(&b, " }");
+    }
     if (s->env_tex >= 0 && s->env_tex < s->ntexs) {
         char full[1024];
         nora_path_join(s->base_dir, s->texs[s->env_tex].path, full, sizeof full);
@@ -344,6 +350,14 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         nora_scene_frame_camera(s);
     }
     s->env_color = rv3(js_get(root, "environment"), v3_make(0, 0, 0));
+    {
+        const js_value *med = js_get(root, "medium");
+        if (med && med->kind == JS_OBJ) {
+            s->medium_ss = rf(med, "sigma_s", 0.0f);
+            s->medium_sa = rf(med, "sigma_a", 0.0f);
+            s->medium_g = rf(med, "g", 0.0f);
+        }
+    }
     {
         const js_value *em = js_get(root, "environment_map");
         const char *path = NULL;

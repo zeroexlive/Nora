@@ -378,6 +378,17 @@ void test_render(void) {
     printf("  glass mean luminance: pt+mnee %.4f, bdpt %.4f\n", mean_lum(b, W * H), mean_lum(c, W * H));
     CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
     CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
+    /* homogeneous medium: PT and MLT agree in fog */
+    s->medium_ss = 0.002f; s->medium_sa = 0.0005f; s->medium_g = 0.3f;
+    st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    st.integrator = NORA_INT_MLT; st.bootstrap = 20000;
+    CHECK(nora_render_blocking(s, &st, c, NULL) == 0);
+    printf("  fog mean luminance: pt %.4f, mlt %.4f\n", mean_lum(b, W * H), mean_lum(c, W * H));
+    CHECK(mean_lum(b, W * H) > 0.001);
+    CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(b, W * H) < 0.20);
+    CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
+    s->medium_ss = s->medium_sa = s->medium_g = 0.0f;
     /* image writers */
     CHECK(nora_write_image("nora_test.png", a, W, H, 0, NORA_TONEMAP_CLAMP) == 0);
     CHECK(nora_write_image("nora_test.exr", a, W, H, 0, NORA_TONEMAP_CLAMP) == 0);

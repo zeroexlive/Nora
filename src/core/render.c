@@ -725,7 +725,107 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         nora_bsdf b;
         nora_bsdf_sample bs;
         v3 wo;
-        if (!nora_intersect(s, &ray, &hit)) {
+        {
+            int has_hit = nora_intersect(s, &ray, &hit);
+        /* homogeneous medium: analog free-flight sampling */
+        if (s->medium_ss + s->medium_sa > 0.0f) {
+            float sigma_t = s->medium_ss + s->medium_sa;
+            float uff = smp_next(sm);
+            float t_scat = -logf(1.0f - uff * 0.999999f) / sigma_t;
+            float t_surf = has_hit ? hit.t : NORA_INFF;
+            if (t_scat < t_surf) {
+                v3 vp = v3_add(ray.o, v3_scale(ray.d, t_scat));
+                float albedo = s->medium_ss / sigma_t;
+                float g = s->medium_g;
+                float uls, ua, ub, up1, up2, urr;
+                if (depth >= st->max_depth) break;
+                beta = sp_scale(beta, albedo);
+                /* volume next event estimation */
+                uls = smp_next(sm); ua = smp_next(sm); ub = smp_next(sm);
+                if (s->nlights > 0 || s->env_prob > 0.0f) {
+                    v3 wi = v3_make(0, 0, 1);
+                    float dist = NORA_INFF, pdf_l = 0.0f;
+                    sp4 Le = sp_const(0);
+                    if (s->env_prob > 0.0f && uls < s->env_prob) {
+                        float pdf_env = 0.0f;
+                        if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
+                            pdf_l = s->env_prob * pdf_env;
+                            Le = env_radiance(s, wi, w);
+                        }
+                    } else if (s->nlights > 0) {
+                        float uu = s->env_prob > 0.0f ? (uls - s->env_prob) / (1.0f - s->env_prob) : uls;
+                        int lo = 0, hi = s->nlights - 1, tri;
+                        float su, b1, b2, area, cl;
+                        const nora_tri *t;
+                        v3 p0, p1, p2, lp, d;
+                        nora_isect lit;
+                        if (uu >= 1.0f) uu = 0.999999f;
+                        while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= uu) lo = mid + 1; else hi = mid; }
+                        tri = s->light_tris[lo];
+                        t = &s->tris[tri];
+                        p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
+                        su = sqrtf(ua);
+                        b1 = su * (1.0f - ub);
+                        b2 = su * ub;
+                        lp = v3_add(v3_add(v3_scale(p0, 1.0f - b1 - b2), v3_scale(p1, b1)), v3_scale(p2, b2));
+                        d = v3_sub(lp, vp);
+                        dist = v3_len(d);
+                        if (dist > 0.0f) {
+                            wi = v3_scale(d, 1.0f / dist);
+                            area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+                            Le = light_emission(tc, tri, b1, b2, wi, w, &lit);
+                            cl = fabsf(v3_dot(lit.ng, wi));
+                            pdf_l = (cl > 0.0f && area > 0.0f) ? s->tri_light_prob[tri] * dist * dist / (area * cl) : 0.0f;
+                        }
+                    }
+                    if (pdf_l > 0.0f && !sp_is_black(Le)) {
+                        float cos_t = v3_dot(ray.d, wi);
+                        float denom = 1.0f + g * g - 2.0f * g * cos_t;
+                        float phase = (1.0f - g * g) / (4.0f * NORA_PI * denom * sqrtf(fmaxf(denom, 1e-12f)));
+                        ray3 sr;
+                        sr.o = vp; sr.d = wi; sr.tmin = tc->eps;
+                        sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
+                        if (!nora_occluded(s, &sr)) {
+                            float tr = dist < NORA_INFF ? expf(-sigma_t * dist) : 0.0f;
+                            float wgt = power_heur(pdf_l, phase);
+                            L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt * phase * tr / pdf_l));
+                        }
+                    }
+                }
+                /* Henyey-Greenstein phase sampling */
+                up1 = smp_next(sm); up2 = smp_next(sm); urr = smp_next(sm);
+                {
+                    float cos_t, sin_t, phi;
+                    frame3 fr;
+                    if (fabsf(g) < 1e-3f) {
+                        cos_t = 1.0f - 2.0f * up1;
+                    } else {
+                        float sq = (1.0f - g * g) / (1.0f + g - 2.0f * g * up1);
+                        cos_t = (1.0f + g * g - sq * sq) / (2.0f * g);
+                    }
+                    cos_t = nclampf(cos_t, -1.0f, 1.0f);
+                    sin_t = sqrtf(fmaxf(0.0f, 1.0f - cos_t * cos_t));
+                    phi = 2.0f * NORA_PI * up2;
+                    fr = frame_from(ray.d);
+                    prev_pdf = (1.0f - g * g) /
+                        (4.0f * NORA_PI * powf(fmaxf(1.0f + g * g - 2.0f * g * cos_t, 1e-12f), 1.5f));
+                    specular = 0;
+                    prev_p = vp;
+                    if (depth >= 3) {
+                        float q = fminf(0.95f, sp_max(beta));
+                        if (q <= 0.0f || urr > q) break;
+                        beta = sp_scale(beta, 1.0f / q);
+                    }
+                    if (sp_is_black(beta) || sp_has_nan(beta)) break;
+                    ray.o = vp;
+                    ray.d = v3_norm(frame_to_world(&fr, v3_make(sin_t * cosf(phi), sin_t * sinf(phi), cos_t)));
+                    ray.tmin = tc->eps;
+                    ray.tmax = NORA_INFF;
+                }
+                continue;
+            }
+        }
+        if (!has_hit) {
             if (nora_scene_has_env(s)) {
                 sp4 Le = env_radiance(s, ray.d, w);
                 float wgt = 1.0f;
@@ -734,6 +834,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt));
             }
             break;
+        }
         }
         nora_isect_fill(s, &ray, &hit, &it);
         wo = v3_neg(ray.d);
@@ -806,11 +907,13 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                         sr.tmin = 0.0f;
                         sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
                         if (!nora_occluded(s, &sr)) {
+                            float med_tr = (s->medium_ss + s->medium_sa > 0.0f && dist < NORA_INFF)
+                                ? expf(-(s->medium_ss + s->medium_sa) * dist) : 1.0f;
                             float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
                                 ? (1.0f - GUIDE_MIX) * bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), wi)
                                 : bpdf;
                             float wgt = power_heur(pdf_l, mix_pdf);
-                            L = sp_add(L, sp_scale(sp_mul(sp_mul(beta, f), Le), wgt / pdf_l));
+                            L = sp_add(L, sp_scale(sp_mul(sp_mul(beta, f), Le), wgt * med_tr / pdf_l));
                         }
                     }
                 }

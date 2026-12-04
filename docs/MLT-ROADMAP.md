@@ -220,6 +220,17 @@ maps, and AOVs (albedo/normal/depth/direct) to feed an optional denoiser.
 
 Gate: volume reference scenes in RGB and spectral; material furnace tests.
 
+Status: homogeneous medium slice implemented in PT/MLT: analog free-flight
+sampling, Henyey-Greenstein phase sampling, volume NEE with transmittance
+and MIS against phase sampling, surface NEE attenuated by medium
+transmittance. Scene `medium {sigma_s, sigma_a, g}` and CLI
+`--medium SS,SA,G`. Cornell fog (sigma_s 0.002, sigma_a 0.0005, g 0.3)
+mean channel value PT 0.0220 vs MLT 0.0210; pure absorption matches
+Beer-Lambert scaling. Grey scalar coefficients in spectral mode.
+Not yet: heterogeneous media, spectral tracking, medium in BDPT/MMLT,
+Disney/layered surface, thin film, measured spectral data, Nishita sky,
+texture MIP/normal maps, AOVs, furnace tests.
+
 ### Phase 7 - Performance architecture
 
 CPU wavefront batching with structure-of-arrays path state (the CPU analogue
