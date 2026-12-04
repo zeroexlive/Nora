@@ -21,4 +21,5 @@ void test_edit(void);
 void test_watch(void);
 void test_raster(void);
 void test_checkpoint(void);
+void test_hardening(void);
 #endif
