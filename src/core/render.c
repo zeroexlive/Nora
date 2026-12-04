@@ -219,6 +219,7 @@ typedef struct tctx {
     const nora_settings *st;
     osl_exec *osl;
     float eps;
+    int has_specular;   /* scene has smooth dielectric/conductor for MNEE */
 } tctx;
 
 static float power_heur(float a, float b) {
@@ -244,6 +245,329 @@ static sp4 light_emission(tctx *tc, int tri, float b1, float b2, v3 dir, const s
 
 static sp4 env_radiance(const nora_scene *s, v3 dir, const swl *w) {
     return sp_from_rgb_illum(w, nora_scene_env_radiance(s, dir));
+}
+
+
+/* ------------------------------------------------- manifold next event estimation
+ *
+ * Phase 4 of docs/MLT-ROADMAP.md: MNEE (Hanika, Droske & Fascione 2015)
+ * for caustics through one or two specular interfaces (e.g. entry and exit
+ * of a glass sphere). At a non-delta vertex, sample a light point, take the
+ * specular vertices on the straight seed connection as the initial guess,
+ * and Newton-solve the half-vector constraints in tangent coordinates.
+ * The estimator is evaluated in half-vector space: the transfer Jacobian
+ * |d(omega_0)/d(light point)| is computed numerically by perturbing the
+ * light point and re-solving, giving an equivalent solid-angle pdf at the
+ * shading point for MIS against BSDF sampling. Spectral mode uses the
+ * hero-wavelength IOR (Cauchy) in the constraint and terminates secondary
+ * wavelengths, as elsewhere. PT/MLT only; BDPT already reaches caustics
+ * through its t=1 strategies. */
+
+#define MNEE_MAX_VERTS 2
+
+typedef struct mvert {
+    int tri;
+    v3 seed_p, ng, ns, t1, t2;
+    float eta_prev, eta_next, eta_mat;
+    int reflect;
+    const nora_material *mat;
+} mvert;
+
+static int bdpt_visible(tctx *tc, v3 a, v3 nga, v3 b, v3 ngb);
+static int mnee_is_specular(const nora_scene *s, int tri) {
+    const nora_tri *t = &s->tris[tri];
+    const nora_material *m;
+    if (t->mat < 0 || t->mat >= s->nmats) return 0;
+    m = &s->mats[t->mat];
+    if (m->shader >= 0) return 0;
+    return (m->type == NORA_MAT_DIELECTRIC || m->type == NORA_MAT_CONDUCTOR) &&
+           m->roughness * m->roughness < 1e-4f;
+}
+
+static v3 mnee_pos(const nora_scene *s, const mvert *v, float du, float dv, int *ok) {
+    /* tangent offset from the seed, projected back onto the triangle plane */
+    const nora_tri *t = &s->tris[v->tri];
+    v3 p0 = s->pos[t->v[0]], e1 = v3_sub(s->pos[t->v[1]], p0), e2 = v3_sub(s->pos[t->v[2]], p0);
+    v3 cand = v3_add(v->seed_p, v3_add(v3_scale(v->t1, du), v3_scale(v->t2, dv)));
+    v3 d = v3_sub(cand, p0);
+    float a = v3_dot(e1, e1), b = v3_dot(e1, e2), c = v3_dot(e2, e2);
+    float d1 = v3_dot(d, e1), d2 = v3_dot(d, e2);
+    float det = a * c - b * b, b1, b2;
+    *ok = 0;
+    if (fabsf(det) < 1e-20f) return cand;
+    b1 = (c * d1 - b * d2) / det;
+    b2 = (a * d2 - b * d1) / det;
+    if (b1 < -0.02f || b2 < -0.02f || b1 + b2 > 1.02f) return cand;
+    *ok = 1;
+    return v3_add(p0, v3_add(v3_scale(e1, b1), v3_scale(e2, b2)));
+}
+
+static void mnee_constraint(const nora_scene *s, const mvert *verts, int m,
+                            v3 a, v3 b, const float *uv, float *C, v3 *pos) {
+    int i;
+    for (i = 0; i < m; i++) {
+        int ok;
+        pos[i] = mnee_pos(s, &verts[i], uv[2 * i], uv[2 * i + 1], &ok);
+        if (!ok) { C[2 * i] = 1e3f; C[2 * i + 1] = 1e3f; }
+    }
+    for (i = 0; i < m; i++) {
+        v3 prev = i == 0 ? a : pos[i - 1];
+        v3 next = i == m - 1 ? b : pos[i + 1];
+        v3 wa = v3_norm(v3_sub(prev, pos[i]));
+        v3 wb = v3_norm(v3_sub(next, pos[i]));
+        v3 h = v3_add(v3_scale(wa, verts[i].eta_prev), v3_scale(wb, verts[i].eta_next));
+        float hl = v3_len(h);
+        if (hl < 1e-9f) { C[2 * i] = 1e3f; C[2 * i + 1] = 1e3f; continue; }
+        h = v3_scale(h, 1.0f / hl);
+        C[2 * i] = v3_dot(h, verts[i].t1);
+        C[2 * i + 1] = v3_dot(h, verts[i].t2);
+    }
+}
+
+static int mnee_solve(const nora_scene *s, const mvert *verts, int m, v3 a, v3 b,
+                      float *uv, v3 *pos, float scale) {
+    int n = 2 * m, iter, i, j, k;
+    float C[2 * MNEE_MAX_VERTS], Cp[2 * MNEE_MAX_VERTS];
+    float J[2 * MNEE_MAX_VERTS][2 * MNEE_MAX_VERTS];
+    float eps = 1e-4f * scale;
+    if (eps < 1e-4f) eps = 1e-4f;
+    for (iter = 0; iter < 24; iter++) {
+        float norm = 0.0f;
+        mnee_constraint(s, verts, m, a, b, uv, C, pos);
+        for (i = 0; i < n; i++) norm += C[i] * C[i];
+        norm = sqrtf(norm);
+        if (norm < 1e-6f) return 1;
+        if (!(norm < 1e3f)) return 0;
+        for (j = 0; j < n; j++) {
+            float save = uv[j];
+            v3 pp[MNEE_MAX_VERTS];
+            uv[j] = save + eps;
+            mnee_constraint(s, verts, m, a, b, uv, Cp, pp);
+            uv[j] = save;
+            for (i = 0; i < n; i++) J[i][j] = (Cp[i] - C[i]) / eps;
+        }
+        /* solve J dx = -C by Gaussian elimination with partial pivoting */
+        {
+            float A[2 * MNEE_MAX_VERTS][2 * MNEE_MAX_VERTS + 1];
+            float dx[2 * MNEE_MAX_VERTS];
+            int ok = 1;
+            for (i = 0; i < n; i++) {
+                for (j = 0; j < n; j++) A[i][j] = J[i][j];
+                A[i][n] = -C[i];
+            }
+            for (k = 0; k < n && ok; k++) {
+                int piv = k;
+                for (i = k + 1; i < n; i++) if (fabsf(A[i][k]) > fabsf(A[piv][k])) piv = i;
+                if (fabsf(A[piv][k]) < 1e-14f) { ok = 0; break; }
+                if (piv != k) for (j = k; j <= n; j++) { float tmp = A[k][j]; A[k][j] = A[piv][j]; A[piv][j] = tmp; }
+                for (i = k + 1; i < n; i++) {
+                    float f = A[i][k] / A[k][k];
+                    for (j = k; j <= n; j++) A[i][j] -= f * A[k][j];
+                }
+            }
+            if (!ok) return 0;
+            for (i = n - 1; i >= 0; i--) {
+                float sum = A[i][n];
+                for (j = i + 1; j < n; j++) sum -= A[i][j] * dx[j];
+                dx[i] = sum / A[i][i];
+            }
+            /* damped step */
+            {
+                float step = 1.0f;
+                int trial;
+                for (trial = 0; trial < 10; trial++) {
+                    float uv2[2 * MNEE_MAX_VERTS], C2[2 * MNEE_MAX_VERTS], norm2 = 0.0f;
+                    v3 pos2[MNEE_MAX_VERTS];
+                    for (i = 0; i < n; i++) uv2[i] = uv[i] + step * dx[i];
+                    mnee_constraint(s, verts, m, a, b, uv2, C2, pos2);
+                    for (i = 0; i < n; i++) norm2 += C2[i] * C2[i];
+                    norm2 = sqrtf(norm2);
+                    if (norm2 < norm || norm2 < 1e-6f) {
+                        for (i = 0; i < n; i++) uv[i] = uv2[i];
+                        break;
+                    }
+                    step *= 0.5f;
+                    if (trial == 9) return 0;
+                }
+            }
+        }
+    }
+    mnee_constraint(s, verts, m, a, b, uv, C, pos);
+    {
+        float norm = 0.0f;
+        for (i = 0; i < n; i++) norm += C[i] * C[i];
+        return sqrtf(norm) < 1e-4f;
+    }
+}
+
+static float mnee_cauchy(float nd, float abbe, float lambda_nm) {
+    const float lf = 0.4861f, lc = 0.6563f, ld = 0.5876f;
+    float B, A, lm = lambda_nm * 1e-3f;
+    if (abbe <= 0.0f) return nd;
+    B = (nd - 1.0f) / (abbe * (1.0f / (lf * lf) - 1.0f / (lc * lc)));
+    A = nd - B / (ld * ld);
+    return A + B / (lm * lm);
+}
+
+/* MNEE contribution at shading point a (wo toward the previous vertex).
+ * ul/ua/ub sample the light point. Returns radiance estimate (beta applied). */
+static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
+                        sp4 beta, swl *w, float ul, float ua, float ub) {
+    const nora_scene *s = tc->s;
+    int lo = 0, hi, tri, m = 0, i;
+    float su, b1, b2, area, pdf_pos, dist_ab;
+    const nora_tri *t;
+    v3 p0, p1, p2, lp, dir_ab;
+    nora_isect lit;
+    sp4 Le;
+    mvert verts[MNEE_MAX_VERTS];
+    float uv[2 * MNEE_MAX_VERTS] = { 0, 0, 0, 0 };
+    v3 pos[MNEE_MAX_VERTS];
+    ray3 ray;
+    float tmin = 0.0f, eta_cur = 1.0f;
+    sp4 kappa = sp_const(1);
+    v3 omega0;
+    float pdf_bsdf = 0.0f, det_jac;
+    sp4 f0;
+    if (s->nlights <= 0) return sp_const(0);
+    hi = s->nlights - 1;
+    if (ul >= 1.0f) ul = 0.999999f;
+    while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= ul) lo = mid + 1; else hi = mid; }
+    tri = s->light_tris[lo];
+    t = &s->tris[tri];
+    p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
+    su = sqrtf(ua);
+    b1 = su * (1.0f - ub);
+    b2 = su * ub;
+    lp = v3_add(v3_add(v3_scale(p0, 1.0f - b1 - b2), v3_scale(p1, b1)), v3_scale(p2, b2));
+    area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_scale(v3_sub(p2, p0), 1.0f)));
+    if (area <= 0.0f) return sp_const(0);
+    pdf_pos = (s->light_cdf[lo + 1] - s->light_cdf[lo]) / area;
+    if (pdf_pos <= 0.0f) return sp_const(0);
+    dist_ab = v3_len(v3_sub(lp, a));
+    if (dist_ab <= 0.0f) return sp_const(0);
+    dir_ab = v3_scale(v3_sub(lp, a), 1.0f / dist_ab);
+    Le = light_emission(tc, tri, b1, b2, dir_ab, w, &lit);
+    if (sp_is_black(Le)) return sp_const(0);
+    /* seed chain: specular hits on the straight connection */
+    ray.o = offset_origin(a, nga, dir_ab, tc->eps);
+    ray.d = dir_ab;
+    ray.tmax = dist_ab * (1.0f - 1e-4f) - tc->eps;
+    for (;;) {
+        nora_hit hit;
+        nora_isect it;
+        ray.tmin = tmin;
+        if (ray.tmax <= ray.tmin || !nora_intersect(s, &ray, &hit)) break;
+        if (!mnee_is_specular(s, hit.tri)) return sp_const(0);   /* occluded seed */
+        if (m >= MNEE_MAX_VERTS) return sp_const(0);
+        nora_isect_fill(s, &ray, &hit, &it);
+        memset(&verts[m], 0, sizeof verts[m]);
+        verts[m].tri = hit.tri;
+        verts[m].seed_p = it.p;
+        verts[m].ng = it.ng;
+        verts[m].ns = it.ns;
+        {
+            frame3 fr = frame_from(it.ns);
+            verts[m].t1 = fr.t;
+            verts[m].t2 = fr.b;
+        }
+        verts[m].mat = &s->mats[s->tris[hit.tri].mat];
+        m++;
+        tmin = hit.t + tc->eps;
+    }
+    if (m == 0) return sp_const(0);
+    /* modes and media */
+    for (i = 0; i < m; i++) {
+        mvert *v = &verts[i];
+        v3 prev = i == 0 ? a : verts[i - 1].seed_p;
+        v3 next = i == m - 1 ? lp : verts[i + 1].seed_p;
+        float sprev = v3_dot(v3_sub(prev, v->seed_p), v->ng);
+        float snext = v3_dot(v3_sub(next, v->seed_p), v->ng);
+        v->eta_mat = v->mat->ior > 0.0f ? v->mat->ior : 1.5f;
+        if (w->spectral && v->mat->abbe > 0.0f)
+            v->eta_mat = mnee_cauchy(v->eta_mat, v->mat->abbe, w->lambda[0]);
+        v->reflect = (v->mat->type == NORA_MAT_CONDUCTOR) || (sprev * snext > 0.0f);
+        v->eta_prev = eta_cur;
+        if (v->reflect) {
+            v->eta_next = eta_cur;
+        } else {
+            v->eta_next = (sprev > 0.0f) ? v->eta_mat : 1.0f;
+            eta_cur = v->eta_next;
+        }
+    }
+    if (!mnee_solve(s, verts, m, a, lp, uv, pos, dist_ab)) return sp_const(0);
+    /* visibility of the admissible chain */
+    {
+        v3 prev = a, prev_ng = nga;
+        for (i = 0; i <= m; i++) {
+            v3 next = i < m ? pos[i] : lp;
+            v3 next_ng = i < m ? verts[i].ng : lit.ng;
+            if (!bdpt_visible(tc, prev, prev_ng, next, next_ng)) return sp_const(0);
+            prev = next;
+            prev_ng = next_ng;
+        }
+    }
+    /* Fresnel / transmission factors */
+    for (i = 0; i < m; i++) {
+        mvert *v = &verts[i];
+        v3 prev = i == 0 ? a : pos[i - 1];
+        v3 wa = v3_norm(v3_sub(prev, pos[i]));
+        float cos_i = v3_dot(wa, v->ns);
+        if (v->mat->type == NORA_MAT_CONDUCTOR) {
+            nora_bsdf b;
+            nora_isect it;
+            int li;
+            memset(&it, 0, sizeof it);
+            it.p = pos[i]; it.ng = v->ng; it.ns = v->ns;
+            it.tri = v->tri; it.mat = s->tris[v->tri].mat; it.front = cos_i > 0.0f;
+            nora_shade(s, tc->osl, &it, wa, w, &b);
+            for (li = 0; li < b.n; li++) {
+                if (b.l[li].type == LOBE_CONDUCTOR) {
+                    int ch;
+                    for (ch = 0; ch < NORA_NWL; ch++)
+                        kappa.v[ch] *= b.l[li].w.v[ch] *
+                            nora_fresnel_conductor(cos_i, b.l[li].cond_n.v[ch], b.l[li].cond_k.v[ch]);
+                    break;
+                }
+            }
+        } else {
+            float F = nora_fresnel_dielectric(cos_i, v->eta_next / v->eta_prev);
+            sp4 tint = sp_from_rgb(w, v->mat->color);
+            float k = v->reflect ? F
+                                 : (1.0f - F) / ((v->eta_next / v->eta_prev) * (v->eta_next / v->eta_prev));
+            kappa = sp_mul(kappa, sp_scale(tint, k));
+            if (w->spectral && v->mat->abbe > 0.0f) swl_terminate_secondary(w, &beta);
+        }
+    }
+    omega0 = v3_norm(v3_sub(pos[0], a));
+    f0 = nora_bsdf_eval(bsdf0, wo, omega0, &pdf_bsdf);
+    if (sp_is_black(f0)) return sp_const(0);
+    /* transfer Jacobian |d omega0 / d light point| by finite differences */
+    {
+        frame3 lfr = frame_from(lit.ng);
+        frame3 ofr = frame_from(omega0);
+        float eps_l = 1e-3f * dist_ab;
+        float J[2][2];
+        int axis;
+        for (axis = 0; axis < 2; axis++) {
+            v3 lp2 = v3_add(lp, v3_scale(axis == 0 ? lfr.t : lfr.b, eps_l));
+            float uv2[2 * MNEE_MAX_VERTS];
+            v3 pos2[MNEE_MAX_VERTS], om2;
+            memcpy(uv2, uv, sizeof uv);
+            if (!mnee_solve(s, verts, m, a, lp2, uv2, pos2, dist_ab)) return sp_const(0);
+            om2 = v3_norm(v3_sub(pos2[0], a));
+            J[0][axis] = v3_dot(om2, ofr.t) / eps_l;
+            J[1][axis] = v3_dot(om2, ofr.b) / eps_l;
+        }
+        det_jac = fabsf(J[0][0] * J[1][1] - J[0][1] * J[1][0]);
+    }
+    if (!(det_jac > 0.0f) || det_jac > 1e20f) return sp_const(0);
+    {
+        float p_mnee = pdf_pos / det_jac;   /* solid-angle pdf at a */
+        float wgt = power_heur(p_mnee, pdf_bsdf);
+        return sp_scale(sp_mul(sp_mul(sp_mul(beta, f0), kappa), Le),
+                        wgt * det_jac / pdf_pos);
+    }
 }
 
 /* One path. Consumes the sampler in a fixed order per vertex. Writes film position. */
@@ -354,6 +678,11 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     }
                 }
             }
+        }
+        /* manifold NEE through specular interfaces (caustics) */
+        if (tc->has_specular && nora_bsdf_has_nondelta(&b)) {
+            float mul = smp_next(sm), mua = smp_next(sm), mub = smp_next(sm);
+            L = sp_add(L, mnee_contrib(tc, it.p, it.ng, wo, &b, beta, w, mul, mua, mub));
         }
         /* continue the path */
         {
@@ -1296,6 +1625,18 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
             wk->tc.st = &r->st;
             wk->tc.osl = osl_exec_create();
             wk->tc.eps = 1e-4f * (e > 1.0f ? e : 1.0f);
+            wk->tc.has_specular = 0;
+            {
+                int mi;
+                for (mi = 0; mi < scene->ntris; mi++) {
+                    const nora_material *mm;
+                    if (scene->tris[mi].mat < 0 || scene->tris[mi].mat >= scene->nmats) continue;
+                    mm = &scene->mats[scene->tris[mi].mat];
+                    if (mm->shader < 0 && mm->roughness * mm->roughness < 1e-4f &&
+                        (mm->type == NORA_MAT_DIELECTRIC || mm->type == NORA_MAT_CONDUCTOR))
+                        wk->tc.has_specular = 1;
+                }
+            }
             if (!wk->film || (integrator_is_ptlike(r->st.integrator) && !wk->count)) { nora_render_destroy(r); return NULL; }
         }
     }

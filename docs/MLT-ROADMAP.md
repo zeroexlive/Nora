@@ -172,6 +172,19 @@ need the hero-wavelength treatment carried through the Newton solve.
 Gate: caustic/prism reference scenes; SMS biased variant labelled and off by
 default in final renders.
 
+Status: MNEE implemented in PT/MLT for chains of one or two smooth specular
+interfaces (dielectric transmission/reflection, conductor reflection),
+seeded by the straight connection, Newton half-vector solve in tangent
+coordinates, numeric transfer Jacobian |d(omega_0)/d(light point)| for the
+MIS pdf against BSDF sampling, hero-wavelength IOR in spectral mode.
+Equal-time Cornell glass (5 s, 64x64, RMSE vs 2048-spp PT reference):
+PT 0.048 -> 0.033 with MNEE, PSSMLT 0.082 -> 0.071; PT+MNEE mean channel
+value 0.129 vs reference 0.128. Not yet: SMS seed sampling, chains longer
+than two interfaces, rough specular, MNEE inside BDPT/MMLT, manifold
+exploration MLT mutations, and a dedicated prism/dispersion reference
+scene. BSDF-sampled caustic paths are not MIS-weighted against MNEE
+(rare-event double count, small bias).
+
 ### Phase 5 - Guiding, resampling and gradient domain
 
 Practical path guiding (Muller, Gross & Novak 2017, SD-tree) to learn

@@ -363,6 +363,14 @@ void test_render(void) {
     CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
     CHECK(!has_nan(a, W * H));
     CHECK(mean_lum(a, W * H) > 0.05);
+    /* MNEE caustics: PT (with manifold NEE) agrees with BDPT on glass */
+    st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB;
+    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    st.integrator = NORA_INT_BDPT;
+    CHECK(nora_render_blocking(s, &st, c, NULL) == 0);
+    printf("  glass mean luminance: pt+mnee %.4f, bdpt %.4f\n", mean_lum(b, W * H), mean_lum(c, W * H));
+    CHECK(fabs(mean_lum(b, W * H) - mean_lum(c, W * H)) / mean_lum(c, W * H) < 0.12);
+    CHECK(!has_nan(b, W * H) && !has_nan(c, W * H));
     /* image writers */
     CHECK(nora_write_image("nora_test.png", a, W, H, 0, NORA_TONEMAP_CLAMP) == 0);
     CHECK(nora_write_image("nora_test.exr", a, W, H, 0, NORA_TONEMAP_CLAMP) == 0);
