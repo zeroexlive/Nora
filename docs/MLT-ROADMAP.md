@@ -197,6 +197,18 @@ with screened Poisson reconstruction as an optional final-render mode.
 Gate: each technique must beat its Phase 3/4 baseline at equal time on the
 scenes it claims to help, and not regress the others beyond noise.
 
+Status: path-guiding slice implemented (opt-in `--guiding`, PT only):
+8^3 spatial grid, 16x8 directional bins, training on a discarded first
+slice (20% of time / 25% of samples), guide frozen for the rendered
+estimator, 50/50 guide/BSDF mixture with exact mixture pdfs including
+NEE MIS. Mean agrees with PT/reference within noise (0.121 vs 0.121 on
+diffuse Cornell), but equal-time RMSE does not beat PT there (0.019-0.026
+vs 0.012 at 5 s, 64x64): NEE already handles direct light and the coarse
+guide plus training overhead costs more than it saves on this scene.
+Gate not met. ReSTIR PT preview and gradient-domain rendering are not
+implemented; SD-tree refinement and product-distribution sampling are
+the obvious guiding improvements.
+
 ### Phase 6 - Volumes, materials and spectral completeness
 
 Homogeneous then heterogeneous participating media with Henyey-Greenstein

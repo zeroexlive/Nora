@@ -24,6 +24,7 @@ typedef struct nora_settings {
     int bootstrap;             /* MLT bootstrap paths (default 100000) */
     int chains;                /* MLT Markov chains (default 64) */
     uint64_t seed;
+    int guiding;               /* practical path guiding (PT only) */
 } nora_settings;
 
 void nora_settings_default(nora_settings *s);
