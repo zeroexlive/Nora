@@ -228,7 +228,9 @@ File actions use the native file dialog (CUI). Without one (headless), they use 
 *Files* in Render Settings.
 
 The panels are:
-- **Viewport**, with an *Edit / Render* switch above it.
+- **Viewport**, with an *Edit / Render* switch above it. It opens in Edit mode: a plain solid editor
+  for grabbing, rotating and scaling objects, with no path tracing and no realtime effects until you
+  switch to Render mode or toggle effects in the View menu.
   - **Render mode**: the progressive render, drawn as a texture on a CUI canvas. While the camera moves, a
     low-resolution path traced preview runs. Half a second after it stops, Nora switches to progressive MLT
     at full resolution (this can be turned off in Render Settings). A click picks the object under the
@@ -238,7 +240,7 @@ The panels are:
     interpolated normals and UVs, base-colour textures, GGX specular, a PCF shadow map for the key
     light, half-resolution GTAO-style ambient occlusion, screen-space reflections/refraction with
     environment-probe fallback, bloom, ACES tone mapping and Halton-jitter temporal antialiasing that
-    converges while the camera is still; each effect toggles in the View menu), optionally with
+    converges while the camera is still; effects are off by default and toggle in the View menu), optionally with
     wireframe, into an
     RGBA image that goes through the same texture path as the render, so it also works with CUI's software
     renderer. It also writes an object ID buffer: a click selects the object under the mouse, a click on
