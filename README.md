@@ -55,7 +55,7 @@ file carries the render settings).
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
 - SoA triangle acceleration layout for BVH traversal.
-- Path guiding upgraded: 32x16 directional bins with cosine product distribution.
+- Path guiding with an SD-tree (adaptive spatial tree + directional quadtrees, shifted-cosine product distribution).
 - Heterogeneous media via delta tracking (`--medium-hetero SCALE`, value-noise density).
 - Gradient-domain screened-Poisson reconstruction (`--gradient LAMBDA`).
 - Texture MIP chains with trilinear LOD sampling and tangent-space normal maps (`normal_texture`/`normal_strength` in scene files).
@@ -70,7 +70,7 @@ file carries the render settings).
   sampling, Henyey-Greenstein phase sampling and volume next event estimation with transmittance,
   in PT/MLT. Grey (scalar) coefficients in spectral mode.
 - Practical path guiding (`--guiding`, PT only): incident-radiance direction distributions learned
-  on a discarded training slice in a spatial grid with directional bins, then frozen; directions are
+  on a discarded training slice in an SD-tree (adaptive spatial tree, directional quadtrees), then frozen; directions are
   sampled from a guide/BSDF mixture with exact mixture pdfs. Opt-in; on the diffuse Cornell box it
   does not yet beat plain PT at equal time (see roadmap).
 - Multiplexed MLT (`--integrator mmlt`, Hachisuka et al. 2014): the BDPT connection strategy is a

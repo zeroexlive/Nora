@@ -47,6 +47,7 @@ typedef struct nora_render_stats {
     double b;                  /* MLT normalisation (mean luminance) */
     int phase;                 /* 0 idle, 1 bootstrap, 2 rendering, 3 done, 4 paused */
     int mnee_max_chain;        /* longest successful MNEE specular chain */
+    int guide_leaves;          /* SD-tree spatial leaves (guiding) */
 } nora_render_stats;
 
 /* The scene must be built (nora_scene_build) and must not change while rendering. */

@@ -318,9 +318,15 @@ void test_render(void) {
     CHECK(!has_nan(a, W * H) && !has_nan(b, W * H) && !has_nan(c, W * H) && !has_nan(d, W * H));
     /* path guiding agrees with PT on the diffuse scene */
     st.integrator = NORA_INT_PT; st.spp = 64; st.mode = NORA_MODE_RGB; st.guiding = 1;
-    CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+    {
+        nora_render_stats gstats;
+        CHECK(nora_render_blocking(s, &st, b, &gstats) == 0);
+        printf("  sd-tree leaves: %d\n", gstats.guide_leaves);
+        CHECK(gstats.guide_leaves > 8);
+    }
     st.guiding = 0;
     printf("  mean luminance: pt+guiding %.4f (pt %.4f)\n", mean_lum(b, W * H), la);
+    CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.08);
     st.sobol = 1; st.spp = 64;
     CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
     printf("  mean luminance: pt+sobol %.4f (pt %.4f)\n", mean_lum(b, W * H), la);

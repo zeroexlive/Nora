@@ -311,169 +311,310 @@ static sp4 env_radiance(const nora_scene *s, v3 dir, const swl *w) {
 
 
 
-/* ------------------------------------------------- practical path guiding
- *
- * Phase 5 of docs/MLT-ROADMAP.md: a simplified practical path guiding
- * (Muller, Gross & Novak 2017). Incident-radiance direction distributions
- * are learned online in a spatial grid (8^3 cells over the scene bounds),
- * each cell holding azimuth x cos-elevation directional bins. At non-delta
- * vertices the next direction is sampled from a 50/50 mixture of the guide
- * distribution and BSDF sampling, with the mixture pdf used for the
- * throughput weight and for NEE MIS. Training records the direction taken
- * at each vertex weighted by the path's final luminance relative to the
- * throughput there. PT only: a time-varying guide would break MLT detailed
- * balance and PSSMLT determinism. The guide is not checkpointed; a resumed
- * render retrains it. */
+/* Phase 5 of docs/MLT-ROADMAP.md: practical path guiding with an
+ * SD-tree (Muller, Gross & Novak 2017). A binary spatial tree subdivides
+ * the scene bounds along the longest axis wherever accumulated flux
+ * passes a threshold; each spatial leaf holds a directional quadtree
+ * over (azimuth, cos-elevation) that subdivides the same way. At
+ * non-delta vertices the next direction is sampled from a 50/50 mixture
+ * of the guide distribution (directional flux weighted by cosine with
+ * the shading normal, i.e. a product distribution) and BSDF sampling,
+ * with the exact mixture pdf used for the throughput weight and for
+ * NEE MIS. Training records the direction taken at each vertex weighted
+ * by the path's final luminance relative to the throughput there, on a
+ * discarded first slice; the tree is then frozen for the rendered
+ * estimator. PT only: a time-varying guide would break MLT detailed
+ * balance and PSSMLT determinism. The guide is not checkpointed; a
+ * resumed render retrains it. */
 
-#define GUIDE_GRID 8
-#define GUIDE_AZ 32
-#define GUIDE_EL 16
-#define GUIDE_BINS (GUIDE_AZ * GUIDE_EL)
-#define GUIDE_CELLS (GUIDE_GRID * GUIDE_GRID * GUIDE_GRID)
+#define GUIDE_MIX 0.5f      /* probability of sampling from the guide */
+#define GUIDE_SMOOTH 0.01f  /* uniform smoothing mass fraction */
+#define GUIDE_MAX_LEAVES 512
+#define GUIDE_MAX_DEPTH 14
+#define GUIDE_D_MAX_DEPTH 4
+#define GUIDE_D_MAX_NODES 262144
+#define GUIDE_S_SPLIT 0.03f /* spatial split: leaf flux fraction of total */
+#define GUIDE_D_SPLIT 0.02f /* directional split: node flux fraction of leaf */
+
+typedef struct dnode {
+    float flux;
+    float u0, v0, du, dv;   /* azimuth / cos-elevation parameter rect */
+    v3 dsum;                /* flux-weighted sum of training directions */
+    int child[4];           /* -1: leaf */
+} dnode;
+
+typedef struct snode {
+    v3 bmin, bmax;
+    float flux;
+    float split;
+    int axis, depth, droot;
+    int child[2];           /* -1: leaf */
+} snode;
 
 struct guide {
-    float *bins;        /* GUIDE_CELLS x GUIDE_BINS */
-    float *cell_total;
-    v3 bmin, inv_extent;
+    snode *s;
+    int ns, caps, leaves;
+    dnode *d;
+    int nd, capd;
+    float total;
     nmutex lock;
     int frozen;
 };
 
+static v3 guide_dir_from_uv(float u, float v) {
+    float az = -NORA_PI + 2.0f * NORA_PI * u;
+    float cy = 2.0f * v - 1.0f;
+    float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
+    return v3_make(sy * cosf(az), cy, sy * sinf(az));
+}
+
+static int guide_dnew(guide *g, float u0, float v0, float du, float dv, float flux, v3 dsum) {
+    dnode *n;
+    if (g->nd >= GUIDE_D_MAX_NODES) return -1;
+    if (g->nd == g->capd) {
+        int nc = g->capd ? g->capd * 2 : 1024;
+        dnode *nd = (dnode *)realloc(g->d, (size_t)nc * sizeof(dnode));
+        if (!nd) return -1;
+        g->d = nd;
+        g->capd = nc;
+    }
+    n = &g->d[g->nd];
+    n->flux = flux;
+    n->u0 = u0; n->v0 = v0; n->du = du; n->dv = dv;
+    n->dsum = dsum;
+    n->child[0] = n->child[1] = n->child[2] = n->child[3] = -1;
+    return g->nd++;
+}
+
+static int guide_snew(guide *g, v3 bmin, v3 bmax, int depth, float flux, int droot) {
+    snode *n;
+    if (g->ns == g->caps) {
+        int nc = g->caps ? g->caps * 2 : 64;
+        snode *ns = (snode *)realloc(g->s, (size_t)nc * sizeof(snode));
+        if (!ns) return -1;
+        g->s = ns;
+        g->caps = nc;
+    }
+    n = &g->s[g->ns];
+    n->bmin = bmin; n->bmax = bmax;
+    n->flux = flux;
+    n->split = 0.0f;
+    n->axis = 0; n->depth = depth; n->droot = droot;
+    n->child[0] = n->child[1] = -1;
+    return g->ns++;
+}
+
 static guide *guide_create(const nora_scene *s) {
     guide *g = (guide *)calloc(1, sizeof *g);
-    v3 ext;
+    int droot;
     if (!g) return NULL;
-    g->bins = (float *)calloc((size_t)GUIDE_CELLS * GUIDE_BINS, sizeof(float));
-    g->cell_total = (float *)calloc(GUIDE_CELLS, sizeof(float));
-    if (!g->bins || !g->cell_total) { free(g->bins); free(g->cell_total); free(g); return NULL; }
-    g->bmin = s->bmin;
-    ext = v3_sub(s->bmax, s->bmin);
-    g->inv_extent = v3_make(ext.x > 0 ? GUIDE_GRID / ext.x : 0.0f,
-                            ext.y > 0 ? GUIDE_GRID / ext.y : 0.0f,
-                            ext.z > 0 ? GUIDE_GRID / ext.z : 0.0f);
     nmutex_init(&g->lock);
+    droot = guide_dnew(g, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, v3_make(0, 0, 0));
+    if (droot < 0 || guide_snew(g, s->bmin, s->bmax, 0, 0.0f, droot) < 0) {
+        free(g->s); free(g->d); free(g);
+        return NULL;
+    }
+    g->leaves = 1;
     return g;
 }
 
 static void guide_destroy(guide *g) {
     if (!g) return;
     nmutex_destroy(&g->lock);
-    free(g->bins);
-    free(g->cell_total);
+    free(g->s);
+    free(g->d);
     free(g);
 }
 
-static int guide_cell(const guide *g, v3 p) {
-    int ix = (int)((p.x - g->bmin.x) * g->inv_extent.x);
-    int iy = (int)((p.y - g->bmin.y) * g->inv_extent.y);
-    int iz = (int)((p.z - g->bmin.z) * g->inv_extent.z);
-    ix = ix < 0 ? 0 : ix >= GUIDE_GRID ? GUIDE_GRID - 1 : ix;
-    iy = iy < 0 ? 0 : iy >= GUIDE_GRID ? GUIDE_GRID - 1 : iy;
-    iz = iz < 0 ? 0 : iz >= GUIDE_GRID ? GUIDE_GRID - 1 : iz;
-    return (iz * GUIDE_GRID + iy) * GUIDE_GRID + ix;
+static int guide_leaf(const guide *g, v3 p) {
+    int i = 0;
+    while (g->s[i].child[0] >= 0) {
+        float c = g->s[i].axis == 0 ? p.x : g->s[i].axis == 1 ? p.y : p.z;
+        i = g->s[i].child[c < g->s[i].split ? 0 : 1];
+    }
+    return i;
 }
 
-static int guide_bin(v3 d) {
-    float az = atan2f(d.z, d.x);               /* -pi..pi */
-    int ia = (int)((az + NORA_PI) / (2.0f * NORA_PI) * GUIDE_AZ);
-    int ie = (int)((d.y + 1.0f) * 0.5f * GUIDE_EL);
-    ia = ia < 0 ? 0 : ia >= GUIDE_AZ ? GUIDE_AZ - 1 : ia;
-    ie = ie < 0 ? 0 : ie >= GUIDE_EL ? GUIDE_EL - 1 : ie;
-    return ie * GUIDE_AZ + ia;
+static void guide_uv_from_dir(v3 d, float *u, float *v) {
+    *u = (atan2f(d.z, d.x) + NORA_PI) / (2.0f * NORA_PI);
+    *v = 0.5f * (d.y + 1.0f);
+    if (*u < 0.0f) *u = 0.0f; else if (*u >= 1.0f) *u = 0.999999f;
+    if (*v < 0.0f) *v = 0.0f; else if (*v >= 1.0f) *v = 0.999999f;
 }
 
-#define GUIDE_BIN_SOLID_ANGLE ((2.0f * NORA_PI / GUIDE_AZ) * (2.0f / GUIDE_EL))
-#define GUIDE_SMOOTH 0.01f   /* uniform smoothing mass fraction */
-#define GUIDE_MIX 0.5f      /* probability of sampling from the guide */
-
-static v3 guide_bin_center(int bin) {
-    int ia = bin % GUIDE_AZ, ie = bin / GUIDE_AZ;
-    float az = -NORA_PI + (ia + 0.5f) * (2.0f * NORA_PI / GUIDE_AZ);
-    float cy = -1.0f + (ie + 0.5f) * (2.0f / GUIDE_EL);
-    float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
-    return v3_make(sy * cosf(az), cy, sy * sinf(az));
+/* directional leaf containing (u,v); also returns its depth */
+static int guide_dleaf(const guide *g, int root, float u, float v, int *depth) {
+    int i = root, dep = 0;
+    while (g->d[i].child[0] >= 0) {
+        const dnode *n = &g->d[i];
+        int qu = u >= n->u0 + 0.5f * n->du ? 1 : 0;
+        int qv = v >= n->v0 + 0.5f * n->dv ? 1 : 0;
+        i = n->child[qv * 2 + qu];
+        dep++;
+    }
+    if (depth) *depth = dep;
+    return i;
 }
-/* Product distribution: guide bins weighted by cosine with the shading
- * normal (SD-tree style directional distribution x BSDF lobe proxy). */
-static float guide_pdf(guide *g, int cell, v3 d, v3 ns) {
-    float total, w, norm = 0.0f;
-    int i;
+
+/* Product-distribution weight of a directional node: flux times a
+ * shifted cosine (0.625 + 0.375 dot(dir, ns)) averaged over its training
+ * directions. Linear in ns, so subtree weights and the total norm are
+ * O(1) from the stored direction sums and sampling is hierarchical. */
+static float guide_dweight(const dnode *n, v3 ns) {
+    float w = 0.625f * n->flux + 0.375f * v3_dot(n->dsum, ns);
+    return w > 0.0f ? w : 0.0f;
+}
+
+static float guide_pdf_at(const guide *g, int leaf, v3 d, v3 ns) {
+    const snode *sn = &g->s[leaf];
+    float u, v, norm, c;
+    const dnode *dn;
+    if (sn->flux <= 0.0f) return 1.0f / (4.0f * NORA_PI);
+    norm = guide_dweight(&g->d[sn->droot], ns);
+    if (norm <= 0.0f) return 1.0f / (4.0f * NORA_PI);
+    guide_uv_from_dir(d, &u, &v);
+    dn = &g->d[guide_dleaf(g, sn->droot, u, v, NULL)];
+    (void)c;
+    return (1.0f - GUIDE_SMOOTH) * guide_dweight(dn, ns) / norm /
+               (4.0f * NORA_PI * dn->du * dn->dv) +
+           GUIDE_SMOOTH / (4.0f * NORA_PI);
+}
+
+static float guide_pdf(guide *g, v3 pos, v3 d, v3 ns) {
+    float pdf;
     if (!g->frozen) nmutex_lock(&g->lock);
-    total = g->cell_total[cell];
-    w = g->bins[cell * GUIDE_BINS + guide_bin(d)];
-    if (total > 0.0f) {
-        for (i = 0; i < GUIDE_BINS; i++) {
-            float c = v3_dot(guide_bin_center(i), ns);
-            norm += g->bins[cell * GUIDE_BINS + i] * (c > 0.0f ? c : 0.0f);
-        }
-    }
+    pdf = guide_pdf_at(g, guide_leaf(g, pos), d, ns);
     if (!g->frozen) nmutex_unlock(&g->lock);
-    if (total <= 0.0f || norm <= 0.0f) return 1.0f / (4.0f * NORA_PI);
-    {
-        float c = v3_dot(d, ns);
-        float prod = w * (c > 0.0f ? c : 0.0f) / norm;
-        return ((1.0f - GUIDE_SMOOTH) * prod + GUIDE_SMOOTH / GUIDE_BINS) /
-               GUIDE_BIN_SOLID_ANGLE;
-    }
+    return pdf;
 }
 
-static int guide_sample(guide *g, int cell, float u1, float u2, float u3, float u4, float u5,
+static int guide_sample(guide *g, v3 pos, float u1, float u2, float u3, float u4, float u5,
                         v3 ns, v3 *dir, float *pdf) {
-    float snap[GUIDE_BINS];
-    float total = 0.0f, pick, acc = 0.0f;
-    int i, bin = GUIDE_BINS - 1;
+    int leaf, dn_i;
+    const snode *sn;
+    float norm;
+    (void)u5;
     if (!g->frozen) nmutex_lock(&g->lock);
-    memcpy(snap, &g->bins[cell * GUIDE_BINS], sizeof snap);
-    total = g->cell_total[cell];
-    if (!g->frozen) nmutex_unlock(&g->lock);
-    if (total <= 0.0f) {
+    leaf = guide_leaf(g, pos);
+    sn = &g->s[leaf];
+    norm = sn->flux > 0.0f ? guide_dweight(&g->d[sn->droot], ns) : 0.0f;
+    if (norm <= 0.0f || u4 < GUIDE_SMOOTH) {
         float cy = 2.0f * u3 - 1.0f;
         float az = 2.0f * NORA_PI * u2;
         float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
         *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
-        *pdf = 1.0f / (4.0f * NORA_PI);
+        *pdf = guide_pdf_at(g, leaf, *dir, ns);
+        if (!g->frozen) nmutex_unlock(&g->lock);
         return 1;
     }
+    /* pick a directional leaf hierarchically by product weight */
     {
-        float norm = 0.0f;
-        for (i = 0; i < GUIDE_BINS; i++) {
-            float c = v3_dot(guide_bin_center(i), ns);
-            snap[i] *= c > 0.0f ? c : 0.0f;
-            norm += snap[i];
+        float pick = u1 * norm;
+        dn_i = sn->droot;
+        while (g->d[dn_i].child[0] >= 0) {
+            int k, next = g->d[dn_i].child[3];
+            for (k = 0; k < 4; k++) {
+                int ci = g->d[dn_i].child[k];
+                float w = guide_dweight(&g->d[ci], ns);
+                if (pick < w) { next = ci; break; }
+                pick -= w;
+            }
+            dn_i = next;
         }
-        if (norm <= 0.0f) {
-            float cy = 2.0f * u3 - 1.0f;
-            float az = 2.0f * NORA_PI * u2;
-            float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
-            *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
-            *pdf = 1.0f / (4.0f * NORA_PI);
-            return 1;
-        }
-        total = norm;
     }
-    pick = u1 * total;
-    for (i = 0; i < GUIDE_BINS; i++) {
-        acc += snap[i];
-        if (pick < acc) { bin = i; break; }
-    }
-    if (u4 < GUIDE_SMOOTH) bin = (int)(u5 * GUIDE_BINS) % GUIDE_BINS;
     {
-        int ia = bin % GUIDE_AZ, ie = bin / GUIDE_AZ;
-        float az = -NORA_PI + (ia + u2) * (2.0f * NORA_PI / GUIDE_AZ);
-        float cy = -1.0f + (ie + u3) * (2.0f / GUIDE_EL);
-        float sy = sqrtf(fmaxf(0.0f, 1.0f - cy * cy));
-        *dir = v3_make(sy * cosf(az), cy, sy * sinf(az));
-        *pdf = ((1.0f - GUIDE_SMOOTH) * (snap[bin] / total) + GUIDE_SMOOTH / GUIDE_BINS) /
-               GUIDE_BIN_SOLID_ANGLE;
+        const dnode *dn = &g->d[dn_i];
+        float u = dn->u0 + u2 * dn->du;
+        float v = dn->v0 + u3 * dn->dv;
+        *dir = guide_dir_from_uv(u, v);
+        *pdf = (1.0f - GUIDE_SMOOTH) * guide_dweight(dn, ns) / norm /
+                   (4.0f * NORA_PI * dn->du * dn->dv) +
+               GUIDE_SMOOTH / (4.0f * NORA_PI);
     }
+    if (!g->frozen) nmutex_unlock(&g->lock);
     return 1;
 }
 
-static void guide_train(guide *g, int cell, int bin, float weight) {
+static int guide_dcopy(guide *g, int root, float scale) {
+    dnode src = g->d[root];
+    int i = guide_dnew(g, src.u0, src.v0, src.du, src.dv, src.flux * scale,
+                       v3_scale(src.dsum, scale));
+    int k;
+    if (i < 0) return -1;
+    if (src.child[0] >= 0) {
+        for (k = 0; k < 4; k++) {
+            int c = guide_dcopy(g, src.child[k], scale);
+            if (c < 0) return -1;
+            g->d[i].child[k] = c;
+        }
+    }
+    return i;
+}
+
+static void guide_train(guide *g, v3 pos, v3 dir, float weight) {
+    int leaf, i, dep = 0;
+    float u, v;
     if (g->frozen || !(weight > 0.0f) || weight > 1e6f) return;
     nmutex_lock(&g->lock);
-    g->bins[cell * GUIDE_BINS + bin] += weight;
-    g->cell_total[cell] += weight;
+    g->total += weight;
+    leaf = guide_leaf(g, pos);
+    g->s[leaf].flux += weight;
+    guide_uv_from_dir(dir, &u, &v);
+    i = g->s[leaf].droot;
+    for (;;) {
+        dnode *n = &g->d[i];
+        int qu, qv;
+        n->flux += weight;
+        n->dsum = v3_add(n->dsum, v3_scale(dir, weight));
+        if (n->child[0] < 0) break;
+        qu = u >= n->u0 + 0.5f * n->du ? 1 : 0;
+        qv = v >= n->v0 + 0.5f * n->dv ? 1 : 0;
+        i = n->child[qv * 2 + qu];
+        dep++;
+    }
+    /* directional subdivision */
+    if (dep < GUIDE_D_MAX_DEPTH &&
+        g->d[i].flux > GUIDE_D_SPLIT * g->s[leaf].flux) {
+        dnode src = g->d[i];
+        int k, ok = 1, child[4];
+        for (k = 0; k < 4; k++) {
+            child[k] = guide_dnew(g, src.u0 + (k & 1) * 0.5f * src.du,
+                                  src.v0 + (k >> 1) * 0.5f * src.dv,
+                                  0.5f * src.du, 0.5f * src.dv, 0.25f * src.flux,
+                                  v3_scale(src.dsum, 0.25f));
+            if (child[k] < 0) ok = 0;
+        }
+        if (ok) for (k = 0; k < 4; k++) g->d[i].child[k] = child[k];
+    }
+    /* spatial subdivision along the longest axis */
+    if (g->leaves < GUIDE_MAX_LEAVES && g->s[leaf].depth < GUIDE_MAX_DEPTH &&
+        g->s[leaf].flux > GUIDE_S_SPLIT * g->total) {
+        snode src = g->s[leaf];
+        v3 ext = v3_sub(src.bmax, src.bmin);
+        int axis = ext.x >= ext.y && ext.x >= ext.z ? 0 : ext.y >= ext.z ? 1 : 2;
+        float e = axis == 0 ? ext.x : axis == 1 ? ext.y : ext.z;
+        if (e > 1e-6f) {
+            float split = 0.5f * ((axis == 0 ? src.bmin.x + src.bmax.x :
+                                   axis == 1 ? src.bmin.y + src.bmax.y :
+                                               src.bmin.z + src.bmax.z));
+            v3 midmax = src.bmax, midmin = src.bmin;
+            int d0, d1, c0, c1;
+            if (axis == 0) { midmax.x = split; midmin.x = split; }
+            else if (axis == 1) { midmax.y = split; midmin.y = split; }
+            else { midmax.z = split; midmin.z = split; }
+            d0 = guide_dcopy(g, src.droot, 0.5f);
+            d1 = d0 >= 0 ? guide_dcopy(g, src.droot, 0.5f) : -1;
+            c0 = d1 >= 0 ? guide_snew(g, src.bmin, midmax, src.depth + 1, 0.5f * src.flux, d0) : -1;
+            c1 = c0 >= 0 ? guide_snew(g, midmin, src.bmax, src.depth + 1, 0.5f * src.flux, d1) : -1;
+            if (c1 >= 0) {
+                g->s[leaf].axis = axis;
+                g->s[leaf].split = split;
+                g->s[leaf].child[0] = c0;
+                g->s[leaf].child[1] = c1;
+                g->leaves++;
+            }
+        }
+    }
     nmutex_unlock(&g->lock);
 }
 
@@ -913,7 +1054,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
     float prev_pdf = 1.0f;
     v3 prev_p = v3_make(0, 0, 0);
     float u0 = smp_next(sm), u1 = smp_next(sm), lu = smp_next(sm), lv = smp_next(sm), ul = smp_next(sm);
-    struct { int cell, bin; float beta_lum, lum_before; } grec[24];
+    struct { v3 pos, wi; float beta_lum, lum_before; } grec[24];
     int ngrec = 0;
     *px = sm->fixed_film ? sm->fx : u0 * (float)st->width;
     *py = sm->fixed_film ? sm->fy : u1 * (float)st->height;
@@ -1147,7 +1288,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 if (!nora_occluded(s, &sr)) {
                     float med_tr = med_transmittance(s, it.p, sel_wi, sel_dist);
                     float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
-                        ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, guide_cell(tc->guide, it.p), sel_wi, it.ns)
+                        ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, it.p, sel_wi, it.ns)
                         : sel_bpdf;
                     float wgt = power_heur(sel_pdf, mix_pdf);
                     float ris_w = (wsum / (float)ncand) / sel_phat;
@@ -1169,10 +1310,9 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
             int guided = 0;
             if (tc->guide && nora_bsdf_has_nondelta(&b)) {
                 float ug = smp_next(sm), ug1 = smp_next(sm), ug2 = smp_next(sm), ug3 = smp_next(sm), ug4 = smp_next(sm), ug5 = smp_next(sm);
-                int cell = guide_cell(tc->guide, it.p);
                 v3 gdir;
                 float gpdf = 0.0f;
-                if (ug < GUIDE_MIX && guide_sample(tc->guide, cell, ug1, ug2, ug3, ug4, ug5, it.ns, &gdir, &gpdf)) {
+                if (ug < GUIDE_MIX && guide_sample(tc->guide, it.p, ug1, ug2, ug3, ug4, ug5, it.ns, &gdir, &gpdf)) {
                     float bpdf = 0.0f;
                     sp4 f = nora_bsdf_eval(&b, wo, gdir, &bpdf);
                     float mix = GUIDE_MIX * gpdf + (1.0f - GUIDE_MIX) * bpdf;
@@ -1188,7 +1328,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 if (!guided) {
                     if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
                     if (!bs.delta) {
-                        float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, cell, bs.wi, it.ns);
+                        float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, it.p, bs.wi, it.ns);
                         if (mix > 0.0f) {
                             bs.weight = sp_scale(bs.weight, bs.pdf / mix);
                             bs.pdf = mix;
@@ -1197,8 +1337,8 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 }
                 if (!bs.delta && depth <= 1 && ngrec < 24) {
                     v3 brgb = sp_to_rgb(w, beta);
-                    grec[ngrec].cell = cell;
-                    grec[ngrec].bin = guide_bin(bs.wi);
+                    grec[ngrec].pos = it.p;
+                    grec[ngrec].wi = bs.wi;
                     grec[ngrec].beta_lum = 0.2126f * brgb.x + 0.7152f * brgb.y + 0.0722f * brgb.z;
                     {
                         v3 lrgb = sp_to_rgb(w, L);
@@ -1235,7 +1375,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
             for (gi = 0; gi < ngrec; gi++) {
                 float wgt = grec[gi].beta_lum > 1e-6f ? (llum - grec[gi].lum_before) / grec[gi].beta_lum : 0.0f;
                 if (wgt > 10.0f) wgt = 10.0f;
-                guide_train(tc->guide, grec[gi].cell, grec[gi].bin, wgt);
+                guide_train(tc->guide, grec[gi].pos, grec[gi].wi, wgt);
             }
     }
     return L;
@@ -2362,6 +2502,7 @@ void nora_render_get_stats(nora_render *r, nora_render_stats *o) {
     o->target = r->target;
     o->b = r->b;
     o->phase = r->phase;
+    o->guide_leaves = r->guide ? r->guide->leaves : 0;
     for (i = 0; i < r->nthreads; i++) {
         a += r->workers[i].accepted; p += r->workers[i].proposed;
         al += r->workers[i].accepted_large; pl += r->workers[i].proposed_large;
