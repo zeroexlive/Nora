@@ -316,6 +316,21 @@ void test_render(void) {
     CHECK(fabs(lc - la) / la < 0.08);
     CHECK(fabs(ld - la) / la < 0.08);
     CHECK(!has_nan(a, W * H) && !has_nan(b, W * H) && !has_nan(c, W * H) && !has_nan(d, W * H));
+    /* BDPT and multiplexed MLT agree with PT on the diffuse scene */
+    st.integrator = NORA_INT_BDPT; st.spp = 64; st.mode = NORA_MODE_RGB;
+    CHECK(nora_render_blocking(s, &st, b, &rs) == 0);
+    CHECK(rs.samples == (int64_t)W * H * 64);
+    st.mode = NORA_MODE_SPECTRAL;
+    CHECK(nora_render_blocking(s, &st, c, NULL) == 0);
+    st.integrator = NORA_INT_MMLT; st.spp = 64; st.bootstrap = 20000; st.mode = NORA_MODE_RGB;
+    CHECK(nora_render_blocking(s, &st, d, &rs) == 0);
+    CHECK(rs.b > 0);
+    printf("  mean luminance: bdpt rgb %.4f, bdpt spectral %.4f, mmlt rgb %.4f (pt %.4f)\n",
+           mean_lum(b, W * H), mean_lum(c, W * H), mean_lum(d, W * H), la);
+    CHECK(fabs(mean_lum(b, W * H) - la) / la < 0.05);
+    CHECK(fabs(mean_lum(c, W * H) - la) / la < 0.05);
+    CHECK(fabs(mean_lum(d, W * H) - la) / la < 0.10);
+    CHECK(!has_nan(b, W * H) && !has_nan(c, W * H) && !has_nan(d, W * H));
     /* the path tracer is deterministic for a fixed seed: samples depend only on (seed, pixel, pass);
      * threads may add passes to a pixel in a different order, so compare up to float rounding */
     st.integrator = NORA_INT_PT; st.spp = 4; st.mode = NORA_MODE_RGB;
@@ -424,7 +439,7 @@ void test_env(void) {
     s->env_intensity = 2.0f;
     CHECK(nora_scene_build(s) == 0);
     CHECK(s->env_dw == 4 && s->env_dh == 2);
-    CHECK(s->env_prob == 0.25f);   /* mesh lights exist too */
+    CHECK(s->env_prob >= 0.05f && s->env_prob <= 0.95f);   /* power-based selection */   /* mesh lights exist too */
     CHECK(s->env_power > 0.0f);
     /* radiance: bright at the texel centre (x intensity), black opposite */
     CHECK_NEAR(nora_scene_env_radiance(s, bright_dir).x, 16.0, 0.1);

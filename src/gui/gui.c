@@ -215,7 +215,8 @@ static void stop_render(nora_gui *g) {
 static void base_settings(nora_gui *g, nora_settings *st) {
     nora_settings_default(st);
     st->mode = g->mode_idx ? NORA_MODE_SPECTRAL : NORA_MODE_RGB;
-    st->integrator = g->integrator_idx ? NORA_INT_PT : NORA_INT_MLT;
+    st->integrator = g->integrator_idx == 1 ? NORA_INT_PT : g->integrator_idx == 2 ? NORA_INT_BDPT
+                     : g->integrator_idx == 3 ? NORA_INT_MMLT : NORA_INT_MLT;
     st->p_large = g->p_large;
     st->sigma = g->sigma;
     st->spp = (int)g->spp;
@@ -228,7 +229,8 @@ static void base_settings(nora_gui *g, nora_settings *st) {
 
 static void settings_to_ui(nora_gui *g, const nora_settings *st) {
     g->mode_idx = st->mode == NORA_MODE_SPECTRAL;
-    g->integrator_idx = st->integrator == NORA_INT_PT;
+    g->integrator_idx = st->integrator == NORA_INT_PT ? 1 : st->integrator == NORA_INT_BDPT ? 2
+                        : st->integrator == NORA_INT_MMLT ? 3 : 0;
     g->p_large = st->p_large;
     g->sigma = st->sigma;
     g->spp = st->spp;
@@ -277,7 +279,7 @@ static void start_render(nora_gui *g, int kind) {
     nora_render_start(g->render);
     if (kind == 2)
         logf_(g, "render: %s, %s, %dx%d, %d %s%s", nora_integrator_name(st.integrator), nora_mode_name(st.mode), st.width, st.height, st.spp,
-              st.integrator == NORA_INT_MLT ? "mutations/px" : "spp", st.time_limit > 0 ? " (time limited)" : "");
+              st.integrator == NORA_INT_MLT || st.integrator == NORA_INT_MMLT ? "mutations/px" : "spp", st.time_limit > 0 ? " (time limited)" : "");
 }
 
 static void restart_preview(nora_gui *g) {
@@ -1100,7 +1102,7 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strncmp(cmd, "rotate ", 7) && parse_v3(cmd + 7, &v) == 0) return set_transform_cmd(g, 1, v);
     if (!strncmp(cmd, "scale ", 6) && parse_v3(cmd + 6, &v) == 0) return set_transform_cmd(g, 2, v);
     if (sscanf(cmd, "mode %511s", a) == 1) { g->mode_idx = !strcmp(a, "spectral"); return 0; }
-    if (sscanf(cmd, "integrator %511s", a) == 1) { g->integrator_idx = !strcmp(a, "pt"); return 0; }
+    if (sscanf(cmd, "integrator %511s", a) == 1) { g->integrator_idx = !strcmp(a, "pt") ? 1 : !strcmp(a, "bdpt") ? 2 : !strcmp(a, "mmlt") ? 3 : 0; return 0; }
     if (sscanf(cmd, "spp %d", &x) == 1) { g->spp = x; if (g->render && !nora_render_is_running(g->render)) nora_render_set_spp(g->render, x); return 0; }
     if (sscanf(cmd, "size %d %d", &x, &y) == 2) { g->width = x; g->height = y; return 0; }
     if (sscanf(cmd, "selectobj %511[^\n]", a) == 1) { int m = find_mesh(g->scene, a); if (m < 0) return -1; select_mesh(g, m); return 0; }
@@ -1532,7 +1534,7 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
 
 static void render_panel(nora_gui *g, cui_ctx *ui) {
     static const char *const modes[] = { "RGB", "Spectral" };
-    static const char *const ints[] = { "MLT (PSSMLT)", "Path tracer" };
+    static const char *const ints[] = { "MLT (PSSMLT)", "Path tracer", "BDPT", "MMLT (multiplexed)" };
     static const char *const tms[] = { "Clamp", "Reinhard", "ACES" };
     nora_render_stats rs;
     int running = nora_gui_is_rendering(g);
@@ -1552,7 +1554,8 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         nora_render_get_stats(g->render, &rs);
         cui_progress(ui, nora_render_progress(g->render), .show_value = true);
         if (rs.phase == 1) cui_muted(ui, "MLT bootstrap...");
-        else if (nora_render_settings(g->render)->integrator == NORA_INT_MLT && g->render_kind == 2)
+        else if ((nora_render_settings(g->render)->integrator == NORA_INT_MLT ||
+                  nora_render_settings(g->render)->integrator == NORA_INT_MMLT) && g->render_kind == 2)
             cui_textf(ui, "%.1f s  -  %lld mutations  -  acceptance %.0f%%%s", rs.elapsed, (long long)rs.samples, 100.0 * rs.acceptance, rs.phase == 4 ? "  -  paused" : "");
         else cui_textf(ui, "%.1f s  -  %lld samples%s", rs.elapsed, (long long)rs.samples, rs.phase == 4 ? "  -  paused" : "");
     }
@@ -1564,10 +1567,10 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
     cui_separator(ui);
     cui_label(ui, "Mode");
     cui_segmented(ui, "mode", modes, 2, &g->mode_idx, .full_width = true);
-    cui_select(ui, "integrator", ints, 2, &g->integrator_idx, .label = "Integrator");
+    cui_select(ui, "integrator", ints, 4, &g->integrator_idx, .label = "Integrator");
     cui_slider(ui, "Large step probability", &g->p_large, 0.01f, 1.0f, .show_value = true, .format = "%.2f");
     cui_slider(ui, "MLT sigma", &g->sigma, 0.0005f, 0.05f, .show_value = true, .format = "%.4f");
-    if (cui_number(ui, "spp", &g->spp, 1, 1e6, .label = g->integrator_idx ? "Samples per pixel" : "Mutations per pixel", .step = 16)) {
+    if (cui_number(ui, "spp", &g->spp, 1, 1e6, .label = (g->integrator_idx == 1 || g->integrator_idx == 2) ? "Samples per pixel" : "Mutations per pixel", .step = 16)) {
         if (g->render && g->render_kind == 2 && !nora_render_is_running(g->render)) nora_render_set_spp(g->render, (int)g->spp);
     }
     cui_number(ui, "time", &g->time_limit, 0, 1e5, .label = "Time limit (s, 0 = none)", .step = 10);
