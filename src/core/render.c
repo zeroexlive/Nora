@@ -1045,30 +1045,67 @@ static float med_transmittance(const nora_scene *s, v3 o, v3 d, float dist) {
     }
 }
 
-static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
+/* Wavefront path state: trace_path is split into init / one-bounce step /
+ * finish so the PT worker can batch paths bounce by bounce (intersect
+ * stage for the whole batch, then shade stage), the CPU analogue of
+ * LuisaRender's stream scheduling. Estimator semantics are unchanged:
+ * each path keeps its own sampler and wavelength state. */
+typedef struct path_state {
+    smp sm;
+    swl w;
+    sp4 L, beta;
+    ray3 ray;
+    nora_hit hit;
+    int depth, specular, has_hit, done;
+    float prev_pdf, px, py;
+    v3 prev_p;
+    struct grec_rec { v3 pos, wi; float beta_lum, lum_before; } grec[24];
+    int ngrec;
+} path_state;
+
+static void path_init(tctx *tc, path_state *ps, const smp *sm_in) {
     const nora_scene *s = tc->s;
     const nora_settings *st = tc->st;
-    sp4 L = sp_const(0), beta = sp_const(1);
-    ray3 ray;
-    int depth, specular = 1;
-    float prev_pdf = 1.0f;
-    v3 prev_p = v3_make(0, 0, 0);
-    float u0 = smp_next(sm), u1 = smp_next(sm), lu = smp_next(sm), lv = smp_next(sm), ul = smp_next(sm);
-    struct { v3 pos, wi; float beta_lum, lum_before; } grec[24];
-    int ngrec = 0;
-    *px = sm->fixed_film ? sm->fx : u0 * (float)st->width;
-    *py = sm->fixed_film ? sm->fy : u1 * (float)st->height;
-    if (st->mode == NORA_MODE_SPECTRAL) swl_sample(w, ul);
-    else swl_init_rgb(w);
-    ray = nora_camera_ray(&s->cam, st->width, st->height, *px, *py, lu, lv);
-    for (depth = 0;; depth++) {
+    smp *sm = &ps->sm;
+    float u0, u1, lu, lv, ul;
+    memset(ps, 0, sizeof *ps);
+    ps->sm = *sm_in;
+    ps->L = sp_const(0);
+    ps->beta = sp_const(1);
+    ps->specular = 1;
+    ps->prev_pdf = 1.0f;
+    u0 = smp_next(sm); u1 = smp_next(sm); lu = smp_next(sm); lv = smp_next(sm); ul = smp_next(sm);
+    ps->px = sm->fixed_film ? sm->fx : u0 * (float)st->width;
+    ps->py = sm->fixed_film ? sm->fy : u1 * (float)st->height;
+    if (st->mode == NORA_MODE_SPECTRAL) swl_sample(&ps->w, ul);
+    else swl_init_rgb(&ps->w);
+    ps->ray = nora_camera_ray(&s->cam, st->width, st->height, ps->px, ps->py, lu, lv);
+}
+
+/* one bounce; ps->hit/has_hit must be filled by the intersect stage.
+ * Returns 1 when the path is finished. */
+static int path_step(tctx *tc, path_state *ps) {
+    const nora_scene *s = tc->s;
+    const nora_settings *st = tc->st;
+    smp *sm = &ps->sm;
+    swl *w = &ps->w;
+    sp4 L = ps->L, beta = ps->beta;
+    ray3 ray = ps->ray;
+    int depth = ps->depth, specular = ps->specular, done = 0;
+    float prev_pdf = ps->prev_pdf;
+    v3 prev_p = ps->prev_p;
+    int ngrec = ps->ngrec;
+    /* grec records live in ps; alias via macro-free copy at exit */
+    struct grec_rec *grec = ps->grec;
+    for (;;) {
         nora_hit hit;
         nora_isect it;
         nora_bsdf b;
         nora_bsdf_sample bs;
         v3 wo;
         {
-            int has_hit = nora_intersect(s, &ray, &hit);
+            int has_hit = ps->has_hit;
+            hit = ps->hit;
         /* homogeneous medium: analog free-flight sampling */
         if (s->medium_ss + s->medium_sa > 0.0f) {
             float sigma_t = s->medium_ss + s->medium_sa;
@@ -1097,7 +1134,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                 float albedo = s->medium_ss / sigma_t;
                 float g = s->medium_g;
                 float uls, ua, ub, up1, up2, urr;
-                if (depth >= st->max_depth) break;
+                if (depth >= st->max_depth) { done = 1; break; }
                 beta = sp_scale(beta, albedo);
                 /* volume next event estimation */
                 uls = smp_next(sm); ua = smp_next(sm); ub = smp_next(sm);
@@ -1172,16 +1209,16 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     prev_p = vp;
                     if (depth >= 3) {
                         float q = fminf(0.95f, sp_max(beta));
-                        if (q <= 0.0f || urr > q) break;
+                        if (q <= 0.0f || urr > q) { done = 1; break; }
                         beta = sp_scale(beta, 1.0f / q);
                     }
-                    if (sp_is_black(beta) || sp_has_nan(beta)) break;
+                    if (sp_is_black(beta) || sp_has_nan(beta)) { done = 1; break; }
                     ray.o = vp;
                     ray.d = v3_norm(frame_to_world(&fr, v3_make(sin_t * cosf(phi), sin_t * sinf(phi), cos_t)));
                     ray.tmin = tc->eps;
                     ray.tmax = NORA_INFF;
                 }
-                continue;
+                break;
             }
         }
         if (!has_hit) {
@@ -1192,7 +1229,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     wgt = power_heur(prev_pdf, s->env_prob * nora_scene_env_pdf(s, ray.d));
                 L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt));
             }
-            break;
+            done = 1; break;
         }
         }
         nora_isect_fill(s, &ray, &hit, &it);
@@ -1215,8 +1252,8 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
             }
             L = sp_add(L, sp_scale(sp_mul(beta, b.Le), wgt));
         }
-        if (depth >= st->max_depth) break;
-        if (b.n == 0) break;
+        if (depth >= st->max_depth) { done = 1; break; }
+        if (b.n == 0) { done = 1; break; }
         /* next event estimation (optionally ReSTIR/RIS resampled: K light
          * candidates, reservoir-selected by target luminance, visibility
          * traced only for the winner) */
@@ -1326,7 +1363,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     guided = 1;
                 }
                 if (!guided) {
-                    if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
+                    if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) { done = 1; break; }
                     if (!bs.delta) {
                         float mix = (1.0f - GUIDE_MIX) * bs.pdf + GUIDE_MIX * guide_pdf(tc->guide, it.p, bs.wi, it.ns);
                         if (mix > 0.0f) {
@@ -1347,7 +1384,7 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
                     ngrec++;
                 }
             } else {
-                if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) break;
+                if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) { done = 1; break; }
             }
             beta = sp_mul(beta, bs.weight);
             specular = bs.delta;
@@ -1355,17 +1392,29 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
             prev_p = it.p;
             if (depth >= 3) {
                 float q = fminf(0.95f, sp_max(beta));
-                if (q <= 0.0f || urr > q) break;
+                if (q <= 0.0f || urr > q) { done = 1; break; }
                 beta = sp_scale(beta, 1.0f / q);
             }
-            if (sp_is_black(beta) || sp_has_nan(beta)) break;
+            if (sp_is_black(beta) || sp_has_nan(beta)) { done = 1; break; }
             ray.o = offset_origin(it.p, it.ng, bs.wi, tc->eps);
             ray.d = bs.wi;
             ray.tmin = 0.0f;
             ray.tmax = NORA_INFF;
         }
+        break;   /* one bounce per step */
     }
-    (void)prev_p;
+    ps->L = L; ps->beta = beta; ps->ray = ray;
+    ps->specular = specular; ps->prev_pdf = prev_pdf; ps->prev_p = prev_p;
+    ps->ngrec = ngrec;
+    if (!done) ps->depth = depth + 1;
+    ps->done = done;
+    return done;
+}
+
+static sp4 path_finish(tctx *tc, path_state *ps) {
+    swl *w = &ps->w;
+    sp4 L = ps->L;
+    int ngrec = ps->ngrec;
     if (sp_has_nan(L)) return sp_const(0);
     if (tc->guide && ngrec > 0) {
         v3 lrgb = sp_to_rgb(w, L);
@@ -1373,14 +1422,31 @@ static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
         int gi;
         if (llum > 0.0f)
             for (gi = 0; gi < ngrec; gi++) {
-                float wgt = grec[gi].beta_lum > 1e-6f ? (llum - grec[gi].lum_before) / grec[gi].beta_lum : 0.0f;
+                float wgt = ps->grec[gi].beta_lum > 1e-6f ? (llum - ps->grec[gi].lum_before) / ps->grec[gi].beta_lum : 0.0f;
                 if (wgt > 10.0f) wgt = 10.0f;
-                guide_train(tc->guide, grec[gi].pos, grec[gi].wi, wgt);
+                guide_train(tc->guide, ps->grec[gi].pos, ps->grec[gi].wi, wgt);
             }
     }
     return L;
 }
 
+
+
+static sp4 trace_path(tctx *tc, smp *sm, swl *w, float *px, float *py) {
+    path_state ps;
+    sp4 L;
+    path_init(tc, &ps, sm);
+    *px = ps.px;
+    *py = ps.py;
+    for (;;) {
+        ps.has_hit = nora_intersect(tc->s, &ps.ray, &ps.hit);
+        if (path_step(tc, &ps)) break;
+    }
+    L = path_finish(tc, &ps);
+    *w = ps.w;
+    *sm = ps.sm;
+    return L;
+}
 
 /* ------------------------------------------------- BDPT and multiplexed MLT
  *
@@ -2067,17 +2133,66 @@ static int work_left(const nora_render *r) {
 }
 
 /* PT: each claimed unit is one image row at one sample index */
+#define WAVEFRONT_BATCH 256
+
+/* Wavefront PT: a batch of paths advances bounce by bounce; each
+ * iteration runs an intersect stage over all active paths (coherent
+ * primary rays share BVH nodes in cache, next state prefetched), then
+ * a shade stage. Path states are SoA-friendly fixed records. */
+static void wavefront_flush(worker *wk, path_state *batch, const float *weights,
+                            const size_t *pidxs, int n) {
+    nora_render *r = wk->r;
+    const int W = r->st.width, H = r->st.height;
+    int active[WAVEFRONT_BATCH];
+    int na = n, i;
+    for (i = 0; i < n; i++) active[i] = i;
+    while (na > 0) {
+        int m = 0;
+        for (i = 0; i < na; i++) {
+            path_state *ps = &batch[active[i]];
+            if (i + 1 < na) __builtin_prefetch(&batch[active[i + 1]].ray, 0, 1);
+            ps->has_hit = nora_intersect(wk->tc.s, &ps->ray, &ps->hit);
+        }
+        for (i = 0; i < na; i++) {
+            int idx = active[i];
+            if (!path_step(&wk->tc, &batch[idx])) active[m++] = idx;
+        }
+        na = m;
+    }
+    for (i = 0; i < n; i++) {
+        path_state *ps = &batch[i];
+        sp4 L = path_finish(&wk->tc, ps);
+        v3 c = sp_to_rgb(&ps->w, L);
+        if (!(c.x == c.x) || !(c.y == c.y) || !(c.z == c.z)) c = v3_make(0, 0, 0);
+        if (wk->adapt_m2 && !r->adapt_p) {
+            float lum = rgb_lum(c);
+            wk->adapt_m2[pidxs[i]] += lum * lum;
+        }
+        splat(wk->film, W, H, ps->px, ps->py, v3_scale(c, weights[i]));
+    }
+}
+
 static void pt_worker(void *arg) {
     worker *wk = (worker *)arg;
     nora_render *r = wk->r;
     const int W = r->st.width, H = r->st.height;
     const int64_t units = r->pt_units_override > 0 ? r->pt_units_override : pt_units(r);
+    const int wavefront = r->st.integrator == NORA_INT_PT;
     smp sm;
     swl w;
+    path_state *batch = NULL;
+    float *weights = NULL;
+    size_t *pidxs = NULL;
+    if (wavefront) {
+        batch = (path_state *)malloc(sizeof(path_state) * WAVEFRONT_BATCH);
+        weights = (float *)malloc(sizeof(float) * WAVEFRONT_BATCH);
+        pidxs = (size_t *)malloc(sizeof(size_t) * WAVEFRONT_BATCH);
+        if (!batch || !weights || !pidxs) { free(batch); free(weights); free(pidxs); batch = NULL; }
+    }
     memset(&sm, 0, sizeof sm);
     for (;;) {
         int64_t u;
-        int y, x, pass;
+        int y, x, pass, nb = 0;
         if (time_up(r)) break;   /* checked before claiming, so every claimed unit is finished */
         u = natomic_add64(&r->next_unit, 1) - 1;
         if (u >= units) { natomic_add64(&r->next_unit, -1); break; }
@@ -2104,6 +2219,31 @@ static void pt_worker(void *arg) {
             sm.sobol_dim = 0;
             sm.sobol_scramble = (uint32_t)nhash64(r->st.seed ^ (uint64_t)pidx * 0x2545F4914F6CDD1DULL);
             sm.fixed_film = 1;
+            if (batch) {
+                /* per-path sampler: independent stream per pixel/sample */
+                smp psm = sm;
+                pcg32_seed(&psm.rng,
+                           nhash64(r->st.seed ^ ((uint64_t)u * 0x2545F4914F6CDD1DULL) ^
+                                   ((uint64_t)(uint32_t)x * 0x9E3779B97F4A7C15ULL) ^
+                                   ((uint64_t)(uint32_t)rep * 0xBF58476D1CE4E5B9ULL)),
+                           (uint64_t)pass * 2654435761u + 1u);
+                if (r->st.sobol) {
+                    psm.fx = (float)x + sobol_value((uint32_t)pass, 0, psm.sobol_scramble);
+                    psm.fy = (float)y + sobol_value((uint32_t)pass, 1, psm.sobol_scramble ^ 0x85ebca6bu);
+                } else {
+                    psm.fx = (float)x + pcg32_float(&psm.rng);
+                    psm.fy = (float)y + pcg32_float(&psm.rng);
+                }
+                path_init(&wk->tc, &batch[nb], &psm);
+                weights[nb] = weight;
+                pidxs[nb] = pidx;
+                nb++;
+                if (nb == WAVEFRONT_BATCH) {
+                    wavefront_flush(wk, batch, weights, pidxs, nb);
+                    nb = 0;
+                }
+                continue;
+            }
             if (r->st.sobol) {
                 sm.fx = (float)x + sobol_value((uint32_t)pass, 0, sm.sobol_scramble);
                 sm.fy = (float)y + sobol_value((uint32_t)pass, 1, sm.sobol_scramble ^ 0x85ebca6bu);
@@ -2123,8 +2263,12 @@ static void pt_worker(void *arg) {
             wk->count[pidx] += 1.0f;
             }
         }
+        if (batch && nb > 0) wavefront_flush(wk, batch, weights, pidxs, nb);
         natomic_add64(&r->done, W);
     }
+    free(batch);
+    free(weights);
+    free(pidxs);
 }
 
 static void mlt_boot_worker(void *arg) {

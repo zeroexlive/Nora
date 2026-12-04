@@ -296,7 +296,15 @@ the cap more than the renderer). GPU decision: stay CPU-only for now;
 CUI exposes no compute/raster pipeline, and estimator semantics must not
 diverge. Triangle acceleration data converted to SoA component arrays
 (Cornell glass PT 128x128 64spp 5.70 s -> 5.53 s on the VM, within
-run-to-run noise). Not yet: wavefront path batching, two-level instancing BVH,
+run-to-run noise). Wavefront PT implemented: trace_path split into
+init/one-bounce-step/finish over an explicit path state (own sampler
+and wavelength per path, estimator semantics unchanged), and the PT
+worker advances batches of 256 paths bounce by bounce (intersect
+stage with prefetch, then shade stage, active-list compaction).
+Cornell glass PT 128x128 64 spp 4.97/5.18 s -> 4.93/5.20 s on the VM:
+neutral within noise on this small scene (BVH fits in cache); the
+structure is what a future packet/GPU backend needs. Not yet:
+two-level instancing BVH,
 packet traversal, cache-friendly splatting, KeyShot preview completion.
 
 ### Phase 8 - Hardening and release
