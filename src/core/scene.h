@@ -12,6 +12,7 @@ typedef enum nora_mat_type {
     NORA_MAT_CONDUCTOR,
     NORA_MAT_DIELECTRIC,
     NORA_MAT_PLASTIC,          /* diffuse base under a GGX dielectric coat */
+    NORA_MAT_DISNEY,           /* principled: diffuse + GGX specular + clearcoat */
     NORA_MAT_TYPE_COUNT
 } nora_mat_type;
 
@@ -26,6 +27,9 @@ typedef struct nora_material {
     float roughness;           /* perceptual roughness, GGX alpha = roughness^2; 0 = smooth */
     float ior;                 /* dielectric / plastic coat index of refraction (at 587.6 nm) */
     float abbe;                /* Abbe number; 0 = no dispersion. Used in spectral mode only */
+    float metallic;            /* Disney: 0 dielectric, 1 metal */
+    float specular;            /* Disney: dielectric F0 scale (0.5 = F0 0.04) */
+    float clearcoat;           /* Disney: clearcoat lobe weight */
     v3 emission;               /* emitted radiance colour */
     float emission_strength;
     int two_sided;             /* emission from both faces */

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic" };
+static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic", "disney" };
 
 /* ------------------------------------------------------------- writing */
 
@@ -84,6 +84,9 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         jb_puts(&b, ", \"roughness\": "); wf(&b, m->roughness);
         jb_puts(&b, ", \"ior\": "); wf(&b, m->ior);
         jb_puts(&b, ", \"abbe\": "); wf(&b, m->abbe);
+        jb_puts(&b, ", \"metallic\": "); wf(&b, m->metallic);
+        jb_puts(&b, ", \"specular\": "); wf(&b, m->specular);
+        jb_puts(&b, ", \"clearcoat\": "); wf(&b, m->clearcoat);
         jb_puts(&b, ",\n      \"emission\": "); wv3(&b, m->emission);
         jb_puts(&b, ", \"emission_strength\": "); wf(&b, m->emission_strength);
         jb_printf(&b, ", \"two_sided\": %s", m->two_sided ? "true" : "false");
@@ -241,6 +244,9 @@ static int parse_material(nora_scene *s, const js_value *mv, const char *dir, no
     m->roughness = rf(mv, "roughness", m->roughness);
     m->ior = rf(mv, "ior", m->ior);
     m->abbe = rf(mv, "abbe", m->abbe);
+    m->metallic = rf(mv, "metallic", m->metallic);
+    m->specular = rf(mv, "specular", m->specular);
+    m->clearcoat = rf(mv, "clearcoat", m->clearcoat);
     m->emission = rv3(js_get(mv, "emission"), m->emission);
     m->emission_strength = rf(mv, "emission_strength", m->emission_strength);
     m->two_sided = js_num(js_get(mv, "two_sided"), 0) != 0.0;
