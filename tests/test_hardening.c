@@ -56,6 +56,25 @@ void test_hardening(void) {
         CHECK(fabsf(c.x - 0.5f) < 0.01f);
         for (i = 1; i < t.nmips; i++) free(t.mip[i]);
     }
+    /* Gradient reconstruction preserves mean, reduces variance. */
+    {
+        float img[16 * 16 * 3];
+        int i;
+        double m0 = 0.0, m1 = 0.0, v0 = 0.0, v1 = 0.0;
+        for (i = 0; i < 16 * 16; i++) {
+            float v = 0.5f + ((i * 37) % 10 - 5) * 0.02f;
+            img[i * 3] = img[i * 3 + 1] = img[i * 3 + 2] = v;
+            m0 += v;
+        }
+        m0 /= 256;
+        for (i = 0; i < 256; i++) v0 += (img[i * 3] - m0) * (img[i * 3] - m0);
+        CHECK(nora_gradient_reconstruct(img, 16, 16, 2.0f) == 0);
+        for (i = 0; i < 256; i++) m1 += img[i * 3];
+        m1 /= 256;
+        for (i = 0; i < 256; i++) v1 += (img[i * 3] - m1) * (img[i * 3] - m1);
+        printf("  gradient mean %.4f->%.4f var %.5f->%.5f\n", m0, m1, v0, v1);
+        CHECK(fabs(m1 - m0) < 0.01 && v1 < v0);
+    }
     /* Parser fuzz-smoke: deterministic mutations of a valid scene file must
      * never crash; success or clean error are both acceptable. */
     {
