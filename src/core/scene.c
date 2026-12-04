@@ -32,6 +32,8 @@ nora_scene *nora_scene_create(void) {
     s->cam.target = v3_make(0, 0, 0);
     s->cam.up = v3_make(0, 1, 0);
     s->cam.vfov_deg = 40.0f;
+    s->env_tex = -1;
+    s->env_intensity = 1.0f;
     strcpy(s->name, "scene");
     return s;
 }
@@ -43,6 +45,12 @@ static void free_built(nora_scene *s) {
     free(s->light_tris); s->light_tris = NULL; s->nlights = 0;
     free(s->light_cdf); s->light_cdf = NULL;
     free(s->tri_light_prob); s->tri_light_prob = NULL;
+    free(s->env_alias_y); s->env_alias_y = NULL;
+    free(s->env_alias_x); s->env_alias_x = NULL;
+    free(s->env_pdf); s->env_pdf = NULL;
+    s->env_dw = s->env_dh = 0;
+    s->env_prob = 0.0f;
+    s->env_power = 0.0f;
     s->built = 0;
 }
 
@@ -151,6 +159,262 @@ v3 nora_texture_sample(const nora_texture *t, float s, float tt) {
     a = PX(x0, y0); b = PX(x1, y0); c = PX(x0, y1); d = PX(x1, y1);
 #undef PX
     return v3_lerp(v3_lerp(a, b, fx), v3_lerp(c, d, fx), fy);
+}
+
+/* ------------------------------------------------------------ environment
+ * Constant colour plus an optional equirectangular map, importance sampled
+ * from a luminance x sin(theta) weight map with marginal/conditional alias
+ * tables. This follows the spherical environment in LuisaRender (the Monte
+ * Carlo renderer built on LuisaCompute), adapted to Nora's CPU core: the
+ * distribution resolution is capped so a large HDR sky stays cheap to build
+ * and sample, while radiance is still read from the full-resolution map. */
+
+#define NORA_ENV_DIST_MAX_W 1024
+#define NORA_ENV_DIST_MAX_H 512
+
+static int env_map_valid(const nora_scene *s) {
+    return s && s->env_tex >= 0 && s->env_tex < s->ntexs && s->texs[s->env_tex].rgb &&
+           s->texs[s->env_tex].w > 0 && s->texs[s->env_tex].h > 0 && s->env_intensity > 0.0f;
+}
+
+int nora_scene_set_env_map(nora_scene *s, const char *path, float intensity, float rotation_deg) {
+    int tex;
+    if (!s || !path || !path[0]) return -1;
+    tex = nora_scene_load_texture(s, path);
+    if (tex < 0) return -1;
+    s->env_tex = tex;
+    s->env_intensity = intensity > 0.0f ? intensity : 0.0f;
+    s->env_rotation = rotation_deg;
+    s->built = 0;
+    return 0;
+}
+
+int nora_scene_has_env(const nora_scene *s) {
+    return s && (v3_maxc(s->env_color) > 0.0f || env_map_valid(s));
+}
+
+/* direction -> map uv (u wraps, v in [0,1] from +Y to -Y) and polar angle */
+static void env_dir_to_uv(const nora_scene *s, v3 dir, float *u, float *v, float *theta) {
+    v3 d = v3_norm(dir);
+    /* atan2, not acos(y): accurate near the poles, where the pdf is large */
+    float th = atan2f(sqrtf(d.x * d.x + d.z * d.z), d.y);
+    float phi = atan2f(d.x, d.z);
+    *theta = th;
+    *v = th * NORA_INV_PI;
+    *u = 0.5f + phi * (0.5f * NORA_INV_PI) - s->env_rotation / 360.0f;
+    *u -= floorf(*u);
+}
+
+static v3 env_uv_to_dir(const nora_scene *s, float u, float v) {
+    float theta = NORA_PI * nclampf(v, 0.0f, 1.0f);
+    float phi = 2.0f * NORA_PI * (u + s->env_rotation / 360.0f - 0.5f);
+    float st = sinf(theta);
+    return v3_make(st * sinf(phi), cosf(theta), st * cosf(phi));
+}
+
+/* bilinear map sample: u wraps around the seam, v clamps at the poles */
+static v3 env_map_sample(const nora_texture *t, float u, float v) {
+    float x, y, fx, fy;
+    int x0, y0, x1, y1;
+    const float *p = t->rgb;
+    v3 a, b, c, d;
+    u -= floorf(u);
+    v = nclampf(v, 0.0f, 1.0f);
+    x = u * (float)t->w - 0.5f;
+    y = v * (float)t->h - 0.5f;
+    x0 = (int)floorf(x); y0 = (int)floorf(y);
+    fx = x - (float)x0; fy = y - (float)y0;
+    x1 = x0 + 1; y1 = y0 + 1;
+    x0 = ((x0 % t->w) + t->w) % t->w; x1 = ((x1 % t->w) + t->w) % t->w;
+    y0 = y0 < 0 ? 0 : (y0 >= t->h ? t->h - 1 : y0);
+    y1 = y1 < 0 ? 0 : (y1 >= t->h ? t->h - 1 : y1);
+#define EPX(xx, yy) v3_make(p[((size_t)(yy) * t->w + (xx)) * 3], p[((size_t)(yy) * t->w + (xx)) * 3 + 1], \
+                            p[((size_t)(yy) * t->w + (xx)) * 3 + 2])
+    a = EPX(x0, y0); b = EPX(x1, y0); c = EPX(x0, y1); d = EPX(x1, y1);
+#undef EPX
+    return v3_lerp(v3_lerp(a, b, fx), v3_lerp(c, d, fx), fy);
+}
+
+v3 nora_scene_env_radiance(const nora_scene *s, v3 dir) {
+    v3 L = s ? s->env_color : v3_make(0, 0, 0);
+    if (env_map_valid(s)) {
+        float u, v, theta;
+        env_dir_to_uv(s, dir, &u, &v, &theta);
+        L = v3_add(L, v3_scale(env_map_sample(&s->texs[s->env_tex], u, v), s->env_intensity));
+    }
+    return L;
+}
+
+float nora_scene_env_pdf(const nora_scene *s, v3 dir) {
+    float u, v, theta, sin_theta;
+    int ix, iy;
+    if (!nora_scene_has_env(s)) return 0.0f;
+    if (!s->env_alias_y || !s->env_pdf || s->env_dw <= 0 || s->env_dh <= 0)
+        return 1.0f / (4.0f * NORA_PI);
+    env_dir_to_uv(s, dir, &u, &v, &theta);
+    ix = (int)(u * (float)s->env_dw);
+    iy = (int)(v * (float)s->env_dh);
+    if (ix < 0) ix = 0;
+    if (ix >= s->env_dw) ix = s->env_dw - 1;
+    if (iy < 0) iy = 0;
+    if (iy >= s->env_dh) iy = s->env_dh - 1;
+    sin_theta = sinf(theta);
+    if (sin_theta <= 0.0f) return 0.0f;
+    /* p(dir) = p(u,v) / (2 pi^2 sin theta), from d(omega) = 2 pi^2 sin(theta) du dv */
+    return s->env_pdf[(size_t)iy * s->env_dw + ix] * (0.5f * NORA_INV_PI * NORA_INV_PI) / sin_theta;
+}
+
+static int alias_sample(const nora_alias_entry *table, int n, float u, float *jitter) {
+    float scaled, frac;
+    int i;
+    const nora_alias_entry *e;
+    u = nclampf(u, 0.0f, 0.99999994f);
+    scaled = u * (float)n;
+    i = (int)scaled;
+    if (i >= n) i = n - 1;
+    frac = scaled - (float)i;
+    e = &table[i];
+    if (frac < e->prob) {
+        *jitter = e->prob > 0.0f ? frac / e->prob : 0.0f;
+        return i;
+    }
+    *jitter = e->prob < 1.0f ? (frac - e->prob) / (1.0f - e->prob) : 0.0f;
+    return e->alias;
+}
+
+int nora_scene_sample_env(const nora_scene *s, float u0, float u1, v3 *dir, float *pdf) {
+    if (!nora_scene_has_env(s) || !dir || !pdf) return 0;
+    if (s->env_alias_y && s->env_alias_x && s->env_pdf && s->env_dw > 0 && s->env_dh > 0) {
+        float jx, jy, u, v, sin_theta;
+        int iy = alias_sample(s->env_alias_y, s->env_dh, u0, &jy);
+        int ix = alias_sample(s->env_alias_x + (size_t)iy * s->env_dw, s->env_dw, u1, &jx);
+        u = ((float)ix + jx) / (float)s->env_dw;
+        v = ((float)iy + jy) / (float)s->env_dh;
+        *dir = env_uv_to_dir(s, u, v);
+        sin_theta = sinf(NORA_PI * v);
+        *pdf = sin_theta > 0.0f
+                   ? s->env_pdf[(size_t)iy * s->env_dw + ix] * (0.5f * NORA_INV_PI * NORA_INV_PI) / sin_theta
+                   : 0.0f;
+        return 1;
+    }
+    {
+        float z = 1.0f - 2.0f * nclampf(u0, 0.0f, 1.0f);
+        float r = nsafe_sqrt(1.0f - z * z), phi = 2.0f * NORA_PI * u1;
+        *dir = v3_make(r * sinf(phi), z, r * cosf(phi));
+        *pdf = 1.0f / (4.0f * NORA_PI);
+        return 1;
+    }
+}
+
+/* Vose's alias method. probs (when given) receives the normalised weights. */
+static int build_alias(const double *weights, int n, nora_alias_entry *out, double *probs) {
+    double total = 0.0, *scaled;
+    int *small, *large, nsmall = 0, nlarge = 0, i;
+    for (i = 0; i < n; i++) total += weights[i] > 0.0 ? weights[i] : 0.0;
+    if (total <= 0.0 || n <= 0) return -1;
+    scaled = (double *)malloc(sizeof(double) * (size_t)n);
+    small = (int *)malloc(sizeof(int) * (size_t)n);
+    large = (int *)malloc(sizeof(int) * (size_t)n);
+    if (!scaled || !small || !large) { free(scaled); free(small); free(large); return -1; }
+    for (i = 0; i < n; i++) {
+        double w = weights[i] > 0.0 ? weights[i] : 0.0;
+        if (probs) probs[i] = w / total;
+        scaled[i] = w * (double)n / total;
+        out[i].prob = 1.0f;
+        out[i].alias = i;
+        if (scaled[i] < 1.0) small[nsmall++] = i;
+        else large[nlarge++] = i;
+    }
+    while (nsmall > 0 && nlarge > 0) {
+        int l = small[--nsmall], g = large[--nlarge];
+        out[l].prob = (float)nclampf((float)scaled[l], 0.0f, 1.0f);
+        out[l].alias = g;
+        scaled[g] -= 1.0 - scaled[l];
+        if (scaled[g] < 1.0) small[nsmall++] = g;
+        else large[nlarge++] = g;
+    }
+    free(scaled); free(small); free(large);
+    return 0;
+}
+
+/* Builds the environment importance distribution and env_power. The weight of
+ * a distribution texel approximates the integral of luminance * sin(theta)
+ * over its uv footprint (source texels are box-averaged into it, so a small
+ * bright sun in a large map is not lost when the distribution is capped). */
+static int build_env_distribution(nora_scene *s) {
+    const nora_texture *t;
+    double *weights, *row_weights, *row_probs, *col_probs, total = 0.0, const_lum;
+    int dw, dh, x, y;
+    s->env_power = 4.0f * NORA_PI * fmaxf(nlum(s->env_color), 0.0f);
+    if (!env_map_valid(s)) return 0;
+    t = &s->texs[s->env_tex];
+    dw = t->w < NORA_ENV_DIST_MAX_W ? t->w : NORA_ENV_DIST_MAX_W;
+    dh = t->h < NORA_ENV_DIST_MAX_H ? t->h : NORA_ENV_DIST_MAX_H;
+    weights = (double *)calloc((size_t)dw * dh, sizeof(double));
+    row_weights = (double *)calloc((size_t)dh, sizeof(double));
+    row_probs = (double *)malloc(sizeof(double) * (size_t)dh);
+    col_probs = (double *)malloc(sizeof(double) * (size_t)dw);
+    s->env_alias_y = (nora_alias_entry *)malloc(sizeof(nora_alias_entry) * (size_t)dh);
+    s->env_alias_x = (nora_alias_entry *)malloc(sizeof(nora_alias_entry) * (size_t)dw * dh);
+    s->env_pdf = (float *)malloc(sizeof(float) * (size_t)dw * dh);
+    if (!weights || !row_weights || !row_probs || !col_probs || !s->env_alias_y || !s->env_alias_x || !s->env_pdf) {
+        free(weights); free(row_weights); free(row_probs); free(col_probs);
+        return -1;
+    }
+    for (y = 0; y < t->h; y++) {
+        float sin_theta = sinf(NORA_PI * ((float)y + 0.5f) / (float)t->h);
+        int dy = y * dh / t->h;
+        for (x = 0; x < t->w; x++) {
+            const float *p = t->rgb + ((size_t)y * t->w + x) * 3;
+            double lum = nlum(v3_make(p[0], p[1], p[2]));
+            int dx = x * dw / t->w;
+            if (lum > 0.0)
+                weights[(size_t)dy * dw + dx] += (double)s->env_intensity * lum * sin_theta / ((double)t->w * t->h);
+        }
+    }
+    const_lum = nlum(s->env_color);
+    if (const_lum > 0.0) {
+        for (y = 0; y < dh; y++) {
+            double add = const_lum * sin(NORA_PI * ((double)y + 0.5) / dh) / ((double)dw * dh);
+            for (x = 0; x < dw; x++) weights[(size_t)y * dw + x] += add;
+        }
+    }
+    for (y = 0; y < dh; y++) {
+        for (x = 0; x < dw; x++) row_weights[y] += weights[(size_t)y * dw + x];
+        total += row_weights[y];
+    }
+    s->env_power = (float)(total * 2.0 * NORA_PI * NORA_PI);
+    if (total <= 0.0) {
+        free(weights); free(row_weights); free(row_probs); free(col_probs);
+        free(s->env_alias_y); s->env_alias_y = NULL;
+        free(s->env_alias_x); s->env_alias_x = NULL;
+        free(s->env_pdf); s->env_pdf = NULL;
+        return 0;
+    }
+    if (build_alias(row_weights, dh, s->env_alias_y, row_probs) != 0) {
+        free(weights); free(row_weights); free(row_probs); free(col_probs);
+        return -1;
+    }
+    for (y = 0; y < dh; y++) {
+        if (row_weights[y] > 0.0) {
+            if (build_alias(weights + (size_t)y * dw, dw, s->env_alias_x + (size_t)y * dw, col_probs) != 0) {
+                free(weights); free(row_weights); free(row_probs); free(col_probs);
+                return -1;
+            }
+        } else {
+            for (x = 0; x < dw; x++) {
+                s->env_alias_x[(size_t)y * dw + x].prob = 1.0f;
+                s->env_alias_x[(size_t)y * dw + x].alias = x;
+                col_probs[x] = 0.0;
+            }
+        }
+        for (x = 0; x < dw; x++)
+            s->env_pdf[(size_t)y * dw + x] = (float)(row_probs[y] * col_probs[x] * dw * dh);
+    }
+    s->env_dw = dw;
+    s->env_dh = dh;
+    free(weights); free(row_weights); free(row_probs); free(col_probs);
+    return 0;
 }
 
 static int g_real_osl = 0;
@@ -424,8 +688,9 @@ static int build_lights(nora_scene *s) {
             total += w[n - 1];
         }
     }
+    if (build_env_distribution(s) != 0) { free(w); return -1; }
     s->env_prob = 0.0f;
-    if (v3_maxc(s->env_color) > 0.0f) s->env_prob = n > 0 ? 0.25f : 1.0f;
+    if (s->env_power > 0.0f) s->env_prob = n > 0 ? 0.25f : 1.0f;
     s->light_cdf[0] = 0.0f;
     for (i = 0; i < n; i++) s->light_cdf[i + 1] = s->light_cdf[i] + (float)(w[i] / (total > 0 ? total : 1.0));
     if (n > 0) s->light_cdf[n] = 1.0f;
@@ -902,5 +1167,10 @@ uint64_t nora_scene_hash(nora_scene *s) {
     fnv_v3(&f, s->cam.pos); fnv_v3(&f, s->cam.target); fnv_v3(&f, s->cam.up);
     fnv_f(&f, s->cam.vfov_deg); fnv_f(&f, s->cam.aperture); fnv_f(&f, s->cam.focus_dist);
     fnv_v3(&f, s->env_color);
+    if (s->env_tex >= 0) {   /* only then, so hashes of map-free scenes are unchanged */
+        fnv_i(&f, s->env_tex);
+        fnv_f(&f, s->env_intensity);
+        fnv_f(&f, s->env_rotation);
+    }
     return f.h;
 }

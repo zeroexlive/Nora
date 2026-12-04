@@ -13,6 +13,7 @@ void test_bsdf(void);
 void test_bvh(void);
 void test_obj(void);
 void test_render(void);
+void test_env(void);
 void test_osl(void);
 void test_graph(void);
 void test_scenefile(void);

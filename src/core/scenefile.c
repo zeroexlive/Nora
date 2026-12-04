@@ -122,6 +122,15 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
     jb_puts(&b, ", \"aperture\": "); wf(&b, s->cam.aperture);
     jb_puts(&b, ", \"focus_distance\": "); wf(&b, s->cam.focus_dist);
     jb_puts(&b, " },\n  \"environment\": "); wv3(&b, s->env_color);
+    if (s->env_tex >= 0 && s->env_tex < s->ntexs) {
+        char full[1024];
+        nora_path_join(s->base_dir, s->texs[s->env_tex].path, full, sizeof full);
+        jb_puts(&b, ",\n  \"environment_map\": { \"path\": ");
+        wpath(&b, full, absdir);
+        jb_puts(&b, ", \"intensity\": "); wf(&b, s->env_intensity);
+        jb_puts(&b, ", \"rotation\": "); wf(&b, s->env_rotation);
+        jb_puts(&b, " }");
+    }
     if (st) {
         jb_printf(&b, ",\n  \"render\": { \"width\": %d, \"height\": %d, \"mode\": \"%s\", \"integrator\": \"%s\", \"spp\": %d,\n",
                   st->width, st->height, nora_mode_name(st->mode), nora_integrator_name(st->integrator), st->spp);
@@ -333,6 +342,25 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         nora_scene_frame_camera(s);
     }
     s->env_color = rv3(js_get(root, "environment"), v3_make(0, 0, 0));
+    {
+        const js_value *em = js_get(root, "environment_map");
+        const char *path = NULL;
+        float intensity = 1.0f, rotation = 0.0f;
+        if (em && em->kind == JS_OBJ) {
+            path = js_str(js_get(em, "path"), NULL);
+            intensity = rf(em, "intensity", 1.0f);
+            rotation = rf(em, "rotation", 0.0f);
+        } else if (em) {
+            path = js_str(em, NULL);   /* plain string form, for hand-written scenes */
+        }
+        if (path) {
+            char joined[1024], abs[1024];
+            nora_path_join(absdir, path, joined, sizeof joined);
+            nora_path_abs(joined, abs, sizeof abs);
+            if (nora_scene_set_env_map(s, abs, intensity, rotation) != 0)
+                nora_logf("warning: cannot load environment map %s", abs);
+        }
+    }
     rnd = js_get(root, "render");
     if (st) {
         nora_settings_default(st);
@@ -415,6 +443,12 @@ int nora_scene_dependencies(const nora_scene *s, char (*out)[1024], int cap) {
     for (i = 0; i < s->nshaders; i++) {
         n = add_unique(out, n, cap, s->shaders[i].file);
         n = add_unique(out, n, cap, s->shaders[i].graph_file);
+    }
+    if (s->env_tex >= 0 && s->env_tex < s->ntexs) {
+        char full[1024], abs[1024];
+        nora_path_join(s->base_dir, s->texs[s->env_tex].path, full, sizeof full);
+        nora_path_abs(full, abs, sizeof abs);
+        n = add_unique(out, n, cap, abs);
     }
     free(used);
     return n;

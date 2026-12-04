@@ -46,6 +46,10 @@ static void usage(void) {
         "  --fov DEG             override the vertical field of view\n"
         "  --aperture R --focus D  thin lens: lens radius and focus distance (scene units)\n"
         "  --env R,G,B           constant environment light\n"
+        "  --env-map FILE        equirectangular environment map (HDR/PNG/JPEG), importance sampled;\n"
+        "                        replaces the constant environment unless --env is also given\n"
+        "  --env-intensity F     environment map multiplier (default 1)\n"
+        "  --env-rotation DEG    environment map yaw around +Y (default 0)\n"
         "  --real-osl            compile and run shaders with liboslcomp/liboslexec (NORA_WITH_OSL builds)\n"
         "  --checkpoint FILE     save a .nrck checkpoint at the end, on Ctrl+C (SIGINT) and every\n"
         "                        --checkpoint-interval seconds\n"
@@ -101,13 +105,15 @@ int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
     int have_plarge = 0, have_boot = 0, have_chains = 0, have_seed = 0, no_render = 0, interrupted = 0;
-    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL;
+    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *env_map = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
     uint64_t hash;
     const char *scene_arg = "cornell", *outputs[8], *shader = NULL, *graph = NULL, *material = NULL;
     int nout = 0, i, quiet = 0, dump_osl = 0;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
+    float env_intensity = 1.0f, env_rotation = 0.0f;
+    int have_env_intensity = 0, have_env_rotation = 0;
     nora_tonemap tm = NORA_TONEMAP_CLAMP;
     int have_env = 0;
     v3 env = { 0, 0, 0 };
@@ -162,6 +168,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
+        else if (!strcmp(a, "--env-map")) env_map = NEXT();
+        else if (!strcmp(a, "--env-intensity")) { env_intensity = (float)atof(NEXT()); have_env_intensity = 1; }
+        else if (!strcmp(a, "--env-rotation")) { env_rotation = (float)atof(NEXT()); have_env_rotation = 1; }
         else if (!strcmp(a, "--quiet") || !strcmp(a, "-q")) quiet = 1;
         else if (!strcmp(a, "--real-osl")) {
             if (!nora_use_real_osl(1)) fprintf(stderr, "nora-cli: --real-osl: the real OpenShadingLanguage is not available in this build (configure with -DNORA_WITH_OSL=ON and OSL installed); using the built-in compiler\n");
@@ -224,6 +233,16 @@ int main(int argc, char **argv) {
     if (aperture >= 0.0f) s->cam.aperture = aperture;
     if (focus > 0.0f) s->cam.focus_dist = focus;
     if (have_env) s->env_color = env;
+    if (env_map) {
+        if (nora_scene_set_env_map(s, env_map, env_intensity, env_rotation) != 0) {
+            fprintf(stderr, "nora-cli: cannot load environment map %s\n", env_map);
+            return 1;
+        }
+        if (!have_env) s->env_color = v3_make(0, 0, 0);   /* the map replaces the constant environment */
+    } else {
+        if (have_env_intensity) s->env_intensity = env_intensity > 0.0f ? env_intensity : 0.0f;
+        if (have_env_rotation) s->env_rotation = env_rotation;
+    }
     if (save_scene) {
         char err[512];
         if (nora_scenefile_save(s, &st, save_scene, err, sizeof err) != 0) { fprintf(stderr, "nora-cli: %s\n", err); return 1; }

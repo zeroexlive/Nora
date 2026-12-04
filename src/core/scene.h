@@ -92,6 +92,13 @@ typedef struct nora_source {
     int ndeps;
 } nora_source;
 
+/* One entry of a discrete alias table (Vose's method): sampling picks a
+ * column uniformly, keeps it with probability prob, else takes alias. */
+typedef struct nora_alias_entry {
+    float prob;
+    int alias;
+} nora_alias_entry;
+
 typedef struct nora_bvh_node {
     float bmin[3], bmax[3];
     int left_or_first;         /* inner: index of left child (right = left + 1); leaf: first prim */
@@ -116,6 +123,9 @@ typedef struct nora_scene {
     char file_path[1024];                /* the .nora file this scene was loaded from or saved to */
     nora_camera cam;
     v3 env_color;                        /* constant environment radiance (0 = none) */
+    int env_tex;                         /* equirectangular environment map texture index, or -1 */
+    float env_intensity;                 /* environment map multiplier (default 1) */
+    float env_rotation;                  /* environment map yaw around +Y, degrees */
     char name[128];
     char base_dir[512];                  /* for relative texture paths */
 
@@ -128,6 +138,16 @@ typedef struct nora_scene {
     float *light_cdf;                    /* nlights + 1 */
     float *tri_light_prob;               /* per triangle selection probability (0 if not a light) */
     float env_prob;                      /* probability of picking the environment in NEE */
+    /* environment map importance distribution (built by nora_scene_build):
+     * a luminance x sin(theta) weight map over env_dw x env_dh texels, sampled
+     * with a marginal (row) alias table and one conditional (column) alias
+     * table per row, as in LuisaRender's spherical environment. env_pdf holds
+     * the uv-space pdf of each distribution texel. */
+    int env_dw, env_dh;
+    nora_alias_entry *env_alias_y;       /* env_dh entries */
+    nora_alias_entry *env_alias_x;       /* env_dw * env_dh entries, row-major */
+    float *env_pdf;                      /* env_dw * env_dh uv-space pdfs */
+    float env_power;                     /* integral of environment luminance over the sphere */
     int built;
 } nora_scene;
 
@@ -196,6 +216,23 @@ int nora_occluded(const nora_scene *s, const ray3 *r);
 
 /* Texture sampling (bilinear, wrapping). t = 0 is the top row. */
 v3 nora_texture_sample(const nora_texture *t, float s, float tt);
+
+/* Environment light: a constant colour (env_color) plus an optional
+ * equirectangular map (env_tex). The map's top row is +Y, its centre column
+ * faces +Z and u increases toward +X; env_rotation yaws it around +Y.
+ * Radiance is env_color + env_intensity * map(direction). The map is
+ * importance sampled in next event estimation from a luminance x sin(theta)
+ * alias distribution built by nora_scene_build, with the matching directional
+ * pdf for MIS. Load a map (HDR/PNG/JPEG, relative to base_dir like textures)
+ * with nora_scene_set_env_map; it returns 0 on success. */
+int nora_scene_set_env_map(nora_scene *s, const char *path, float intensity, float rotation_deg);
+int nora_scene_has_env(const nora_scene *s);
+v3 nora_scene_env_radiance(const nora_scene *s, v3 dir);
+float nora_scene_env_pdf(const nora_scene *s, v3 dir);   /* directional pdf, without env_prob */
+/* Samples an environment direction from u0, u1 in [0,1); writes the direction
+ * and its directional pdf (without env_prob). Returns 0 when there is no
+ * environment light. Needs a built scene for map importance sampling. */
+int nora_scene_sample_env(const nora_scene *s, float u0, float u1, v3 *dir, float *pdf);
 
 /* Built-in scenes. variant: 0 = classic boxes, 1 = boxes + dispersive glass sphere. */
 nora_scene *nora_scene_cornell(int variant);

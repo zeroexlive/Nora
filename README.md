@@ -5,7 +5,8 @@ primary sample space MLT) on top of a unidirectional path tracer with next event
 either RGB or spectral mode. It has an interactive GUI built on [CUI](https://github.com/yappologistic/CUI),
 a node-based shader editor that generates Open Shading Language, its own OSL-subset compiler and VM,
 OBJ/MTL import and export, a scene editor (rasterized Edit mode with gizmos, undo/redo, hot reload),
-JSON scene files (`.nora`), pausable renders with checkpoints (`.nrck`), and a headless CLI.
+importance-sampled equirectangular environment maps, JSON scene files (`.nora`), pausable renders with
+checkpoints (`.nrck`), and a headless CLI.
 
 | RGB, PSSMLT | Spectral, PSSMLT (dispersive glass) |
 |---|---|
@@ -84,12 +85,18 @@ file carries the render settings).
   same bytes.
 - Import an OBJ (with its MTL) into an open scene as new objects; export the scene as OBJ/MTL with the
   transforms baked in.
+- Environment light: a constant colour and/or an equirectangular map (HDR, PNG or JPEG) with an intensity
+  multiplier and a yaw rotation. The map is importance sampled in next event estimation from a
+  luminance x sin(theta) weight map (capped at 1024 x 512, source texels box-averaged into it) with
+  marginal/conditional alias tables and the matching directional pdf for MIS, following the spherical
+  environment in [LuisaRender](https://github.com/LuisaGroup/LuisaRender); see [docs/LUISA.md](docs/LUISA.md).
+  The top row is +Y, the centre column faces +Z and u increases toward +X.
 
 **Workflow**
 - Edit mode in the GUI: a software-rasterized solid / wireframe preview, click picking, move / rotate / scale
   gizmos, numeric transforms, undo / redo, duplicate and delete. The path tracer does not run in this mode.
-- Hot reload: the `.nora` file and every OBJ, MTL, `.osl` and shader graph file it uses are polled every
-  0.5 s; a change reloads the scene, keeping the selection and the camera.
+- Hot reload: the `.nora` file and every OBJ, MTL, `.osl`, shader graph and environment map file it uses are
+  polled every 0.5 s; a change reloads the scene, keeping the selection and the camera.
 - Pause and resume renders without losing anything; save and resume [checkpoints](#checkpoint-format-nrck),
   also across processes from the CLI (`--checkpoint`, `--resume`, Ctrl+C safe).
 
@@ -134,11 +141,14 @@ nora-cli cornell-glass --mode spectral --time 120 --width 800 --height 800 -o gl
 nora-cli scenes/shaderball.obj --shader examples/shaders/marble.osl --material Ball -o ball.png
 nora-cli cornell --graph examples/graphs/copper.json --material White -o copper.png
 nora-cli --graph examples/graphs/noisy_plastic.json --dump-osl
+nora-cli scene.obj --env-map sky.hdr --env-intensity 2 --env-rotation 30 -o out.png
 ```
 
 `--spp` means samples per pixel for the path tracer and mutations per pixel for MLT. Run `nora-cli --help`
 for the full list: threads, size, max depth, large step probability, bootstrap and chain counts, seed,
-exposure, tone mapping, field of view, aperture and focus, a constant environment light, and `--real-osl`.
+exposure, tone mapping, field of view, aperture and focus, a constant environment light (`--env`) or an
+importance-sampled environment map (`--env-map`, `--env-intensity`, `--env-rotation`; the map replaces the
+constant unless `--env` is also given), and `--real-osl`.
 
 OBJ files without emitters get a white constant environment light. The camera frames the scene bounds.
 
@@ -218,6 +228,7 @@ The panels are:
   - Large step (mutation) probability, mutations or samples per pixel, time limit, threads, depth and
     resolution. Raising the samples of a paused or finished render and pressing Resume continues it.
   - Exposure and tone mapping.
+  - *Environment*: load an equirectangular environment map by path, then adjust its intensity and rotation.
   - *Files*: the hot reload switch (on by default) and the paths used without a file dialog.
 - **Log**: renderer, compiler, edit and reload messages.
 
@@ -346,6 +357,7 @@ graphs, imported and transformed objects).
   "camera": { "position": [278, 273, -800], "target": [278, 273, 0], "up": [0, 1, 0],
     "fov": 39.3077, "aperture": 0, "focus_distance": 0 },
   "environment": [0, 0, 0],
+  "environment_map": { "path": "sky.hdr", "intensity": 1, "rotation": 0 },
   "render": { "width": 512, "height": 512, "mode": "rgb", "integrator": "mlt", "spp": 128,
     "max_depth": 10, "large_step_probability": 0.3, "bootstrap": 100000, "chains": 64, "seed": 1, "time_limit": 0 }
 }
@@ -362,7 +374,8 @@ graphs, imported and transformed objects).
 | `materials[]` | Matched to the sources' materials by name; the file wins. `type`: `diffuse`, `conductor`, `dielectric`, `plastic`. Optional `color_texture` |
 | `shader` | Optional. One of `osl_file` (an `.osl` file), `osl` (inline source), `graph_file` (a shader graph `.json`) or `graph` (the shader graph JSON inline) |
 | `camera` | Pinhole or thin lens; `fov` is vertical, in degrees |
-| `environment` | Constant environment radiance |
+| `environment` | Constant environment radiance, added to the map when both are present |
+| `environment_map` | Optional equirectangular map: `path` (relative to the `.nora` file), `intensity` multiplier and `rotation` yaw in degrees around +Y. A plain string path is also accepted when reading |
 | `render` | Optional render settings (see `nora-cli --help`) |
 
 Objects deleted in the editor are not written. A source is written once even when it was imported twice.
@@ -436,7 +449,10 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
 - `render`:
   - MLT agrees with the path tracer within 8%, and spectral with RGB within 5%.
   - Determinism, the async API, EXR/PFM/PNG writing.
-- `scenefile`: save / load / save gives identical text for the Cornell boxes, an OBJ with MTL, a texture and
+- `env`: environment map radiance, rotation, sampling and pdf (integrates to one over the sphere, samples
+  land in the bright texel of a one-texel map); a uniform map renders like the same constant environment
+  in PT and MLT.
+- `scenefile`: save / load / save gives identical text for the Cornell boxes, an environment map, an OBJ with MTL, a texture and
   OSL files, inline OSL, an inline shader graph, imported and transformed objects; the same scene hash after
   a round trip; error handling; scene dependencies; OBJ export with baked transforms reloads with the same
   bounds and lights.
@@ -457,7 +473,7 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
   compare with a direct render; a checkpoint of another scene is refused; periodic checkpoints; PT.
 - `cli_scene_file`: a saved `.nora` renders like the built-in scene, moving an object in the file changes the
   image, OBJ export.
-- Five CLI smoke renders, among them an OBJ with an OSL shader and a shader graph.
+- Six CLI smoke renders, among them an OBJ with an OSL shader, a shader graph and an environment map.
 
 ## Roadmap
 
@@ -465,7 +481,9 @@ A link goes from `[node, output slot]` to `[node, input slot]`.
   sample space sampler, the bootstrap and the splatting would carry over; BDPT itself (light subpaths,
   connection MIS) and per-strategy stream splitting are the missing parts.
 - Mouse wheel zoom once CUI exposes scroll input to canvases.
-- Environment maps with importance sampling; more light types.
+- More light types (directional, point/spot), and power-based selection between mesh lights and the
+  environment instead of the current fixed probability. Further Luisa-inspired slices are tracked in
+  [docs/LUISA.md](docs/LUISA.md).
 - OSL: arrays, matrices, `getattribute`, derivatives.
 - Texture filtering (MIP maps), normal maps.
 - Selecting several objects at once; parenting.

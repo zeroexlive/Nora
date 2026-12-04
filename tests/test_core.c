@@ -369,3 +369,157 @@ void test_render(void) {
     nora_scene_destroy(s);
     free(a); free(b); free(c); free(d);
 }
+
+/* ---------------------------------------------------------- environment map */
+
+static int add_test_texture(nora_scene *s, int w, int h, const float *rgb) {
+    int idx = s->ntexs;
+    s->texs = (nora_texture *)realloc(s->texs, sizeof(nora_texture) * (size_t)(idx + 1));
+    memset(&s->texs[idx], 0, sizeof(nora_texture));
+    strcpy(s->texs[idx].path, "test-env");
+    s->texs[idx].w = w;
+    s->texs[idx].h = h;
+    s->texs[idx].rgb = (float *)malloc(sizeof(float) * 3 * (size_t)w * h);
+    memcpy(s->texs[idx].rgb, rgb, sizeof(float) * 3 * (size_t)w * h);
+    s->ntexs = idx + 1;
+    s->cap_texs = idx + 1;
+    return idx;
+}
+
+static nora_scene *plane_scene(void) {
+    static const float q[4][3] = { { -10, -10, 0 }, { 10, -10, 0 }, { 10, 10, 0 }, { -10, 10, 0 } };
+    nora_scene *s = nora_scene_create();
+    nora_material m;
+    nora_tri t;
+    int mat, mesh, i;
+    nora_material_default(&m, "White");
+    m.color = v3_make(0.8f, 0.8f, 0.8f);
+    mat = nora_scene_add_material(s, &m);
+    mesh = nora_scene_add_mesh(s, "Plane", 0, 2);
+    for (i = 0; i < 4; i++) nora_scene_add_pos(s, v3_make(q[i][0], q[i][1], q[i][2]));
+    memset(&t, 0, sizeof t);
+    t.mat = mat; t.mesh = mesh;
+    t.n[0] = t.n[1] = t.n[2] = -1;
+    t.t[0] = t.t[1] = t.t[2] = -1;
+    t.v[0] = 0; t.v[1] = 1; t.v[2] = 2;
+    nora_scene_add_tri(s, &t);
+    t.v[0] = 0; t.v[1] = 2; t.v[2] = 3;
+    nora_scene_add_tri(s, &t);
+    s->cam.pos = v3_make(0, 0, 5);
+    s->cam.target = v3_make(0, 0, 0);
+    s->cam.up = v3_make(0, 1, 0);
+    s->cam.vfov_deg = 40.0f;
+    nora_scene_own_vertices(s);
+    return s;
+}
+
+void test_env(void) {
+    /* one bright texel in a 4x2 map: centre u=0.625, v=0.25 */
+    float map[4 * 2 * 3] = { 0 };
+    nora_scene *s;
+    v3 bright_dir = v3_norm(v3_make(0.5f, 0.70710678f, 0.5f));
+    map[(0 * 4 + 2) * 3] = 8.0f; map[(0 * 4 + 2) * 3 + 1] = 4.0f; map[(0 * 4 + 2) * 3 + 2] = 2.0f;
+    s = nora_scene_cornell(0);
+    s->env_tex = add_test_texture(s, 4, 2, map);
+    s->env_intensity = 2.0f;
+    CHECK(nora_scene_build(s) == 0);
+    CHECK(s->env_dw == 4 && s->env_dh == 2);
+    CHECK(s->env_prob == 0.25f);   /* mesh lights exist too */
+    CHECK(s->env_power > 0.0f);
+    /* radiance: bright at the texel centre (x intensity), black opposite */
+    CHECK_NEAR(nora_scene_env_radiance(s, bright_dir).x, 16.0, 0.1);
+    CHECK_NEAR(nora_scene_env_radiance(s, v3_neg(bright_dir)).x, 0.0, 1e-6);
+    /* pdf: positive toward the bright texel, zero toward black texels,
+     * and it integrates to one over the sphere */
+    CHECK(nora_scene_env_pdf(s, bright_dir) > 0.0f);
+    CHECK(nora_scene_env_pdf(s, v3_neg(bright_dir)) == 0.0f);
+    {
+        double integral = 0.0;
+        int ix, iy, NX = 256, NY = 128;
+        for (iy = 0; iy < NY; iy++) {
+            float v = ((float)iy + 0.5f) / NY, theta = NORA_PI * v;
+            for (ix = 0; ix < NX; ix++) {
+                float u = ((float)ix + 0.5f) / NX, phi = 2.0f * NORA_PI * (u - 0.5f);
+                v3 dir = v3_make(sinf(theta) * sinf(phi), cosf(theta), sinf(theta) * cosf(phi));
+                integral += nora_scene_env_pdf(s, dir) * 2.0 * NORA_PI * NORA_PI * sin(theta) / (NX * NY);
+            }
+        }
+        printf("  env pdf integral %.4f\n", integral);
+        CHECK_NEAR(integral, 1.0, 0.02);
+    }
+    /* sampling: every sample lands in the one bright texel, with a pdf
+     * matching nora_scene_env_pdf for the sampled direction */
+    {
+        pcg32 rng;
+        int i, bad = 0;
+        pcg32_seed(&rng, 12345, 7);
+        for (i = 0; i < 20000; i++) {
+            v3 dir;
+            float pdf;
+            if (!nora_scene_sample_env(s, pcg32_float(&rng), pcg32_float(&rng), &dir, &pdf)) { bad++; continue; }
+            if (!(dir.x > 0.0f && dir.y > 0.0f && dir.z > 0.0f)) bad++;
+            /* 2%: near the pole the pdf recovered from the direction loses
+             * float precision through acos, the sampled pdf does not */
+            if (!(pdf > 0.0f) || fabsf(pdf - nora_scene_env_pdf(s, dir)) > 0.02f * pdf) bad++;
+        }
+        CHECK(bad == 0);
+    }
+    /* rotation yaws the bright texel from phi=45 to phi=135 degrees */
+    s->env_rotation = 90.0f;
+    CHECK_NEAR(nora_scene_env_radiance(s, v3_norm(v3_make(0.5f, 0.70710678f, -0.5f))).x, 16.0, 0.1);
+    CHECK(nora_scene_env_radiance(s, bright_dir).x < 1.0f);
+    s->env_rotation = 0.0f;
+    nora_scene_destroy(s);
+
+    /* constant environment: uniform sampling, exact power */
+    s = plane_scene();
+    s->env_color = v3_make(0.2f, 0.3f, 0.4f);
+    CHECK(nora_scene_build(s) == 0);
+    CHECK(s->env_prob == 1.0f);
+    CHECK_NEAR(s->env_power, 4.0 * NORA_PI * nlum(s->env_color), 1e-4);
+    {
+        v3 dir;
+        float pdf;
+        CHECK(nora_scene_sample_env(s, 0.25f, 0.75f, &dir, &pdf) == 1);
+        CHECK_NEAR(pdf, 1.0 / (4.0 * NORA_PI), 1e-6);
+        CHECK_NEAR(nora_scene_env_pdf(s, dir), pdf, 1e-6);
+        CHECK_NEAR(nora_scene_env_radiance(s, dir).y, 0.3, 1e-6);
+    }
+    nora_scene_destroy(s);
+
+    /* a uniform map renders like the same constant environment, in PT and MLT */
+    {
+        float uni[8 * 4 * 3];
+        float *a = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+        float *b = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+        float *c = (float *)malloc(sizeof(float) * 3 * 32 * 32);
+        nora_settings st;
+        double la, lb, lc;
+        int i;
+        for (i = 0; i < 8 * 4 * 3; i++) uni[i] = 1.0f;
+        nora_settings_default(&st);
+        st.width = 32; st.height = 32; st.threads = 2; st.spp = 128;
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB;
+        s = plane_scene();
+        s->env_tex = add_test_texture(s, 8, 4, uni);
+        CHECK(nora_scene_build(s) == 0);
+        CHECK(s->env_prob == 1.0f);
+        CHECK(nora_render_blocking(s, &st, a, NULL) == 0);
+        st.integrator = NORA_INT_MLT; st.spp = 128; st.bootstrap = 20000;
+        CHECK(nora_render_blocking(s, &st, c, NULL) == 0);
+        nora_scene_destroy(s);
+        s = plane_scene();
+        s->env_color = v3_make(1, 1, 1);
+        CHECK(nora_scene_build(s) == 0);
+        st.integrator = NORA_INT_PT; st.spp = 128;
+        CHECK(nora_render_blocking(s, &st, b, NULL) == 0);
+        nora_scene_destroy(s);
+        la = mean_lum(a, 32 * 32); lb = mean_lum(b, 32 * 32); lc = mean_lum(c, 32 * 32);
+        printf("  env-lit plane mean luminance: map pt %.4f, constant pt %.4f, map mlt %.4f\n", la, lb, lc);
+        CHECK(la > 0.65 && la < 0.95);          /* albedo 0.8 under a unit environment */
+        CHECK(fabs(la - lb) / lb < 0.03);
+        CHECK(fabs(lc - la) / la < 0.08);
+        CHECK(!has_nan(a, 32 * 32) && !has_nan(c, 32 * 32));
+        free(a); free(b); free(c);
+    }
+}
