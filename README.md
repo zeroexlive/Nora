@@ -54,7 +54,7 @@ file carries the render settings).
   connections through chains of up to six smooth specular interfaces (e.g. stacked glass spheres, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
-- SoA triangle acceleration layout for BVH traversal.
+- SoA triangle acceleration layout for BVH traversal; wavefront PT (paths batched bounce by bounce: intersect stage, then shade stage).
 - Path guiding with an SD-tree (adaptive spatial tree + directional quadtrees, shifted-cosine product distribution).
 - Heterogeneous media via delta tracking (`--medium-hetero SCALE`, value-noise density).
 - Gradient-domain screened-Poisson reconstruction (`--gradient LAMBDA`).
