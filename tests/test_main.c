@@ -10,7 +10,7 @@ static const suite suites[] = {
     { "spectrum", test_spectrum }, { "bsdf", test_bsdf }, { "bvh", test_bvh }, { "obj", test_obj },
     { "osl", test_osl }, { "graph", test_graph }, { "render", test_render }, { "env", test_env },
     { "scenefile", test_scenefile }, { "edit", test_edit }, { "watch", test_watch }, { "raster", test_raster },
-    { "checkpoint", test_checkpoint },
+    { "checkpoint", test_checkpoint }, { "hardening", test_hardening },
 };
 
 int main(int argc, char **argv) {

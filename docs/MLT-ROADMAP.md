@@ -281,6 +281,13 @@ CI, example scenes for each phase's feature, and documentation of every
 biased preview option. Versioned scene/checkpoint format changes with
 migration, as in Phase 1.
 
+Implemented slice: `hardening` test suite with fixed-seed Cornell PT+Sobol
+reference-mean regression bounds (+-10% around 0.1373) and deterministic
+parser fuzz-smoke (2000 mutated scene files, 500 mutated OBJs, clean errors
+only); CLI smoke tests for Sobol/adaptive and sky examples. Remaining:
+coverage-guided fuzzing, sanitizer CI job (workflow file cannot be pushed
+through the current GitHub integration), per-feature example scene files.
+
 ## References
 
 - Veach & Guibas, *Metropolis Light Transport*, SIGGRAPH 1997.
