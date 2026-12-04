@@ -293,6 +293,10 @@ int main(int argc, char **argv) {
 #endif
     g = nora_gui_create("cornell-glass", NULL);
     if (!g) { printf("FAIL: gui create\n"); return 1; }
+    if (nora_gui_view_mode(g) != 0 || nora_gui_is_rendering(g)) {
+        printf("FAIL: default viewport is not the solid editor\n"); fails++;
+    }
+    nora_gui_command(g, "view render");
     nora_gui_command(g, "size 160 160");
     nora_gui_command(g, "spp 16");
     frames(g, 20, 10);

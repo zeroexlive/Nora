@@ -1198,12 +1198,12 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->height = 512;
     g->auto_mlt = true;
     g->exposure = 0.0f;
-    g->view_mode = VIEW_RENDER;
+    g->view_mode = VIEW_EDIT;   /* solid editor by default; realtime/render is opt-in */
     g->gizmo_mode = GIZMO_MOVE;
     g->giz_drag = -1;
     g->giz_hover = -1;
     g->hot_reload = true;
-    g->fx_shadow = g->fx_ao = g->fx_ssr = g->fx_bloom = g->fx_taa = true;
+    g->fx_shadow = g->fx_ao = g->fx_ssr = g->fx_bloom = g->fx_taa = false;   /* solid shading by default */
     g->add_type = ng_type_by_id("diffuse");
     nora_history_init(&g->hist);
     nora_watch_init(&g->watch, 0.5);
@@ -1219,8 +1219,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     logf_(g, "Nora 0.2.0 - Metropolis light transport, RGB and spectral");
     if (load_scene(g, scene) != 0 && load_scene(g, "cornell-glass") != 0) { nora_gui_destroy(g); return NULL; }
     select_material(g, 0);
-    start_render(g, 1);
-    g->cam_pending = 1;
+    g->ed_dirty = 1;   /* solid viewport; no path tracing until Render mode */
     g->last_cam_change = ntime_now();
     return g;
 }
