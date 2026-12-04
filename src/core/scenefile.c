@@ -97,6 +97,13 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
             jb_puts(&b, ",\n      \"color_texture\": ");
             wpath(&b, full, absdir);
         }
+        if (m->normal_tex >= 0 && m->normal_tex < s->ntexs) {
+            char full[1024];
+            nora_path_join(s->base_dir, s->texs[m->normal_tex].path, full, sizeof full);
+            jb_puts(&b, ",\n      \"normal_texture\": ");
+            wpath(&b, full, absdir);
+            jb_puts(&b, ", \"normal_strength\": "); wf(&b, m->normal_strength);
+        }
         if (m->shader >= 0 && m->shader < s->nshaders) {
             const nora_shader_slot *sl = &s->shaders[m->shader];
             jb_puts(&b, ",\n      \"shader\": { \"name\": ");
@@ -240,6 +247,7 @@ static int load_shader(nora_scene *s, const js_value *sh, const char *dir, char 
 static int parse_material(nora_scene *s, const js_value *mv, const char *dir, nora_material *m, char *err, size_t errcap) {
     const char *type = js_str(js_get(mv, "type"), "diffuse");
     const char *tex = js_str(js_get(mv, "color_texture"), NULL);
+    const char *ntex = js_str(js_get(mv, "normal_texture"), NULL);
     const js_value *sh = js_get(mv, "shader");
     int t;
     nora_material_default(m, js_str(js_get(mv, "name"), "material"));
@@ -262,6 +270,14 @@ static int parse_material(nora_scene *s, const js_value *mv, const char *dir, no
         nora_path_abs(path, abs, sizeof abs);
         m->color_tex = nora_scene_load_texture(s, abs);
         if (m->color_tex < 0) nora_logf("warning: cannot load texture %s", abs);
+    }
+    m->normal_strength = rf(mv, "normal_strength", m->normal_strength);
+    if (ntex) {
+        char path[1024], abs[1024];
+        nora_path_join(dir, ntex, path, sizeof path);
+        nora_path_abs(path, abs, sizeof abs);
+        m->normal_tex = nora_scene_load_texture(s, abs);
+        if (m->normal_tex < 0) nora_logf("warning: cannot load normal texture %s", abs);
     }
     if (sh && sh->kind == JS_OBJ) {
         m->shader = load_shader(s, sh, dir, err, errcap);

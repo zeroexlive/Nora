@@ -519,10 +519,23 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
         return;
     }
     base = m->color;
-    if (m->color_tex >= 0 && m->color_tex < s->ntexs)
-        base = v3_mul(base, nora_texture_sample(&s->texs[m->color_tex], it->u, 1.0f - it->v));
+    if (m->color_tex >= 0 && m->color_tex < s->ntexs) {
+        float foot = v3_len(it->dpdu);
+        float lod = foot > 0.0f ? log2f(foot * (float)s->texs[m->color_tex].w * 0.01f) : 0.0f;
+        base = v3_mul(base, nora_texture_sample_lod(&s->texs[m->color_tex], it->u, 1.0f - it->v, lod > 0.0f ? lod : 0.0f));
+    }
     memset(&l, 0, sizeof l);
     l.N = it->ns;
+    if (m->normal_tex >= 0 && m->normal_tex < s->ntexs) {
+        v3 tn = nora_texture_sample(&s->texs[m->normal_tex], it->u, 1.0f - it->v);
+        v3 tang = v3_len(it->dpdu) > 1e-8f ? v3_norm(v3_sub(it->dpdu, v3_scale(it->ns, v3_dot(it->dpdu, it->ns))))
+            : v3_norm(v3_cross(fabsf(it->ns.y) < 0.9f ? v3_make(0, 1, 0) : v3_make(1, 0, 0), it->ns));
+        v3 bitan = v3_cross(it->ns, tang);
+        v3 pn = v3_add(v3_add(v3_scale(tang, (tn.x * 2.0f - 1.0f) * m->normal_strength),
+                              v3_scale(bitan, (tn.y * 2.0f - 1.0f) * m->normal_strength)),
+                       v3_scale(it->ns, tn.z * 2.0f - 1.0f));
+        if (v3_len(pn) > 1e-6f) l.N = v3_norm(pn);
+    }
     switch (m->type) {
     case NORA_MAT_DIFFUSE:
     default:

@@ -60,7 +60,7 @@ void nora_scene_destroy(nora_scene *s) {
     free_built(s);
     free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
-    for (i = 0; i < s->ntexs; i++) free(s->texs[i].rgb);
+    for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }
     free(s->texs);
     for (i = 0; i < s->nshaders; i++) { free(s->shaders[i].source); osl_program_free(s->shaders[i].prog); free_real(&s->shaders[i]); free(s->shaders[i].graph_json); }
     free(s->shaders);
@@ -114,6 +114,8 @@ void nora_material_default(nora_material *m, const char *name) {
     m->type = NORA_MAT_DIFFUSE;
     m->color = v3_make(0.8f, 0.8f, 0.8f);
     m->color_tex = -1;
+    m->normal_tex = -1;
+    m->normal_strength = 1.0f;
     m->edge_tint = v3_make(1, 1, 1);
     m->roughness = 0.0f;
     m->ior = 1.5f;
@@ -141,7 +143,65 @@ int nora_scene_load_texture(nora_scene *s, const char *path) {
     s->texs[s->ntexs].w = w;
     s->texs[s->ntexs].h = h;
     s->texs[s->ntexs].rgb = d;
+    nora_texture_build_mips(&s->texs[s->ntexs]);
     return s->ntexs++;
+}
+
+void nora_texture_build_mips(nora_texture *t) {
+    int lvl;
+    if (!t || !t->rgb || t->w <= 0 || t->h <= 0) return;
+    t->nmips = 1;
+    t->mip_w[0] = t->w; t->mip_h[0] = t->h; t->mip[0] = t->rgb;
+    for (lvl = 1; lvl < 16; lvl++) {
+        int pw = t->mip_w[lvl - 1], ph = t->mip_h[lvl - 1];
+        int w = pw > 1 ? pw / 2 : 1, h = ph > 1 ? ph / 2 : 1;
+        float *dst;
+        int x, y, c;
+        if (pw == 1 && ph == 1) break;
+        dst = (float *)malloc((size_t)w * h * 3 * sizeof(float));
+        if (!dst) break;
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) for (c = 0; c < 3; c++) {
+            const float *src = t->mip[lvl - 1];
+            int x0 = x * 2 < pw ? x * 2 : pw - 1, x1 = x * 2 + 1 < pw ? x * 2 + 1 : pw - 1;
+            int y0 = y * 2 < ph ? y * 2 : ph - 1, y1 = y * 2 + 1 < ph ? y * 2 + 1 : ph - 1;
+            dst[((size_t)y * w + x) * 3 + c] = 0.25f * (src[((size_t)y0 * pw + x0) * 3 + c] +
+                src[((size_t)y0 * pw + x1) * 3 + c] + src[((size_t)y1 * pw + x0) * 3 + c] +
+                src[((size_t)y1 * pw + x1) * 3 + c]);
+        }
+        t->mip_w[lvl] = w; t->mip_h[lvl] = h; t->mip[lvl] = dst;
+        t->nmips = lvl + 1;
+    }
+}
+
+static v3 tex_sample_level(const nora_texture *t, int lvl, float s, float tt) {
+    float x, y, fx, fy;
+    int x0, y0, x1, y1, w, h;
+    const float *p;
+    v3 a, b, c, d;
+    if (lvl < 0) lvl = 0;
+    if (lvl >= t->nmips) lvl = t->nmips - 1;
+    w = t->mip_w[lvl]; h = t->mip_h[lvl]; p = t->mip[lvl];
+    s = s - floorf(s); tt = tt - floorf(tt);
+    x = s * (float)w - 0.5f; y = tt * (float)h - 0.5f;
+    x0 = (int)floorf(x); y0 = (int)floorf(y);
+    fx = x - (float)x0; fy = y - (float)y0;
+    x1 = x0 + 1; y1 = y0 + 1;
+    x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w;
+    y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h;
+#define PX2(xx, yy) v3_make(p[((size_t)(yy) * w + (xx)) * 3], p[((size_t)(yy) * w + (xx)) * 3 + 1], p[((size_t)(yy) * w + (xx)) * 3 + 2])
+    a = PX2(x0, y0); b = PX2(x1, y0); c = PX2(x0, y1); d = PX2(x1, y1);
+#undef PX2
+    return v3_lerp(v3_lerp(a, b, fx), v3_lerp(c, d, fx), fy);
+}
+
+v3 nora_texture_sample_lod(const nora_texture *t, float s, float tt, float lod) {
+    int l0;
+    float f;
+    if (!t || !t->rgb || t->w <= 0) return v3_make(1, 0, 1);
+    if (t->nmips <= 1 || lod <= 0.0f) return tex_sample_level(t, 0, s, tt);
+    if (lod > (float)(t->nmips - 1)) lod = (float)(t->nmips - 1);
+    l0 = (int)lod; f = lod - (float)l0;
+    return v3_lerp(tex_sample_level(t, l0, s, tt), tex_sample_level(t, l0 + 1, s, tt), f);
 }
 
 v3 nora_texture_sample(const nora_texture *t, float s, float tt) {
@@ -1101,6 +1161,7 @@ static int copy_texture(nora_scene *dst, const nora_scene *src, int ti) {
     n = (size_t)t->w * (size_t)t->h * 3;
     dst->texs[dst->ntexs].rgb = (float *)malloc(sizeof(float) * (n ? n : 1));
     if (dst->texs[dst->ntexs].rgb && n) memcpy(dst->texs[dst->ntexs].rgb, t->rgb, sizeof(float) * n);
+    nora_texture_build_mips(&dst->texs[dst->ntexs]);
     return dst->ntexs++;
 }
 
@@ -1128,6 +1189,7 @@ static int map_material(nora_scene *dst, const nora_scene *src, int mi, int *mat
     if (found >= 0) return matmap[mi] = found;
     m = src->mats[mi];
     m.color_tex = m.color_tex >= 0 ? copy_texture(dst, src, m.color_tex) : -1;
+    m.normal_tex = m.normal_tex >= 0 ? copy_texture(dst, src, m.normal_tex) : -1;
     m.shader = (m.shader >= 0 && m.shader < src->nshaders) ? copy_shader(dst, &src->shaders[m.shader]) : -1;
     return matmap[mi] = nora_scene_add_material(dst, &m);
 }
