@@ -4,6 +4,7 @@
 #include "../src/core/scene.h"
 #include "../src/core/render.h"
 #include "../src/core/scenefile.h"
+#include "../src/core/bsdf.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +36,25 @@ void test_hardening(void) {
         CHECK(m > 0.1373 * 0.90 && m < 0.1373 * 1.10);
         free(img);
         nora_scene_destroy(s);
+    }
+    /* MIP chain: 4x4 checker averages to grey at high LOD. */
+    {
+        nora_texture t;
+        float rgb[4 * 4 * 3];
+        int i;
+        v3 c;
+        memset(&t, 0, sizeof t);
+        t.w = 4; t.h = 4; t.rgb = rgb;
+        for (i = 0; i < 16; i++) {
+            float v = ((i % 4) + (i / 4)) % 2 ? 1.0f : 0.0f;
+            rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = v;
+        }
+        nora_texture_build_mips(&t);
+        CHECK(t.nmips == 3);
+        c = nora_texture_sample_lod(&t, 0.5f, 0.5f, 2.0f);
+        printf("  mip lod2 checker %.3f (expect 0.5)\n", c.x);
+        CHECK(fabsf(c.x - 0.5f) < 0.01f);
+        for (i = 1; i < t.nmips; i++) free(t.mip[i]);
     }
     /* Parser fuzz-smoke: deterministic mutations of a valid scene file must
      * never crash; success or clean error are both acceptable. */

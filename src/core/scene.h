@@ -23,6 +23,8 @@ typedef struct nora_material {
     nora_mat_type type;
     v3 color;                  /* albedo / conductor reflectance at normal incidence / glass tint */
     int color_tex;             /* texture index or -1 */
+    int normal_tex;            /* tangent-space normal map texture or -1 */
+    float normal_strength;
     v3 edge_tint;              /* conductor reflectance at grazing angles (Gulbrandsen 2014) */
     float roughness;           /* perceptual roughness, GGX alpha = roughness^2; 0 = smooth */
     float ior;                 /* dielectric / plastic coat index of refraction (at 587.6 nm) */
@@ -41,6 +43,9 @@ typedef struct nora_texture {
     char path[512];
     int w, h;
     float *rgb;                /* linear RGB, w*h*3 */
+    int nmips;                 /* MIP levels including base */
+    int mip_w[16], mip_h[16];
+    float *mip[16];            /* mip[0] aliases rgb */
 } nora_texture;
 
 typedef struct nora_shader_slot {
@@ -222,6 +227,8 @@ int nora_occluded(const nora_scene *s, const ray3 *r);
 
 /* Texture sampling (bilinear, wrapping). t = 0 is the top row. */
 v3 nora_texture_sample(const nora_texture *t, float s, float tt);
+v3 nora_texture_sample_lod(const nora_texture *t, float s, float tt, float lod);
+void nora_texture_build_mips(nora_texture *t);
 
 /* Environment light: a constant colour (env_color) plus an optional
  * equirectangular map (env_tex). The map's top row is +Y, its centre column

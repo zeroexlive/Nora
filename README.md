@@ -54,6 +54,7 @@ file carries the render settings).
   connections through one or two smooth specular interfaces (glass entry/exit, mirrors) are found by
   Newton-solving the half-vector constraints from the straight seed connection, with a numeric
   transfer Jacobian for MIS against BSDF sampling. Spectral mode uses the hero-wavelength IOR.
+- Texture MIP chains with trilinear LOD sampling and tangent-space normal maps (`normal_texture`/`normal_strength` in scene files).
 - ReSTIR/RIS direct-light resampling preview (`--restir`, PT; 8 candidates, reservoir selection, visibility only for the winner).
 - Hardening suite: reference-mean regression bounds and parser fuzz-smoke (`hardening` CTest).
 - Sobol low-discrepancy sampler (`--sobol`) and variance-guided adaptive sampling (`--adaptive`, PT).
