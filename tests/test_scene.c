@@ -294,6 +294,42 @@ void test_scenefile(void) {
             roundtrip(e, &st, "gltf source");
             nora_scene_destroy(e);
         } else printf("  gltf: %s\n", err);
+        /* sparse accessor + embedded data-URI image */
+        {
+            FILE *f = fopen("nora_test_sparse.bin", "wb");
+            unsigned int idx[3] = { 0, 1, 2 };
+            unsigned char sidx[2] = { 1, 2 };
+            float sval[6] = { 1, 0, 0, 0, 1, 0 };
+            CHECK(f != NULL);
+            if (f) { fwrite(idx, 4, 3, f); fwrite(sidx, 1, 2, f); fwrite(sval, 4, 6, f); fclose(f); }
+        }
+        write_text("nora_test_sparse.gltf",
+                   "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,"
+                   "\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],"
+                   "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}],"
+                   "\"materials\":[{\"name\":\"Tex\",\"pbrMetallicRoughness\":"
+                   "{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":1}}],"
+                   "\"textures\":[{\"source\":0}],"
+                   "\"images\":[{\"uri\":\"data:image/png;base64,"
+                   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==\"}],"
+                   "\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\","
+                   "\"min\":[0,0,0],\"max\":[1,1,0],\"sparse\":{\"count\":2,"
+                   "\"indices\":{\"bufferView\":1,\"componentType\":5121},"
+                   "\"values\":{\"bufferView\":2}}},"
+                   "{\"bufferView\":0,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}],"
+                   "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12},"
+                   "{\"buffer\":0,\"byteOffset\":12,\"byteLength\":2},"
+                   "{\"buffer\":0,\"byteOffset\":14,\"byteLength\":24}],"
+                   "\"buffers\":[{\"uri\":\"nora_test_sparse.bin\",\"byteLength\":38}]}");
+        e = nora_scene_load_mesh("nora_test_sparse.gltf", err, sizeof err);
+        CHECK(e && e->ntris == 1);
+        if (e) {
+            int mi = nora_scene_find_material(e, "Tex");
+            CHECK(mi >= 0 && e->mats[mi].color_tex >= 0);
+            CHECK(e->pos[1].x == 1.0f && e->pos[2].y == 1.0f);
+            nora_scene_destroy(e);
+        } else printf("  gltf sparse: %s\n", err);
+        remove("nora_test_sparse.gltf"); remove("nora_test_sparse.bin");
         remove("nora_test_tri.stl"); remove("nora_test_tri.ply");
         remove("nora_test_tri.off"); remove("nora_test_tri.gltf");
         remove("nora_test_tri.bin");

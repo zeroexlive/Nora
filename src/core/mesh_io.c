@@ -727,9 +727,25 @@ static int gltf_accessor_info(gltf_ctx *g, int acc_idx, const unsigned char **pt
     int bv, comp_size;
     if (acc_idx < 0 || acc_idx >= js_len(accs)) return -1;
     acc = js_at(accs, acc_idx);
-    if (js_get(acc, "sparse")) return -1;
     bv = (int)js_num(js_get(acc, "bufferView"), -1);
-    if (bv < 0 || bv >= js_len(views)) return -1;
+    if (bv < 0) {
+        /* sparse accessor without base bufferView: zeros + overrides */
+        if (!js_get(acc, "sparse")) return -1;
+        *ptr = NULL;
+        *count = (int)js_num(js_get(acc, "count"), 0);
+        *ctype = (int)js_num(js_get(acc, "componentType"), 0);
+        *normalized = js_num(js_get(acc, "normalized"), 0) != 0.0;
+        type = js_str(js_get(acc, "type"), "SCALAR");
+        *comps = !strcmp(type, "SCALAR") ? 1 : !strcmp(type, "VEC2") ? 2 :
+                 !strcmp(type, "VEC3") ? 3 : !strcmp(type, "VEC4") ? 4 : 0;
+        comp_size = *ctype == 5120 || *ctype == 5121 ? 1 :
+                    *ctype == 5122 || *ctype == 5123 ? 2 :
+                    *ctype == 5125 || *ctype == 5126 ? 4 : 0;
+        if (!*comps || !comp_size || *count < 0) return -1;
+        *stride = comp_size * *comps;
+        return 0;
+    }
+    if (bv >= js_len(views)) return -1;
     view = js_at(views, bv);
     {
         int buf = (int)js_num(js_get(view, "buffer"), -1);
@@ -774,11 +790,47 @@ static int gltf_read_vec(gltf_ctx *g, int acc_idx, float **out, int *count, int 
     if (gltf_accessor_info(g, acc_idx, &ptr, count, comps, &ctype, &stride, &normalized) != 0)
         return -1;
     csize = ctype == 5120 || ctype == 5121 ? 1 : ctype == 5122 || ctype == 5123 ? 2 : 4;
-    vals = (float *)malloc(sizeof(float) * (size_t)(*count) * (size_t)(*comps) + 4);
+    vals = (float *)calloc((size_t)(*count) * (size_t)(*comps) + 1, sizeof(float));
     if (!vals) return -1;
-    for (i = 0; i < *count; i++)
-        for (c = 0; c < *comps; c++)
-            vals[i * *comps + c] = (float)gltf_component(ptr + (size_t)i * stride + c * csize, ctype, normalized);
+    if (ptr)
+        for (i = 0; i < *count; i++)
+            for (c = 0; c < *comps; c++)
+                vals[i * *comps + c] = (float)gltf_component(ptr + (size_t)i * stride + c * csize, ctype, normalized);
+    /* sparse overrides */
+    {
+        const js_value *accs = js_get(g->root, "accessors");
+        const js_value *acc = js_at(accs, acc_idx);
+        const js_value *sparse = js_get(acc, "sparse");
+        if (sparse) {
+            const js_value *views = js_get(g->root, "bufferViews");
+            const js_value *sidx = js_get(sparse, "indices");
+            const js_value *sval = js_get(sparse, "values");
+            int scount = (int)js_num(js_get(sparse, "count"), 0);
+            int ibv = (int)js_num(js_get(sidx, "bufferView"), -1);
+            int vbv = (int)js_num(js_get(sval, "bufferView"), -1);
+            int ictype = (int)js_num(js_get(sidx, "componentType"), 0);
+            if (ibv >= 0 && ibv < js_len(views) && vbv >= 0 && vbv < js_len(views)) {
+                const js_value *iv = js_at(views, ibv), *vv = js_at(views, vbv);
+                int ibuf = (int)js_num(js_get(iv, "buffer"), -1);
+                int vbuf = (int)js_num(js_get(vv, "buffer"), -1);
+                size_t ioff = (size_t)js_num(js_get(iv, "byteOffset"), 0) +
+                              (size_t)js_num(js_get(sidx, "byteOffset"), 0);
+                size_t voff = (size_t)js_num(js_get(vv, "byteOffset"), 0) +
+                              (size_t)js_num(js_get(sval, "byteOffset"), 0);
+                int isize = ictype == 5121 ? 1 : ictype == 5123 ? 2 : 4;
+                if (ibuf >= 0 && ibuf < g->nbuffers && vbuf >= 0 && vbuf < g->nbuffers &&
+                    g->buffers[ibuf] && g->buffers[vbuf]) {
+                    for (i = 0; i < scount; i++) {
+                        int idx = (int)gltf_component(g->buffers[ibuf] + ioff + (size_t)i * isize, ictype, 0);
+                        if (idx < 0 || idx >= *count) continue;
+                        for (c = 0; c < *comps; c++)
+                            vals[idx * *comps + c] = (float)gltf_component(
+                                g->buffers[vbuf] + voff + ((size_t)i * *comps + c) * csize, ctype, normalized);
+                    }
+                }
+            }
+        }
+    }
     *out = vals;
     return 0;
 }
@@ -794,7 +846,37 @@ static int gltf_texture(gltf_ctx *g, const js_value *texref) {
     ii = (int)js_num(js_get(js_at(textures, ti), "source"), -1);
     if (ii < 0 || ii >= js_len(images)) return -1;
     uri = js_str(js_get(js_at(images, ii), "uri"), NULL);
-    if (!uri || !strncmp(uri, "data:", 5)) return -1; /* embedded images: not decoded */
+    if (!uri) {
+        /* embedded image in a bufferView (GLB) */
+        const js_value *views = js_get(g->root, "bufferViews");
+        int bv = (int)js_num(js_get(js_at(images, ii), "bufferView"), -1);
+        char name[64];
+        if (bv < 0 || bv >= js_len(views)) return -1;
+        {
+            const js_value *view = js_at(views, bv);
+            int buf = (int)js_num(js_get(view, "buffer"), -1);
+            size_t off = (size_t)js_num(js_get(view, "byteOffset"), 0);
+            size_t len = (size_t)js_num(js_get(view, "byteLength"), 0);
+            if (buf < 0 || buf >= g->nbuffers || !g->buffers[buf] ||
+                off + len > g->buffer_lens[buf]) return -1;
+            snprintf(name, sizeof name, "gltf-image-%d", ii);
+            return nora_scene_add_texture_memory(g->s, name, g->buffers[buf] + off, len);
+        }
+    }
+    if (!strncmp(uri, "data:", 5)) {
+        const char *comma = strchr(uri, ',');
+        unsigned char *data;
+        size_t len = 0;
+        char name[64];
+        int tex;
+        if (!comma || !strstr(uri, ";base64")) return -1;
+        data = b64_decode(comma + 1, &len);
+        if (!data) return -1;
+        snprintf(name, sizeof name, "gltf-image-%d", ii);
+        tex = nora_scene_add_texture_memory(g->s, name, data, len);
+        free(data);
+        return tex;
+    }
     snprintf(path, sizeof path, "%s", uri);
     uri_unescape(path);
     nora_path_join(g->dir, path, full, sizeof full);
