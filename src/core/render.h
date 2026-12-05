@@ -80,6 +80,13 @@ int nora_render_set_spp(nora_render *r, int spp);
 /* Bake camera: renders lighting into UV space. Each pixel maps to the
  * triangle whose UVs contain it; shading is cosine-hemisphere Monte Carlo
  * against the environment with occlusion. Pixels outside UV space are 0. */
+/* LightMix: pass 0 = base (env+emissive), pass i+1 = contribution of
+ * analytic lights in groups[i]. Remix with per-group RGB weights to adjust
+ * light color/intensity after rendering without re-rendering. */
+int nora_render_lightmix(nora_scene *scene, const nora_settings *st,
+                         const int *groups, int ngroups, float *passes);
+void nora_lightmix_remix(const float *passes, int ngroups, const float *weights_rgb,
+                         int w, int h, float *out);
 int nora_render_bake(const nora_scene *scene, const nora_settings *st, float *rgb);
 int nora_render_tiles(const nora_scene *scene, const nora_settings *st, int nx, int ny, float *rgb);
 int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1);

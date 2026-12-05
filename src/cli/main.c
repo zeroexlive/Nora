@@ -62,6 +62,7 @@ static void usage(void) {
         "  --display-filter KIND[:AMOUNT]  vignette|grain|sharpen\n"
         "  --profile             print profiling summary\n"
         "  --bake                bake lighting into UV space (bake camera)\n"
+        "  --lightmix PREFIX     write PREFIX-base.pfm + PREFIX-groupN.pfm LightMix passes\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -146,6 +147,7 @@ int main(int argc, char **argv) {
     const char *cam_type = NULL, *materialx = NULL, *volume = NULL;
     const char *aov_exr = NULL, *deep_exr = NULL, *ocio = NULL, *lpe_passes[8];
     int nlpe_passes = 0, profile = 0, tiles_nx = 0, tiles_ny = 0, bake = 0;
+    const char *lightmix = NULL;
     const char *display_filter = NULL;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
@@ -247,6 +249,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--display-filter")) display_filter = NEXT();
         else if (!strcmp(a, "--profile")) profile = 1;
         else if (!strcmp(a, "--bake")) bake = 1;
+        else if (!strcmp(a, "--lightmix")) lightmix = NEXT();
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -376,6 +379,29 @@ int main(int argc, char **argv) {
     if (no_render) { nora_scene_destroy(s); return 0; }
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }
     hash = nora_scene_hash(s);
+    if (lightmix) {
+        int groups[64], ng = 0, gi, li;
+        float *passes;
+        char path[1024];
+        for (li = 0; li < s->nalights; li++) {
+            int g = s->alights[li].group, seen = 0, k;
+            for (k = 0; k < ng; k++) if (groups[k] == g) seen = 1;
+            if (!seen && ng < 64) groups[ng++] = g;
+        }
+        passes = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height * (ng + 1));
+        if (!passes || nora_render_lightmix(s, &st, groups, ng, passes) != 0) {
+            fprintf(stderr, "nora-cli: lightmix failed\n"); return 1;
+        }
+        snprintf(path, sizeof path, "%s-base.pfm", lightmix);
+        nora_write_image(path, passes, st.width, st.height, exposure, tm);
+        for (gi = 0; gi < ng; gi++) {
+            snprintf(path, sizeof path, "%s-group%d.pfm", lightmix, groups[gi]);
+            nora_write_image(path, passes + (size_t)(gi + 1) * 3 * st.width * st.height,
+                             st.width, st.height, exposure, tm);
+        }
+        if (!quiet) printf("nora: lightmix base + %d group passes\n", ng);
+        free(passes); nora_scene_destroy(s); return 0;
+    }
     if (bake) {
         float *bimg = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
         int oi;

@@ -3838,3 +3838,39 @@ int nora_render_bake(const nora_scene *scene, const nora_settings *st, float *rg
     }
     return 0;
 }
+
+int nora_render_lightmix(nora_scene *scene, const nora_settings *st,
+                         const int *groups, int ngroups, float *passes) {
+    int W = st->width, H = st->height, gi, li;
+    float *saved;
+    nora_settings pst = *st;
+    if (!scene || !passes || ngroups < 0) return -1;
+    pst.integrator = NORA_INT_PT;
+    saved = (float *)malloc(sizeof(float) * (scene->nalights > 0 ? scene->nalights : 1));
+    if (!saved) return -1;
+    for (li = 0; li < scene->nalights; li++) saved[li] = scene->alights[li].intensity;
+    /* pass 0: base (analytic lights off: env + emissive geometry) */
+    for (li = 0; li < scene->nalights; li++) scene->alights[li].intensity = 0.0f;
+    if (nora_render_blocking(scene, &pst, passes, NULL) != 0) { free(saved); return -1; }
+    for (gi = 0; gi < ngroups; gi++) {
+        float *dst = passes + (size_t)(gi + 1) * 3 * W * H;
+        size_t i, n = (size_t)3 * W * H;
+        for (li = 0; li < scene->nalights; li++)
+            scene->alights[li].intensity = scene->alights[li].group == groups[gi] ? saved[li] : 0.0f;
+        if (nora_render_blocking(scene, &pst, dst, NULL) != 0) { free(saved); return -1; }
+        for (i = 0; i < n; i++) dst[i] -= passes[i];  /* isolate group contribution */
+    }
+    for (li = 0; li < scene->nalights; li++) scene->alights[li].intensity = saved[li];
+    free(saved);
+    return 0;
+}
+void nora_lightmix_remix(const float *passes, int ngroups, const float *weights_rgb,
+                         int w, int h, float *out) {
+    size_t i, n = (size_t)3 * w * h;
+    int gi;
+    for (i = 0; i < n; i++) out[i] = passes[i];
+    for (gi = 0; gi < ngroups; gi++) {
+        const float *src = passes + (size_t)(gi + 1) * n;
+        for (i = 0; i < n; i++) out[i] += src[i] * weights_rgb[3 * gi + (i % 3)];
+    }
+}
