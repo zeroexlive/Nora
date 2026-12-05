@@ -105,6 +105,7 @@ struct nora_gui {
     float p_large, sigma, exposure;
     double spp, time_limit, threads, max_depth, width, height;
     bool auto_mlt;
+    bool denoise_guided, denoise_oidn;
     int tonemap_idx;
 
     /* active render */
@@ -565,11 +566,34 @@ static void camera_changed(nora_gui *g) {
     restart_preview(g);
 }
 
+/* Post-render denoising of the resolved final image (Render panel toggles).
+ * Applied after each resolve of a finished/paused final render, so the
+ * viewport and Save image both show the denoised result. */
+static void apply_denoise(nora_gui *g) {
+    size_t np;
+    float *alb, *nrm, *dep;
+    if (!g->render || g->render_kind != 2 || nora_render_is_running(g->render)) return;
+    if (!g->denoise_guided && !g->denoise_oidn) return;
+    np = (size_t)g->render_w * g->render_h;
+    alb = (float *)malloc(sizeof(float) * 3 * np);
+    nrm = (float *)malloc(sizeof(float) * 3 * np);
+    dep = (float *)malloc(sizeof(float) * 3 * np);
+    if (alb && nrm && dep &&
+        nora_render_aovs(g->scene, nora_render_settings(g->render), alb, nrm, dep) == 0) {
+        if (g->denoise_guided)
+            nora_denoise_guided(g->rgb, alb, nrm, dep, g->render_w, g->render_h, 1.0f);
+        if (g->denoise_oidn && nora_denoise_oidn(g->rgb, alb, nrm, g->render_w, g->render_h) != 0)
+            logf_(g, "OIDN: not compiled in (install OpenImageDenoise and rebuild)");
+    }
+    free(alb); free(nrm); free(dep);
+}
+
 static void update_texture(nora_gui *g, cui_ctx *ui, int force) {
     double now = ntime_now();
     if (!g->render) return;
     if (!force && !g->tex_dirty && (now - g->last_tex_update < 0.25 || !nora_render_is_running(g->render))) return;
     nora_render_resolve(g->render, g->rgb);
+    apply_denoise(g);
     nora_image_to_srgb8(g->rgb, g->render_w, g->render_h, g->exposure, (nora_tonemap)g->tonemap_idx, g->rgba);
     if (g->tex) cui_image_destroy(ui, g->tex);
     g->tex = cui_image_create(ui, g->render_w, g->render_h, g->rgba);
@@ -582,6 +606,7 @@ static void update_texture(nora_gui *g, cui_ctx *ui, int force) {
 static int save_image(nora_gui *g, const char *path) {
     if (!g->render || !g->rgb) { logf_(g, "save: nothing rendered yet"); return -1; }
     nora_render_resolve(g->render, g->rgb);
+    apply_denoise(g);
     if (nora_write_image(path, g->rgb, g->render_w, g->render_h, g->exposure, (nora_tonemap)g->tonemap_idx) != 0) {
         logf_(g, "save: cannot write %s", path);
         return -1;
@@ -1364,6 +1389,10 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strncmp(cmd, "scale ", 6) && parse_v3(cmd + 6, &v) == 0) return set_transform_cmd(g, 2, v);
     if (sscanf(cmd, "mode %511s", a) == 1) { g->mode_idx = !strcmp(a, "spectral"); return 0; }
     if (sscanf(cmd, "integrator %511s", a) == 1) { g->integrator_idx = !strcmp(a, "pt") ? 1 : !strcmp(a, "bdpt") ? 2 : !strcmp(a, "mmlt") ? 3 : 0; return 0; }
+    if (!strcmp(cmd, "denoise oidn on")) { g->denoise_oidn = true; g->tex_dirty = 1; return 0; }
+    if (!strcmp(cmd, "denoise oidn off")) { g->denoise_oidn = false; g->tex_dirty = 1; return 0; }
+    if (!strcmp(cmd, "denoise guided on")) { g->denoise_guided = true; g->tex_dirty = 1; return 0; }
+    if (!strcmp(cmd, "denoise guided off")) { g->denoise_guided = false; g->tex_dirty = 1; return 0; }
     if (sscanf(cmd, "spp %d", &x) == 1) { g->spp = x; if (g->render && !nora_render_is_running(g->render)) nora_render_set_spp(g->render, x); return 0; }
     if (sscanf(cmd, "size %d %d", &x, &y) == 2) { g->width = x; g->height = y; return 0; }
     if (sscanf(cmd, "selectobj %511[^\n]", a) == 1) { int m = find_mesh(g->scene, a); if (m < 0) return -1; select_mesh(g, m); return 0; }
@@ -1913,6 +1942,11 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         cui_number(ui, "h", &g->height, 16, 8192, .label = "Height", .step = 64, .width = CUI_FILL);
     }
     cui_switch(ui, "Switch to MLT when the camera stops", &g->auto_mlt);
+    cui_label(ui, "Denoising (applied to the finished render)");
+    if (cui_switch(ui, "Guided a-trous denoise", &g->denoise_guided)) g->tex_dirty = 1;
+    if (cui_switch(ui, "Intel OIDN denoise", &g->denoise_oidn)) g->tex_dirty = 1;
+    if (!nora_oidn_available())
+        cui_muted(ui, "OIDN not compiled in: install OpenImageDenoise and rebuild");
     cui_separator(ui);
     if (cui_slider(ui, "Exposure (EV)", &g->exposure, -5, 5, .show_value = true, .format = "%.1f")) g->tex_dirty = 1;
     if (cui_select(ui, "tonemap", tms, 3, &g->tonemap_idx, .label = "Tone mapping")) g->tex_dirty = 1;
