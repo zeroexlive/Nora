@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic", "disney", "hair" };
+static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic", "disney", "hair", "openpbr" };
 
 /* ------------------------------------------------------------- writing */
 
@@ -279,6 +279,8 @@ static int parse_material(nora_scene *s, const js_value *mv, const char *dir, no
     m->sss_weight = rf(mv, "sss_weight", m->sss_weight);
     m->sss_radius = rf(mv, "sss_radius", m->sss_radius);
     m->sss_color = rv3(js_get(mv, "sss_color"), m->sss_color);
+    m->transmission = rf(mv, "transmission", m->transmission);
+    m->sheen = rf(mv, "sheen", m->sheen);
     m->emission = rv3(js_get(mv, "emission"), m->emission);
     m->emission_strength = rf(mv, "emission_strength", m->emission_strength);
     m->two_sided = js_num(js_get(mv, "two_sided"), 0) != 0.0;

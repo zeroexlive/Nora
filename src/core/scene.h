@@ -14,6 +14,7 @@ typedef enum nora_mat_type {
     NORA_MAT_PLASTIC,          /* diffuse base under a GGX dielectric coat */
     NORA_MAT_DISNEY,           /* principled: diffuse + GGX specular + clearcoat */
     NORA_MAT_HAIR,             /* Marschner/Kajiya-Kay hair fibre */
+    NORA_MAT_OPENPBR,          /* OpenPBR Surface (base/metal/specular/transmission/coat/fuzz) */
     NORA_MAT_TYPE_COUNT
 } nora_mat_type;
 
@@ -64,6 +65,8 @@ typedef struct nora_material {
     float sss_weight;          /* random-walk subsurface scattering weight 0..1 */
     float sss_radius;          /* SSS mean free path (scene units); <=0 = 1 */
     v3 sss_color;              /* SSS single-scattering albedo colour */
+    float transmission;        /* OpenPBR transmission weight 0..1 */
+    float sheen;               /* OpenPBR fuzz weight 0..1 */
     v3 emission;               /* emitted radiance colour */
     float emission_strength;
     int two_sided;             /* emission from both faces */
