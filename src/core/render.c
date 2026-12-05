@@ -1078,10 +1078,22 @@ static float med_noise(v3 p) {
            ((c001 * (1 - u) + c101 * u) * (1 - v) + (c011 * (1 - u) + c111 * u) * v) * w;
 }
 static float med_density(const nora_scene *s, v3 p) {
+    if (s->density) {
+        float fx = (p.x - s->density_min.x) / fmaxf(s->density_max.x - s->density_min.x, 1e-9f);
+        float fy = (p.y - s->density_min.y) / fmaxf(s->density_max.y - s->density_min.y, 1e-9f);
+        float fz = (p.z - s->density_min.z) / fmaxf(s->density_max.z - s->density_min.z, 1e-9f);
+        int x, y, z;
+        if (fx < 0.0f || fy < 0.0f || fz < 0.0f || fx >= 1.0f || fy >= 1.0f || fz >= 1.0f) return 0.0f;
+        x = (int)(fx * s->density_dims[0]); y = (int)(fy * s->density_dims[1]); z = (int)(fz * s->density_dims[2]);
+        return s->density[((size_t)z * s->density_dims[1] + y) * s->density_dims[0] + x] *
+               (s->density_scale > 0.0f ? s->density_scale : 1.0f);
+    }
+    {
     float sc = s->medium_hetero;
     v3 q = v3_scale(p, sc);
     float d = 0.65f * med_noise(q) + 0.35f * med_noise(v3_scale(q, 2.7f));
     return d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+    }
 }
 static float med_transmittance(const nora_scene *s, v3 o, v3 d, float dist) {
     float sigma_t = s->medium_ss + s->medium_sa;

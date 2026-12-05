@@ -693,6 +693,34 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* OpenVDB density volume */
+    if (nora_vdb_available()) {
+#ifdef NORA_WITH_OPENVDB
+        extern int nora_vdb_write_sphere(const char *, float);
+        nora_scene *vs = nora_scene_cornell(0);
+        char err[256];
+        double m0, m1;
+        CHECK(nora_vdb_write_sphere("nora_test.vdb", 1.0f) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 16;
+        CHECK(nora_scene_build(vs) == 0);
+        CHECK(nora_render_blocking(vs, &st, a, NULL) == 0);
+        m0 = mean_lum(a, W * H);
+        CHECK(nora_scene_load_vdb(vs, "nora_test.vdb", 1.0f, err, sizeof err) == 0);
+        CHECK(vs->density && vs->density_dims[0] > 10);
+        vs->density_min = v3_make(178, 0, 178);
+        vs->density_max = v3_make(378, 200, 378);
+        vs->medium_ss = 0.05f; vs->medium_sa = 0.01f; vs->medium_g = 0.0f;
+        CHECK(nora_scene_build(vs) == 0);
+        CHECK(nora_render_blocking(vs, &st, b, NULL) == 0);
+        m1 = mean_lum(b, W * H);
+        printf("  vdb volume mean: base %.4f fog %.4f dims %dx%dx%d\n", m0, m1,
+               vs->density_dims[0], vs->density_dims[1], vs->density_dims[2]);
+        CHECK(!has_nan(b, W * H));
+        CHECK(fabs(m1 - m0) / m0 > 0.01);
+        vs->medium_ss = vs->medium_sa = 0.0f;
+        nora_scene_destroy(vs);
+#endif
+    }
     /* USDA import */
     {
         FILE *f = fopen("nora_test.usda", "w");

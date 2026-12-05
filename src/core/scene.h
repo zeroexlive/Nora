@@ -195,6 +195,10 @@ typedef struct nora_scene {
     float env_rotation;                  /* environment map yaw around +Y, degrees */
     float medium_ss, medium_sa, medium_g; /* medium: scattering/absorption coefficients, HG asymmetry */
     float medium_hetero; /* >0: heterogeneous density noise scale (delta tracking); 0 = homogeneous */
+    float *density;      /* density grid (OpenVDB import), dims[0]*dims[1]*dims[2] */
+    int density_dims[3];
+    v3 density_min, density_max;
+    float density_scale; /* multiplier applied to grid values */
     char name[128];
     char base_dir[512];                  /* for relative texture paths */
 
@@ -250,6 +254,9 @@ int nora_occluded_ex(const nora_scene *s, const ray3 *r, int ignore_group);
 int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path, -1 on failure */
 /* MaterialX subset import: standard_surface/open_pbr_surface nodes become
  * Disney/OpenPBR materials. Returns materials added or -1. */
+/* OpenVDB density volume import (NORA_WITH_OPENVDB builds). 0 on success. */
+int nora_vdb_available(void);
+int nora_scene_load_vdb(nora_scene *s, const char *path, float scale, char *err, size_t errcap);
 int nora_scene_load_materialx(nora_scene *s, const char *path, char *err, size_t errcap);
 void nora_material_default(nora_material *m, const char *name);
 

@@ -68,6 +68,7 @@ void nora_scene_destroy(nora_scene *s) {
     int i;
     if (!s) return;
     free_built(s);
+    free(s->density);
     free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights); free(s->portals);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
     for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }
@@ -154,6 +155,41 @@ int nora_scene_add_portal(nora_scene *s, const nora_portal *p) {
         s->portals[s->nportals].normal = v3_norm(s->portals[s->nportals].normal);
     s->built = 0;
     return s->nportals++;
+}
+
+#ifdef NORA_WITH_OPENVDB
+#include "vdb_shim.h"
+#endif
+int nora_vdb_available(void) {
+#ifdef NORA_WITH_OPENVDB
+    return 1;
+#else
+    return 0;
+#endif
+}
+int nora_scene_load_vdb(nora_scene *s, const char *path, float scale, char *err, size_t errcap) {
+#ifdef NORA_WITH_OPENVDB
+    int dims[3];
+    float bmin[3], bmax[3];
+    float *data = nora_vdb_read_density(path, dims, bmin, bmax);
+    if (!data) {
+        if (err && errcap) snprintf(err, errcap, "cannot read density grid from %s", path);
+        return -1;
+    }
+    free(s->density);
+    s->density = data;
+    s->density_dims[0] = dims[0]; s->density_dims[1] = dims[1]; s->density_dims[2] = dims[2];
+    s->density_min = v3_make(bmin[0], bmin[1], bmin[2]);
+    s->density_max = v3_make(bmax[0], bmax[1], bmax[2]);
+    s->density_scale = scale > 0.0f ? scale : 1.0f;
+    if (s->medium_hetero <= 0.0f) s->medium_hetero = 1.0f;
+    s->built = 0;
+    return 0;
+#else
+    (void)s; (void)path; (void)scale;
+    if (err && errcap) snprintf(err, errcap, "OpenVDB not compiled in");
+    return -1;
+#endif
 }
 
 int nora_scene_load_texture(nora_scene *s, const char *path) {
