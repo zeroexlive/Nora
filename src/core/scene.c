@@ -68,7 +68,7 @@ void nora_scene_destroy(nora_scene *s) {
     int i;
     if (!s) return;
     free_built(s);
-    free(s->density);
+    free(s->density); free(s->vel);
     free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights); free(s->portals);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
     for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }
@@ -86,7 +86,16 @@ int nora_scene_add_light(nora_scene *s, const nora_light *l) {
     s->built = 0;
     return s->nalights++;
 }
-int nora_scene_add_pos(nora_scene *s, v3 p) { GROW(s->pos, s->npos, s->cap_pos, v3); s->pos[s->npos] = p; return s->npos++; }
+int nora_scene_add_pos(nora_scene *s, v3 p) {
+    int oldcap = s->cap_pos;
+    GROW(s->pos, s->npos, s->cap_pos, v3);
+    if (s->vel && s->cap_pos != oldcap) {
+        s->vel = (v3 *)realloc(s->vel, sizeof(v3) * (size_t)s->cap_pos);
+        if (s->vel) memset(s->vel + oldcap, 0, sizeof(v3) * (size_t)(s->cap_pos - oldcap));
+    }
+    s->pos[s->npos] = p;
+    return s->npos++;
+}
 int nora_scene_add_nrm(nora_scene *s, v3 n) { GROW(s->nrm, s->nnrm, s->cap_nrm, v3); s->nrm[s->nnrm] = n; return s->nnrm++; }
 int nora_scene_add_uv(nora_scene *s, float u, float v) {
     if (s->nuv >= s->cap_uv) {
@@ -860,6 +869,7 @@ static int build_bvh(nora_scene *s) {
     s->has_motion = 0;
     for (i = 0; i < s->nmeshes; i++)
         if (v3_len(s->meshes[i].velocity) > 0.0f) s->has_motion = 1;
+    if (s->vel) s->has_motion = 1;
     for (i = 0; i < s->ntris; i++) {
         v3 p0 = s->pos[s->tris[i].v[0]], p1 = s->pos[s->tris[i].v[1]], p2 = s->pos[s->tris[i].v[2]];
         v3 mn = v3_min(p0, v3_min(p1, p2)), mx = v3_max(p0, v3_max(p1, p2));
@@ -868,6 +878,14 @@ static int build_bvh(nora_scene *s) {
             v3 vel = s->meshes[mm].velocity;
             mn = v3_min(mn, v3_add(mn, vel));
             mx = v3_max(mx, v3_add(mx, vel));
+        }
+        if (s->vel) {
+            int k;
+            for (k = 0; k < 3; k++) {
+                v3 pp = v3_add(s->pos[s->tris[i].v[k]], s->vel[s->tris[i].v[k]]);
+                mn = v3_min(mn, pp);
+                mx = v3_max(mx, pp);
+            }
         }
         b.prims[i].bmin[0] = mn.x; b.prims[i].bmin[1] = mn.y; b.prims[i].bmin[2] = mn.z;
         b.prims[i].bmax[0] = mx.x; b.prims[i].bmax[1] = mx.y; b.prims[i].bmax[2] = mx.z;
@@ -1571,8 +1589,31 @@ static int traverse_g(const nora_scene *s, const ray3 *r, nora_hit *hit, int any
                     ray3 rr = *r;
                     if (!(tm >= 0.0f)) tm = 0.0f;
                     if (tm > 1.0f) tm = 1.0f;
-                    rr.o = v3_sub(r->o, v3_scale(vel, tm));
-                    hit_ok = tri_hit(&s->accel, i, &rr, tmax, &t, &b1, &b2);
+                    if (s->vel) {
+                        /* deformation: displaced-vertex Moller-Trumbore */
+                        v3 p0 = v3_add(s->pos[tt2->v[0]], v3_scale(v3_add(vel, s->vel[tt2->v[0]]), tm));
+                        v3 p1 = v3_add(s->pos[tt2->v[1]], v3_scale(v3_add(vel, s->vel[tt2->v[1]]), tm));
+                        v3 p2 = v3_add(s->pos[tt2->v[2]], v3_scale(v3_add(vel, s->vel[tt2->v[2]]), tm));
+                        v3 e1 = v3_sub(p1, p0), e2 = v3_sub(p2, p0);
+                        v3 pv = v3_cross(r->d, e2);
+                        float det = v3_dot(e1, pv);
+                        hit_ok = 0;
+                        if (fabsf(det) > 1e-12f) {
+                            float inv = 1.0f / det;
+                            v3 tv = v3_sub(r->o, p0);
+                            float u = v3_dot(tv, pv) * inv;
+                            v3 qv = v3_cross(tv, e1);
+                            float v = v3_dot(r->d, qv) * inv;
+                            float tt = v3_dot(e2, qv) * inv;
+                            if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f &&
+                                tt >= r->tmin && tt < tmax) {
+                                hit_ok = 1; t = tt; b1 = u; b2 = v;
+                            }
+                        }
+                    } else {
+                        rr.o = v3_sub(r->o, v3_scale(vel, tm));
+                        hit_ok = tri_hit(&s->accel, i, &rr, tmax, &t, &b1, &b2);
+                    }
                 } else {
                     hit_ok = tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2);
                 }
@@ -1666,6 +1707,7 @@ static void build_embree(nora_scene *s) {
             vv = s->meshes[t->mesh].velocity;
             for (k = 0; k < 3; k++) vel[t->v[k]] = vv;
         }
+        if (s->vel) for (i = 0; i < s->npos; i++) vel[i] = v3_add(vel[i], s->vel[i]);
         for (i = 0; i < s->npos; i++) {
             v1[3 * i] = s->pos[i].x + vel[i].x;
             v1[3 * i + 1] = s->pos[i].y + vel[i].y;
@@ -2109,4 +2151,188 @@ uint64_t nora_scene_hash(nora_scene *s) {
         fnv_f(&f, s->env_rotation);
     }
     return f.h;
+}
+
+/* --- instancing, deformation velocity, Catmull-Clark --- */
+int nora_scene_set_vertex_velocity(nora_scene *s, int vertex, v3 vel) {
+    if (!s || vertex < 0 || vertex >= s->npos) return -1;
+    if (!s->vel) {
+        s->vel = (v3 *)calloc((size_t)(s->cap_pos > 0 ? s->cap_pos : s->npos), sizeof(v3));
+        if (!s->vel) return -1;
+    }
+    s->vel[vertex] = vel;
+    s->built = 0;
+    return 0;
+}
+
+int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
+                            v3 euler_deg, int mat_override, const char *name) {
+    nora_mesh *src;
+    quat q;
+    int mesh, first_tri, i, k;
+    int *vmap, *nmap;
+    if (!s || src_mesh < 0 || src_mesh >= s->nmeshes) return -1;
+    src = &s->meshes[src_mesh];
+    q = quat_from_euler_deg(euler_deg);
+    first_tri = s->ntris;
+    mesh = nora_scene_add_mesh(s, name ? name : "Instance", first_tri, 0);
+    if (mesh < 0) return -1;
+    vmap = (int *)malloc(sizeof(int) * (size_t)(s->npos > 0 ? s->npos : 1));
+    nmap = (int *)malloc(sizeof(int) * (size_t)(s->nnrm > 0 ? s->nnrm : 1));
+    if (!vmap || !nmap) { free(vmap); free(nmap); return -1; }
+    for (i = 0; i < s->npos; i++) vmap[i] = -1;
+    for (i = 0; i < s->nnrm; i++) nmap[i] = -1;
+    for (i = src->first_tri; i < src->first_tri + src->tri_count; i++) {
+        nora_tri t = s->tris[i];
+        for (k = 0; k < 3; k++) {
+            int vi = t.v[k];
+            if (vmap[vi] < 0) {
+                v3 p = v3_sub(s->pos[vi], src->pivot);
+                p = v3_make(p.x * scale.x, p.y * scale.y, p.z * scale.z);
+                p = quat_rotate(q, p);
+                p = v3_add(p, v3_add(src->pivot, translate));
+                vmap[vi] = nora_scene_add_pos(s, p);
+            }
+            t.v[k] = vmap[vi];
+            if (t.n[k] >= 0) {
+                if (nmap[t.n[k]] < 0) {
+                    v3 n = quat_rotate(q, s->nrm[t.n[k]]);
+                    nmap[t.n[k]] = nora_scene_add_nrm(s, v3_norm(n));
+                }
+                t.n[k] = nmap[t.n[k]];
+            }
+        }
+        if (mat_override >= 0) t.mat = mat_override;
+        t.mesh = mesh;
+        t.tangent = v3_make(0, 0, 0);
+        nora_scene_add_tri(s, &t);
+        src = &s->meshes[src_mesh];   /* array may have moved */
+    }
+    free(vmap); free(nmap);
+    s->meshes[mesh].tri_count = s->ntris - first_tri;
+    s->built = 0;
+    return mesh;
+}
+
+int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,
+                           const int *quads, int nquads, int levels,
+                           const v3 *disp, float disp_scale, int mat, const char *name) {
+    /* Catmull-Clark on quad meshes: face points, edge points, vertex rule. */
+    v3 *v = NULL;
+    int *q = NULL, nv = nverts, nq = nquads, level, i, mesh, first_tri, base;
+    if (!s || !verts || !quads || nverts <= 0 || nquads <= 0 || levels < 0 || levels > 4)
+        return -1;
+    v = (v3 *)malloc(sizeof(v3) * (size_t)nv);
+    q = (int *)malloc(sizeof(int) * 4 * (size_t)nq);
+    if (!v || !q) { free(v); free(q); return -1; }
+    for (i = 0; i < nv; i++) {
+        v[i] = verts[i];
+        if (disp) v[i] = v3_add(v[i], v3_scale(disp[i], disp_scale));
+    }
+    memcpy(q, quads, sizeof(int) * 4 * (size_t)nq);
+    for (level = 0; level < levels; level++) {
+        int nnv = nv + nq + 2 * nq;   /* upper bound: verts + face + edge points */
+        v3 *nv3 = (v3 *)calloc((size_t)nnv, sizeof(v3));
+        int *nq4 = (int *)malloc(sizeof(int) * 4 * 4 * (size_t)nq);
+        int *edge_id = (int *)malloc(sizeof(int) * 4 * (size_t)nq);
+        v3 *face_avg = (v3 *)calloc((size_t)nv, sizeof(v3));
+        v3 *edge_mid = (v3 *)calloc((size_t)nv, sizeof(v3));
+        int *valence = (int *)calloc((size_t)nv, sizeof(int));
+        int next_id, f, e;
+        if (!nv3 || !nq4 || !edge_id || !face_avg || !edge_mid || !valence) {
+            free(nv3); free(nq4); free(edge_id); free(face_avg); free(edge_mid); free(valence);
+            free(v); free(q);
+            return -1;
+        }
+        /* face points at nv+f; accumulate vertex stats */
+        for (f = 0; f < nq; f++) {
+            v3 c = v3_make(0, 0, 0);
+            for (e = 0; e < 4; e++) c = v3_add(c, v[q[4 * f + e]]);
+            c = v3_scale(c, 0.25f);
+            nv3[nv + f] = c;
+            for (e = 0; e < 4; e++) {
+                int vi = q[4 * f + e];
+                int vj = q[4 * f + (e + 1) % 4];
+                face_avg[vi] = v3_add(face_avg[vi], c);
+                edge_mid[vi] = v3_add(edge_mid[vi], v3_scale(v3_add(v[vi], v[vj]), 0.5f));
+                valence[vi]++;
+            }
+        }
+        /* edge points: shared via lookup of (min,max) in edge_id table */
+        next_id = nv + nq;
+        for (f = 0; f < nq; f++) {
+            for (e = 0; e < 4; e++) {
+                int a = q[4 * f + e], b = q[4 * f + (e + 1) % 4];
+                int lo = a < b ? a : b, hi = a < b ? b : a, found = -1, g, e2;
+                for (g = 0; g < f && found < 0; g++)
+                    for (e2 = 0; e2 < 4; e2++) {
+                        int a2 = q[4 * g + e2], b2 = q[4 * g + (e2 + 1) % 4];
+                        if ((a2 == lo && b2 == hi) || (a2 == hi && b2 == lo)) {
+                            found = edge_id[4 * g + e2];
+                            break;
+                        }
+                    }
+                if (found >= 0) {
+                    edge_id[4 * f + e] = found;
+                } else {
+                    /* average of endpoints and adjacent face points */
+                    v3 c = v3_add(v[a], v[b]);
+                    int nf = 1;
+                    c = v3_add(c, nv3[nv + f]);
+                    for (g = 0; g < nq; g++) {
+                        int has_a = 0, has_b = 0;
+                        for (e2 = 0; e2 < 4; e2++) {
+                            if (q[4 * g + e2] == a) has_a = 1;
+                            if (q[4 * g + e2] == b) has_b = 1;
+                        }
+                        if (g != f && has_a && has_b) { c = v3_add(c, nv3[nv + g]); nf++; }
+                    }
+                    nv3[next_id] = v3_scale(c, 1.0f / (2.0f + nf));
+                    edge_id[4 * f + e] = next_id++;
+                }
+            }
+        }
+        /* vertex rule: (F + 2R + (n-3)V) / n */
+        for (i = 0; i < nv; i++) {
+            if (valence[i] > 0) {
+                float n = (float)valence[i];
+                v3 F = v3_scale(face_avg[i], 1.0f / n);
+                v3 R = v3_scale(edge_mid[i], 1.0f / n);
+                nv3[i] = v3_scale(v3_add(v3_add(F, v3_scale(R, 2.0f)),
+                                         v3_scale(v[i], n - 3.0f)), 1.0f / n);
+            } else nv3[i] = v[i];
+        }
+        /* new quads */
+        for (f = 0; f < nq; f++) {
+            for (e = 0; e < 4; e++) {
+                int *dst = &nq4[16 * f + 4 * e];
+                dst[0] = q[4 * f + e];
+                dst[1] = edge_id[4 * f + e];
+                dst[2] = nv + f;
+                dst[3] = edge_id[4 * f + (e + 3) % 4];
+            }
+        }
+        free(v); free(q); free(edge_id); free(face_avg); free(edge_mid); free(valence);
+        v = nv3; q = nq4; nv = next_id; nq = nq * 4;
+    }
+    first_tri = s->ntris;
+    mesh = nora_scene_add_mesh(s, name ? name : "Catmark", first_tri, 0);
+    base = s->npos;
+    for (i = 0; i < nv; i++) nora_scene_add_pos(s, v[i]);
+    for (i = 0; i < nq; i++) {
+        int a = q[4 * i], b = q[4 * i + 1], c = q[4 * i + 2], d = q[4 * i + 3];
+        nora_tri t;
+        memset(&t, 0, sizeof t);
+        t.n[0] = t.n[1] = t.n[2] = -1;
+        t.t[0] = t.t[1] = t.t[2] = -1;
+        t.mat = mat; t.mesh = mesh;
+        t.v[0] = base + a; t.v[1] = base + b; t.v[2] = base + c;
+        nora_scene_add_tri(s, &t);
+        t.v[0] = base + a; t.v[1] = base + c; t.v[2] = base + d;
+        nora_scene_add_tri(s, &t);
+    }
+    s->meshes[mesh].tri_count = s->ntris - first_tri;
+    free(v); free(q);
+    s->built = 0;
+    return mesh;
 }
