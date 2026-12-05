@@ -63,6 +63,8 @@ static void usage(void) {
         "  --profile             print profiling summary\n"
         "  --bake                bake lighting into UV space (bake camera)\n"
         "  --lightmix PREFIX     write PREFIX-base.pfm + PREFIX-groupN.pfm LightMix passes\n"
+        "  --frames START,END    render animation sequence; -o pattern may contain %%04d\n"
+        "  --temporal ALPHA      temporal accumulation blend for sequences (0..1)\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -148,6 +150,8 @@ int main(int argc, char **argv) {
     const char *aov_exr = NULL, *deep_exr = NULL, *ocio = NULL, *lpe_passes[8];
     int nlpe_passes = 0, profile = 0, tiles_nx = 0, tiles_ny = 0, bake = 0;
     const char *lightmix = NULL;
+    int frame_start = -1, frame_end = -1;
+    float temporal = 0.0f;
     const char *display_filter = NULL;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
@@ -250,6 +254,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--profile")) profile = 1;
         else if (!strcmp(a, "--bake")) bake = 1;
         else if (!strcmp(a, "--lightmix")) lightmix = NEXT();
+        else if (!strcmp(a, "--frames")) sscanf(NEXT(), "%d,%d", &frame_start, &frame_end);
+        else if (!strcmp(a, "--temporal")) temporal = (float)atof(NEXT());
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -379,6 +385,33 @@ int main(int argc, char **argv) {
     if (no_render) { nora_scene_destroy(s); return 0; }
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }
     hash = nora_scene_hash(s);
+    if (frame_start >= 0 && frame_end >= frame_start) {
+        size_t npix = (size_t)st.width * st.height;
+        float *accum = (float *)calloc(3 * npix, sizeof(float));
+        float *frame = (float *)malloc(sizeof(float) * 3 * npix);
+        int fr;
+        if (!accum || !frame) return 1;
+        for (fr = frame_start; fr <= frame_end; fr++) {
+            char path[1024];
+            nora_settings fst = st;
+            fst.seed = st.seed + (uint64_t)fr;
+            if (nora_render_blocking(s, &fst, frame, NULL) != 0) return 1;
+            if (temporal > 0.0f && fr > frame_start) {
+                nora_temporal_blend(accum, frame, st.width, st.height, temporal);
+            } else {
+                memcpy(accum, frame, sizeof(float) * 3 * npix);
+            }
+            if (nout > 0 && strstr(outputs[0], "%04d")) {
+                const char *pct = strstr(outputs[0], "%04d");
+                snprintf(path, sizeof path, "%.*s%04d%s", (int)(pct - outputs[0]), outputs[0], fr, pct + 4);
+            }
+            else
+                snprintf(path, sizeof path, "nora_%04d.png", fr);
+            nora_write_image(path, accum, st.width, st.height, exposure, tm);
+            if (!quiet) printf("nora: frame %d -> %s\n", fr, path);
+        }
+        free(accum); free(frame); nora_scene_destroy(s); return 0;
+    }
     if (lightmix) {
         int groups[64], ng = 0, gi, li;
         float *passes;
