@@ -145,6 +145,7 @@ typedef struct nora_mesh {
     int first_pos, npos, first_nrm, nnrm;   /* owned vertex ranges (after nora_scene_own_vertices) */
     int source, source_mesh;                /* origin: index into scene sources and mesh in it, -1 = none */
     int hidden;                             /* deleted (kept so the deletion can be undone) */
+    int instance_src;                       /* source mesh for instances, -1 = none */
 } nora_mesh;
 
 typedef enum nora_source_kind { NORA_SRC_OBJ = 0, NORA_SRC_CORNELL, NORA_SRC_CORNELL_GLASS, NORA_SRC_MESH } nora_source_kind;
@@ -263,6 +264,8 @@ int nora_scene_add_decal(nora_scene *s, v3 center, v3 normal, float width, float
 /* Proxy: import a mesh file as placed geometry (translate + uniform scale). */
 int nora_scene_add_proxy(nora_scene *s, const char *path, v3 translate, float scale,
                          char *err, size_t errcap);
+/* Instance statistics: meshes created by add_instance/scatter and their tris. */
+void nora_scene_instance_stats(const nora_scene *s, int *instances, int *instance_tris);
 int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
                             v3 euler_deg, int mat_override, const char *name);
 /* Deformation motion blur: per-vertex velocity over the shutter. */
