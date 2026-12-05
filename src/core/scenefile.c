@@ -75,6 +75,10 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         wv3(&b, m->euler_deg);
         jb_puts(&b, ", \"scale\": ");
         wv3(&b, m->scale);
+        if (v3_len(m->velocity) > 0.0f) {
+            jb_puts(&b, ", \"velocity\": ");
+            wv3(&b, m->velocity);
+        }
         jb_puts(&b, " }");
     }
     jb_puts(&b, first ? "],\n  \"materials\": [" : "\n  ],\n  \"materials\": [");
@@ -375,6 +379,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         me->source = so;
         me->source_mesh = mi;
         me->translate = rv3(js_get(ov, "translation"), v3_make(0, 0, 0));
+        me->velocity = rv3(js_get(ov, "velocity"), v3_make(0, 0, 0));
         me->scale = rv3(js_get(ov, "scale"), v3_make(1, 1, 1));
         nora_mesh_set_euler(me, rv3(js_get(ov, "rotation"), v3_make(0, 0, 0)));
     }

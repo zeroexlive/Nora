@@ -66,7 +66,7 @@ ray3 nora_camera_ray(const nora_camera *c, int w, int h, float px, float py, flo
     float x = (2.0f * px / (float)w - 1.0f) * th * aspect;
     float y = (1.0f - 2.0f * py / (float)h) * th;
     v3 d = v3_norm(v3_add(f, v3_add(v3_scale(r, x), v3_scale(u, y))));
-    ray3 ray;
+    ray3 ray = {0};
     ray.o = c->pos;
     ray.d = d;
     ray.tmin = 0.0f;
@@ -296,7 +296,7 @@ static v3 offset_origin(v3 p, v3 ng, v3 dir, float eps) {
 /* emitted radiance of triangle tri at barycentrics toward direction -dir (dir points at the light) */
 static sp4 light_emission(tctx *tc, int tri, float b1, float b2, v3 dir, const swl *w, nora_isect *lit) {
     nora_hit h;
-    ray3 r;
+    ray3 r = {0};
     nora_bsdf lb;
     h.t = 1.0f; h.b1 = b1; h.b2 = b2; h.tri = tri;
     r.o = v3_make(0, 0, 0); r.d = dir; r.tmin = 0; r.tmax = 1;
@@ -794,7 +794,7 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     mvert verts[MNEE_MAX_VERTS];
     float uv[2 * MNEE_MAX_VERTS] = { 0 };
     v3 pos[MNEE_MAX_VERTS];
-    ray3 ray;
+    ray3 ray = {0};
     float tmin = 0.0f, eta_cur = 1.0f;
     sp4 kappa = sp_const(1);
     v3 omega0;
@@ -870,7 +870,7 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
             float ssu = sqrtf(su1), sb1 = ssu * (1.0f - su2), sb2 = ssu * su2;
             v3 sp = v3_add(v3_add(v3_scale(q0, 1.0f - sb1 - sb2), v3_scale(q1, sb1)), v3_scale(q2, sb2));
             nora_isect sit;
-            ray3 sray;
+            ray3 sray = {0};
             memset(&sit, 0, sizeof sit);
             sit.p = sp;
             sit.ng = v3_norm(v3_cross(v3_sub(q1, q0), v3_sub(q2, q0)));
@@ -1085,6 +1085,7 @@ static void path_init(tctx *tc, path_state *ps, const smp *sm_in) {
     if (st->mode == NORA_MODE_SPECTRAL) swl_sample(&ps->w, ul);
     else swl_init_rgb(&ps->w);
     ps->ray = nora_camera_ray(&s->cam, st->width, st->height, ps->px, ps->py, lu, lv);
+    ps->ray.time = st->shutter > 0.0f ? fminf(st->shutter, 1.0f) * smp_next(sm) : 0.0f;
 }
 
 /* one bounce; ps->hit/has_hit must be filled by the intersect stage.
@@ -1182,8 +1183,8 @@ static int path_step(tctx *tc, path_state *ps) {
                         float cos_t = v3_dot(ray.d, wi);
                         float denom = 1.0f + g * g - 2.0f * g * cos_t;
                         float phase = (1.0f - g * g) / (4.0f * NORA_PI * denom * sqrtf(fmaxf(denom, 1e-12f)));
-                        ray3 sr;
-                        sr.o = vp; sr.d = wi; sr.tmin = tc->eps;
+                        ray3 sr = {0};
+                        sr.o = vp; sr.d = wi; sr.time = ray.time; sr.tmin = tc->eps;
                         sr.tmax = dist < NORA_INFF ? dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
                         if (!nora_occluded(s, &sr)) {
                             float tr = med_transmittance(s, vp, wi, dist);
@@ -1320,8 +1321,8 @@ static int path_step(tctx *tc, path_state *ps) {
             }
             }
             if (sel_pdf > 0.0f && sel_phat > 0.0f) {
-                ray3 sr;
-                sr.o = offset_origin(it.p, it.ng, sel_wi, tc->eps);
+                ray3 sr = {0};
+                sr.o = offset_origin(it.p, it.ng, sel_wi, tc->eps); sr.time = ray.time;
                 sr.d = sel_wi;
                 sr.tmin = 0.0f;
                 sr.tmax = sel_dist < NORA_INFF ? sel_dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
@@ -1366,7 +1367,7 @@ static int path_step(tctx *tc, path_state *ps) {
                 v3 exit_p = it.p, exit_n = it.ng;
                 for (step_i = 0; step_i < 128; step_i++) {
                     float flight = -logf(1.0f - smp_next(sm) * 0.999999f) / sigma_t;
-                    ray3 wr;
+                    ray3 wr = {0};
                     nora_hit wh;
                     wr.o = pos; wr.d = dir; wr.tmin = tc->eps; wr.tmax = NORA_INFF;
                     if (nora_intersect(s, &wr, &wh) && wh.t < flight) {
@@ -1603,7 +1604,7 @@ static void bdpt_fill_reverse(tctx *tc, bvert *v, int n, const swl *w, v3 cam_fw
 static int bdpt_visible(tctx *tc, v3 a, v3 nga, v3 b, v3 ngb) {
     v3 d = v3_sub(b, a);
     float dist = v3_len(d);
-    ray3 sr;
+    ray3 sr = {0};
     if (dist <= 0.0f) return 0;
     sr.d = v3_scale(d, 1.0f / dist);
     sr.o = offset_origin(a, nga, sr.d, tc->eps);
@@ -1621,7 +1622,7 @@ static void bdpt_generate(tctx *tc, smp *sm, swl *w, bdpt_path *bp, int *strat_s
     float ul = smp_next(sm), ustrat = smp_next(sm);
     float uchoice = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
     float ud0 = smp_next(sm), ud1 = smp_next(sm);
-    ray3 ray;
+    ray3 ray = {0};
     int i, D;
     memset(bp, 0, sizeof *bp);
     D = st->max_depth < BDPT_MAX_DEPTH ? st->max_depth : BDPT_MAX_DEPTH;
@@ -1947,7 +1948,7 @@ static sp4 bdpt_strategy(tctx *tc, bdpt_path *bp, const swl *w, int s, int t,
         float pdf_env, pdf_nee, pdf_bsdf = 0.0f, wgt;
         sp4 f;
         v3 wo;
-        ray3 sr;
+        ray3 sr = {0};
         if (s != 1 || t < 2 || t > bp->ncam || sp_is_black(bp->env_Le)) return sp_const(0);
         c = &bp->cam[t - 1];
         wo = v3_norm(v3_sub(bp->cam[t - 2].p, c->p));

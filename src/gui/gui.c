@@ -1172,7 +1172,7 @@ static int pick_at(nora_gui *g, cui_vec2 p) {
         /* the render is letterboxed into the canvas at its own aspect */
         float s, ix, iy;
         nora_hit hit;
-        ray3 ray;
+        ray3 ray = {0};
         int w = (int)g->width, h = (int)g->height;
         if (ensure_built(g) != 0) return -1;
         s = fminf(g->vp_rect.w / (float)w, g->vp_rect.h / (float)h);

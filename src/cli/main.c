@@ -46,6 +46,7 @@ static void usage(void) {
         "  --restir              ReSTIR/RIS direct-light resampling preview (pt)\n"
         "  --gradient LAMBDA     gradient-domain screened-Poisson reconstruction\n"
         "  --denoise [STRENGTH]  guided a-trous denoiser using albedo/normal/depth AOVs\n"
+        "  --shutter F           motion blur shutter fraction 0..1 (mesh velocity)\n"
         "  --medium SS,SA,G      medium scattering, absorption, HG g\n"
         "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
         "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
@@ -192,6 +193,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--adaptive")) have_adaptive = 1;
         else if (!strcmp(a, "--restir")) have_restir = 1;
         else if (!strcmp(a, "--gradient")) { gradient_lambda = (float)atof(NEXT()); have_gradient = 1; }
+        else if (!strcmp(a, "--shutter")) st.shutter = (float)atof(NEXT());
         else if (!strcmp(a, "--denoise")) {
             have_denoise = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') denoise_strength = (float)atof(NEXT());

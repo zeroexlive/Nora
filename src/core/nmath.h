@@ -123,7 +123,7 @@ NORA_INLINE v3 quat_to_euler_deg(quat q) {
     return v3_scale(e, k);
 }
 
-typedef struct ray3 { v3 o, d; float tmin, tmax; } ray3;
+typedef struct ray3 { v3 o, d; float tmin, tmax; float time; } ray3;   /* time: shutter sample 0..1 */
 
 /* PCG32 random number generator (O'Neill), minimal variant. */
 typedef struct pcg32 { uint64_t state, inc; } pcg32;
