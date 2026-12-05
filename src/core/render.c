@@ -47,6 +47,7 @@ void nora_settings_default(nora_settings *s) {
     s->bootstrap = 100000;
     s->chains = 64;
     s->seed = 1;
+    s->embree = 1;
 }
 static int integrator_is_mlt(nora_integrator i);
 static int integrator_is_ptlike(nora_integrator i);
@@ -2636,6 +2637,7 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
     r = (nora_render *)calloc(1, sizeof *r);
     if (!r) return NULL;
     r->scene = scene;
+    nora_scene_set_embree((nora_scene *)scene, st->embree);
     if (st->guiding && st->integrator == NORA_INT_PT) r->guide = guide_create(scene);
     r->st = *st;
     if (r->st.spp <= 0) r->st.spp = 1;

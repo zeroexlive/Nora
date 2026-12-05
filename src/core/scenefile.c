@@ -476,6 +476,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
             st->sobol = js_num(js_get(rnd, "sobol"), st->sobol) != 0.0;
             st->adaptive = js_num(js_get(rnd, "adaptive"), st->adaptive) != 0.0;
             st->restir = js_num(js_get(rnd, "restir"), st->restir) != 0.0;
+            st->embree = js_num(js_get(rnd, "embree"), st->embree) != 0.0;
             st->bootstrap = (int)js_num(js_get(rnd, "bootstrap"), st->bootstrap);
             st->chains = (int)js_num(js_get(rnd, "chains"), st->chains);
             st->seed = (uint64_t)js_num(js_get(rnd, "seed"), (double)st->seed);

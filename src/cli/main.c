@@ -44,6 +44,7 @@ static void usage(void) {
         "  --sobol               Sobol low-discrepancy sampler (pt/bdpt)\n"
         "  --adaptive            variance-guided adaptive sampling (pt)\n"
         "  --restir              ReSTIR/RIS direct-light resampling preview (pt)\n"
+        "  --no-embree           use the built-in BVH instead of Embree traversal\n"
         "  --gradient LAMBDA     gradient-domain screened-Poisson reconstruction\n"
         "  --denoise [STRENGTH]  guided a-trous denoiser using albedo/normal/depth AOVs\n"
         "  --shutter F           motion blur shutter fraction 0..1 (mesh velocity)\n"
@@ -122,7 +123,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_gradient = 0, have_denoise = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_no_embree = 0, have_gradient = 0, have_denoise = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL, *lpe_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -193,6 +194,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--sobol")) have_sobol = 1;
         else if (!strcmp(a, "--adaptive")) have_adaptive = 1;
         else if (!strcmp(a, "--restir")) have_restir = 1;
+        else if (!strcmp(a, "--no-embree")) have_no_embree = 1;
         else if (!strcmp(a, "--gradient")) { gradient_lambda = (float)atof(NEXT()); have_gradient = 1; }
         else if (!strcmp(a, "--shutter")) st.shutter = (float)atof(NEXT());
         else if (!strcmp(a, "--denoise")) {
@@ -262,6 +264,7 @@ int main(int argc, char **argv) {
     if (have_sobol) st.sobol = 1;
     if (have_adaptive) st.adaptive = 1;
     if (have_restir) st.restir = 1;
+    if (have_no_embree) st.embree = 0;
     if (st.width <= 0 || st.height <= 0 || st.width > 16384 || st.height > 16384) { fprintf(stderr, "nora-cli: bad image size\n"); return 2; }
     if (shader) {
         char *src = read_file(shader);
