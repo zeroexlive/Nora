@@ -205,6 +205,9 @@ typedef struct nora_scene {
     float env_power;                     /* integral of environment luminance over the sphere */
     int built;
     int has_motion;            /* any mesh velocity nonzero (swept BVH) */
+    void *embree_scene;        /* RTCScene when built with Embree, else NULL */
+    int *embree_prim_tri;      /* Embree primID -> triangle index */
+    int use_embree;            /* runtime backend select (default 1 when available) */
 } nora_scene;
 
 nora_scene *nora_scene_create(void);
@@ -276,6 +279,11 @@ typedef struct nora_hit {
     float t, b1, b2;           /* barycentrics of v1 and v2 */
     int tri;
 } nora_hit;
+/* Embree backend (NORA_WITH_EMBREE builds): 1 when compiled in. The scene
+ * builds an RTCScene in nora_scene_build; traversal uses it while
+ * use_embree is set, else the built-in TLAS/BLAS BVH. */
+int nora_embree_available(void);
+void nora_scene_set_embree(nora_scene *s, int on);
 int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit);
 int nora_occluded(const nora_scene *s, const ray3 *r);
 

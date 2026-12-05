@@ -207,6 +207,21 @@ void test_bvh(void) {
     }
     CHECK(mism == 0);
     CHECK(hits > 100);
+    /* Embree and built-in BVH must agree ray for ray */
+    {
+        int emism = 0;
+        printf("  embree available: %d\n", nora_embree_available());
+        for (i = 0; i < 1000; i++) {
+            ray3 r; nora_hit h1, h2; int g1, g2;
+            r.o = v3_make(pcg32_float(&g) * 16 - 8, pcg32_float(&g) * 16 - 8, pcg32_float(&g) * 16 - 8);
+            r.d = v3_norm(v3_make(pcg32_float(&g) - 0.5f, pcg32_float(&g) - 0.5f, pcg32_float(&g) - 0.5f));
+            r.tmin = 0; r.tmax = NORA_INFF; r.time = 0;
+            nora_scene_set_embree(s, 0); g1 = nora_intersect(s, &r, &h1);
+            nora_scene_set_embree(s, 1); g2 = nora_intersect(s, &r, &h2);
+            if (g1 != g2 || (g1 && (h1.tri != h2.tri || fabsf(h1.t - h2.t) > 1e-4f))) emism++;
+        }
+        CHECK(emism == 0);
+    }
     nora_scene_destroy(s);
 }
 

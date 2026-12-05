@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#ifdef NORA_WITH_EMBREE
+#include <embree4/rtcore.h>
+#endif
 
 static void free_real(nora_shader_slot *sl);
 
@@ -33,12 +36,15 @@ nora_scene *nora_scene_create(void) {
     s->cam.up = v3_make(0, 1, 0);
     s->cam.vfov_deg = 40.0f;
     s->env_tex = -1;
+    s->use_embree = 1;
     s->env_intensity = 1.0f;
     strcpy(s->name, "scene");
     return s;
 }
 
+static void free_embree(nora_scene *s);
 static void free_built(nora_scene *s) {
+    free_embree(s);
     free(s->nodes); s->nodes = NULL; s->nnodes = 0;
     free(s->blas_roots); s->blas_roots = NULL; s->tlas_root = -1;
     free(s->prim_idx); s->prim_idx = NULL;
@@ -1423,11 +1429,13 @@ void nora_scene_bounds(const nora_scene *s, v3 *bmin, v3 *bmax) {
 
 void nora_scene_invalidate(nora_scene *s) { s->built = 0; }
 
+static void build_embree(nora_scene *s);
 int nora_scene_build(nora_scene *s) {
     free_built(s);
     if (s->owned) nora_scene_apply_transforms(s);
     nora_scene_bounds(s, &s->bmin, &s->bmax);
     if (build_bvh(s) != 0) return -1;
+    build_embree(s);
     if (build_lights(s) != 0) return -1;
     s->built = 1;
     return 0;
@@ -1549,8 +1557,146 @@ static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) 
     return found;
 }
 
-int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) { return traverse(s, r, hit, 0); }
-int nora_occluded(const nora_scene *s, const ray3 *r) { nora_hit h; return traverse(s, r, &h, 1); }
+/* ------------------------------------------------------------ Embree backend */
+int nora_embree_available(void) {
+#ifdef NORA_WITH_EMBREE
+    return 1;
+#else
+    return 0;
+#endif
+}
+void nora_scene_set_embree(nora_scene *s, int on) { if (s) s->use_embree = on ? 1 : 0; }
+
+#ifdef NORA_WITH_EMBREE
+static RTCDevice embree_device(void) {
+    static RTCDevice dev = NULL;
+    if (!dev) dev = rtcNewDevice(NULL);
+    return dev;
+}
+static void free_embree(nora_scene *s) {
+    if (s->embree_scene) rtcReleaseScene((RTCScene)s->embree_scene);
+    s->embree_scene = NULL;
+    free(s->embree_prim_tri); s->embree_prim_tri = NULL;
+}
+/* One triangle geometry over the live triangles; two time steps when the
+ * scene has motion (vertex velocity from the owning mesh), so Embree
+ * interpolates exactly like the swept BVH displaced-triangle test. */
+static void build_embree(nora_scene *s) {
+    RTCDevice dev;
+    RTCScene scene;
+    RTCGeometry geom;
+    float *verts;
+    unsigned *idx;
+    int i, nlive = 0, steps;
+    free_embree(s);
+    for (i = 0; i < s->ntris; i++) if (tri_live(s, i)) nlive++;
+    if (nlive == 0 || s->npos == 0) return;
+    dev = embree_device();
+    if (!dev) return;
+    scene = rtcNewScene(dev);
+    geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+    steps = s->has_motion ? 2 : 1;
+    rtcSetGeometryTimeStepCount(geom, (unsigned)steps);
+    verts = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
+                                             3 * sizeof(float), (size_t)s->npos);
+    if (!verts) { rtcReleaseGeometry(geom); rtcReleaseScene(scene); return; }
+    for (i = 0; i < s->npos; i++) {
+        verts[3 * i] = s->pos[i].x; verts[3 * i + 1] = s->pos[i].y; verts[3 * i + 2] = s->pos[i].z;
+    }
+    if (steps == 2) {
+        float *v1 = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 1, RTC_FORMAT_FLOAT3,
+                                                     3 * sizeof(float), (size_t)s->npos);
+        v3 *vel = (v3 *)calloc((size_t)s->npos, sizeof(v3));
+        if (!v1 || !vel) { free(vel); rtcReleaseGeometry(geom); rtcReleaseScene(scene); return; }
+        for (i = 0; i < s->ntris; i++) {
+            const nora_tri *t = &s->tris[i];
+            v3 vv;
+            int k;
+            if (!tri_live(s, i) || t->mesh < 0 || t->mesh >= s->nmeshes) continue;
+            vv = s->meshes[t->mesh].velocity;
+            for (k = 0; k < 3; k++) vel[t->v[k]] = vv;
+        }
+        for (i = 0; i < s->npos; i++) {
+            v1[3 * i] = s->pos[i].x + vel[i].x;
+            v1[3 * i + 1] = s->pos[i].y + vel[i].y;
+            v1[3 * i + 2] = s->pos[i].z + vel[i].z;
+        }
+        free(vel);
+    }
+    idx = (unsigned *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
+                                              3 * sizeof(unsigned), (size_t)nlive);
+    s->embree_prim_tri = (int *)malloc(sizeof(int) * (size_t)nlive);
+    if (!idx || !s->embree_prim_tri) {
+        free(s->embree_prim_tri); s->embree_prim_tri = NULL;
+        rtcReleaseGeometry(geom); rtcReleaseScene(scene); return;
+    }
+    nlive = 0;
+    for (i = 0; i < s->ntris; i++) {
+        if (!tri_live(s, i)) continue;
+        idx[3 * nlive] = (unsigned)s->tris[i].v[0];
+        idx[3 * nlive + 1] = (unsigned)s->tris[i].v[1];
+        idx[3 * nlive + 2] = (unsigned)s->tris[i].v[2];
+        s->embree_prim_tri[nlive++] = i;
+    }
+    rtcCommitGeometry(geom);
+    rtcAttachGeometry(scene, geom);
+    rtcReleaseGeometry(geom);
+    rtcCommitScene(scene);
+    s->embree_scene = scene;
+}
+static float ray_time_clamped(const ray3 *r) {
+    float t = r->time;
+    if (!(t >= 0.0f)) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t;
+}
+#else
+static void free_embree(nora_scene *s) { (void)s; }
+static void build_embree(nora_scene *s) { (void)s; }
+#endif
+
+int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
+#ifdef NORA_WITH_EMBREE
+    if (s->use_embree && s->embree_scene) {
+        struct RTCRayHit rh;
+        struct RTCIntersectArguments args;
+        rtcInitIntersectArguments(&args);
+        rh.ray.org_x = r->o.x; rh.ray.org_y = r->o.y; rh.ray.org_z = r->o.z;
+        rh.ray.dir_x = r->d.x; rh.ray.dir_y = r->d.y; rh.ray.dir_z = r->d.z;
+        rh.ray.tnear = r->tmin; rh.ray.tfar = r->tmax;
+        rh.ray.time = ray_time_clamped(r);
+        rh.ray.mask = 0xFFFFFFFFu;
+        rh.ray.id = 0; rh.ray.flags = 0;
+        rh.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+        rh.hit.primID = RTC_INVALID_GEOMETRY_ID;
+        rtcIntersect1((RTCScene)s->embree_scene, &rh, &args);
+        if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID) return 0;
+        hit->t = rh.ray.tfar;
+        hit->b1 = rh.hit.u; hit->b2 = rh.hit.v;
+        hit->tri = s->embree_prim_tri[rh.hit.primID];
+        return 1;
+    }
+#endif
+    return traverse(s, r, hit, 0);
+}
+int nora_occluded(const nora_scene *s, const ray3 *r) {
+#ifdef NORA_WITH_EMBREE
+    if (s->use_embree && s->embree_scene) {
+        struct RTCRay ray;
+        struct RTCOccludedArguments args;
+        rtcInitOccludedArguments(&args);
+        ray.org_x = r->o.x; ray.org_y = r->o.y; ray.org_z = r->o.z;
+        ray.dir_x = r->d.x; ray.dir_y = r->d.y; ray.dir_z = r->d.z;
+        ray.tnear = r->tmin; ray.tfar = r->tmax;
+        ray.time = ray_time_clamped(r);
+        ray.mask = 0xFFFFFFFFu;
+        ray.id = 0; ray.flags = 0;
+        rtcOccluded1((RTCScene)s->embree_scene, &ray, &args);
+        return ray.tfar < 0.0f;
+    }
+#endif
+    { nora_hit h; return traverse(s, r, &h, 1); }
+}
 
 /* ------------------------------------------------------------ instances */
 

@@ -3,6 +3,7 @@ project(Nora VERSION 0.2.0 DESCRIPTION "Physically based renderer with Metropoli
 
 option(NORA_BUILD_GUI "Build the interactive GUI (CUI window layer: X11/OpenGL on Linux, Win32, Cocoa)" ON)
 option(NORA_BUILD_TESTS "Build the unit tests" ON)
+option(NORA_WITH_EMBREE "Use Intel Embree for ray traversal when available" ON)
 option(NORA_WITH_OSL "Also build the C++ shim for the real OpenShadingLanguage (liboslcomp/liboslexec)" OFF)
 option(NORA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
@@ -86,6 +87,17 @@ target_include_directories(nora_core PRIVATE ${NORA_STB_DIR})
 target_link_libraries(nora_core PUBLIC nora_osl nora_graph Threads::Threads)
 nora_warnings(nora_core)
 set_source_files_properties(third_party/obj/obj.c PROPERTIES COMPILE_OPTIONS "$<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-sign-compare>")
+
+if(NORA_WITH_EMBREE)
+    find_package(embree 4 CONFIG QUIET)
+    if(embree_FOUND)
+        message(STATUS "Nora: Embree ${embree_VERSION} found, enabling the Embree traversal backend")
+        target_compile_definitions(nora_core PUBLIC NORA_WITH_EMBREE=1)
+        target_link_libraries(nora_core PUBLIC embree)
+    else()
+        message(STATUS "Nora: Embree not found, using the built-in BVH traversal")
+    endif()
+endif()
 
 if(NORA_WITH_OSL)
     enable_language(CXX)

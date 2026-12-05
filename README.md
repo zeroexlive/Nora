@@ -100,6 +100,9 @@ file carries the render settings).
     wavelength, which gives real dispersion.
 
 **Geometry and materials**
+- Optional Intel Embree 4 traversal backend (`NORA_WITH_EMBREE`, on when found; `--no-embree`
+  or scene `"embree": 0` selects the built-in BVH): one triangle geometry over the live
+  triangles, two time steps for motion blur. Verified ray-for-ray against the BVH in tests; Cornell-glass PT 128x128/64spp 5.07s vs 7.42s built-in on the VM.
 - Two-level instancing BVH: per-mesh BLAS (binned SAH) under a TLAS over mesh bounds when the
   scene has multiple meshes, flat SAH BVH otherwise. Moller-Trumbore intersection.
 - Materials:
