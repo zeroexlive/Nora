@@ -693,6 +693,38 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* EXR layers/deep/crypto, LPE, OCIO */
+    {
+        float rgb[3 * 4] = { 1,0,0, 0,1,0, 0,0,1, 0.5f,0.5f,0.5f };
+        float dep[4] = { 1, 2, 3, 4 };
+        float crypto[4];
+        nora_exr_layer layers[2];
+        FILE *f;
+        int i;
+        for (i = 0; i < 4; i++) crypto[i] = nora_crypto_id("Cube");
+        CHECK(crypto[0] == nora_crypto_id("Cube") && crypto[0] != nora_crypto_id("Sphere"));
+        CHECK(nora_lpe_parse("C.*L") == NORA_LPE_BEAUTY);
+        CHECK(nora_lpe_parse("C<RD>L") == NORA_LPE_DIRECT);
+        CHECK(nora_lpe_parse("C<RD>.*L") == NORA_LPE_INDIRECT);
+        CHECK(nora_lpe_parse("bogus") == NORA_LPE_INVALID);
+        f = fopen("nora_test.ocio", "w");
+        fputs("ocio_profile_version: 2\ncolorspaces:\n  - !<ColorSpace>\n    name: test\n"
+              "    from_reference: !<GroupTransform>\n      children:\n"
+              "        - !<ExponentTransform> {gamma: 2.0}\n", f);
+        fclose(f);
+        {
+            float px[3] = { 0.25f, 0.5f, 1.0f };
+            CHECK(nora_ocio_apply("nora_test.ocio", px, 1) == 0);
+            CHECK(fabsf(px[0] - 0.0625f) < 1e-6f && fabsf(px[2] - 1.0f) < 1e-6f);
+        }
+        if (nora_exr_available()) {
+            layers[0].name = ""; layers[0].rgb = rgb;
+            layers[1].name = "albedo"; layers[1].rgb = rgb;
+            CHECK(nora_write_exr_layers("nora_layers.exr", layers, 2, crypto,
+                                        "{\"Cube\":\"01234567\"}", 2, 2) == 0);
+            CHECK(nora_write_exr_deep("nora_deep.exr", rgb, dep, 2, 2) == 0);
+        }
+    }
     /* OpenVDB density volume */
     if (nora_vdb_available()) {
 #ifdef NORA_WITH_OPENVDB

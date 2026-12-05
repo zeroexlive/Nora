@@ -215,3 +215,132 @@ float *nora_load_image_linear(const char *path, int *w, int *h) {
         return out;
     }
 }
+
+/* --- multi-layer/deep/Cryptomatte EXR, OCIO subset, LPE subset --- */
+#ifdef NORA_WITH_OPENEXR
+#include "exr_shim.h"
+#endif
+int nora_exr_available(void) {
+#ifdef NORA_WITH_OPENEXR
+    return 1;
+#else
+    return 0;
+#endif
+}
+int nora_write_exr_layers(const char *path, const nora_exr_layer *layers, int nlayers,
+                          const float *crypto_ids, const char *crypto_manifest, int w, int h) {
+#ifdef NORA_WITH_OPENEXR
+    return nora_exr_write_layers(path, layers, nlayers,
+                                 crypto_ids, crypto_manifest, w, h);
+#else
+    (void)path; (void)layers; (void)nlayers; (void)crypto_ids; (void)crypto_manifest; (void)w; (void)h;
+    return -1;
+#endif
+}
+int nora_write_exr_deep(const char *path, const float *rgb, const float *depth, int w, int h) {
+#ifdef NORA_WITH_OPENEXR
+    return nora_exr_write_deep(path, rgb, depth, w, h);
+#else
+    (void)path; (void)rgb; (void)depth; (void)w; (void)h;
+    return -1;
+#endif
+}
+float nora_crypto_id(const char *name) {
+    /* MurmurHash3 x86_32, seed 0 */
+    const unsigned char *data = (const unsigned char *)name;
+    size_t len = strlen(name), i;
+    uint32_t h = 0;
+    const uint32_t c1 = 0xcc9e2d51u, c2 = 0x1b873593u;
+    for (i = 0; i + 4 <= len; i += 4) {
+        uint32_t k = (uint32_t)data[i] | ((uint32_t)data[i + 1] << 8) |
+                     ((uint32_t)data[i + 2] << 16) | ((uint32_t)data[i + 3] << 24);
+        k *= c1; k = (k << 15) | (k >> 17); k *= c2;
+        h ^= k; h = (h << 13) | (h >> 19); h = h * 5u + 0xe6546b64u;
+    }
+    {
+        uint32_t k = 0;
+        size_t rem = len & 3;
+        if (rem == 3) k ^= (uint32_t)data[i + 2] << 16;
+        if (rem >= 2) k ^= (uint32_t)data[i + 1] << 8;
+        if (rem >= 1) {
+            k ^= data[i];
+            k *= c1; k = (k << 15) | (k >> 17); k *= c2; h ^= k;
+        }
+    }
+    h ^= (uint32_t)len;
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+    /* uint32_to_float32 conversion: keep exponent in normal range */
+    if ((h & 0x7f800000u) == 0x7f800000u) h ^= 0x00400000u;
+    {
+        float f;
+        memcpy(&f, &h, 4);
+        return f;
+    }
+}
+int nora_ocio_apply(const char *config_path, float *rgb, int npix) {
+    FILE *f = fopen(config_path, "rb");
+    char *doc;
+    long n;
+    float gamma = 0.0f;
+    float mat[16];
+    int has_mat = 0, i;
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 16 * 1024 * 1024) { fclose(f); return -1; }
+    doc = (char *)malloc((size_t)n + 1);
+    if (!doc || fread(doc, 1, (size_t)n, f) != (size_t)n) { free(doc); fclose(f); return -1; }
+    fclose(f);
+    doc[n] = 0;
+    {
+        const char *g = strstr(doc, "gamma:");
+        if (g) gamma = (float)atof(g + 6);
+        const char *m = strstr(doc, "matrix:");
+        if (m) {
+            const char *p = strchr(m, '[');
+            if (p) {
+                int k = 0;
+                p++;
+                while (k < 16 && *p && *p != ']') {
+                    char *e;
+                    double v = strtod(p, &e);
+                    if (e == p) { p++; continue; }
+                    mat[k++] = (float)v;
+                    p = e;
+                }
+                has_mat = k == 16;
+            }
+        }
+    }
+    free(doc);
+    if (!has_mat && gamma <= 0.0f) return -1;
+    for (i = 0; i < npix; i++) {
+        float r = rgb[3 * i], g = rgb[3 * i + 1], b = rgb[3 * i + 2];
+        if (has_mat) {
+            float nr = mat[0] * r + mat[1] * g + mat[2] * b + mat[3];
+            float ng = mat[4] * r + mat[5] * g + mat[6] * b + mat[7];
+            float nb = mat[8] * r + mat[9] * g + mat[10] * b + mat[11];
+            r = nr; g = ng; b = nb;
+        }
+        if (gamma > 0.0f) {
+            r = powf(r > 0.0f ? r : 0.0f, gamma);
+            g = powf(g > 0.0f ? g : 0.0f, gamma);
+            b = powf(b > 0.0f ? b : 0.0f, gamma);
+        }
+        rgb[3 * i] = r; rgb[3 * i + 1] = g; rgb[3 * i + 2] = b;
+    }
+    return 0;
+}
+nora_lpe_kind nora_lpe_parse(const char *expr) {
+    /* Subset: C.*L / beauty, C<RD>L and C<RS>L (direct, one bounce),
+     * C<RD>.*L / C.*<RD>.*L style indirect (two or more bounces). */
+    if (!expr || !*expr) return NORA_LPE_INVALID;
+    if (!strcmp(expr, "beauty") || !strcmp(expr, "C.*L") || !strcmp(expr, "C<.*>L"))
+        return NORA_LPE_BEAUTY;
+    if (strstr(expr, ".*") && strstr(expr, "<R"))
+        return NORA_LPE_INDIRECT;
+    if (!strcmp(expr, "direct") || strstr(expr, "<RD>L") || strstr(expr, "<RS>L") ||
+        strstr(expr, "<R>L"))
+        return NORA_LPE_DIRECT;
+    if (!strcmp(expr, "indirect")) return NORA_LPE_INDIRECT;
+    return NORA_LPE_INVALID;
+}

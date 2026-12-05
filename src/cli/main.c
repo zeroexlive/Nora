@@ -53,6 +53,10 @@ static void usage(void) {
         "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
         "  --aov PREFIX          write AOV PFMs: albedo/normal/depth/position/uv/object-id/material-id + crypto manifest\n"
         "  --lpe PREFIX          write PREFIX-direct.pfm and PREFIX-indirect.pfm light-path passes\n"
+        "  --aov-exr FILE.exr    multi-layer EXR: beauty+AOVs+Cryptomatte (OpenEXR builds)\n"
+        "  --deep-exr FILE.exr   deep scanline EXR, one sample/pixel (OpenEXR builds)\n"
+        "  --lpe-pass EXPR=FILE  LPE subset pass (C.*L, C<RD>L, C<RD>.*L), repeatable\n"
+        "  --ocio FILE.ocio      OCIO subset: apply first gamma/matrix to output\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -135,6 +139,8 @@ int main(int argc, char **argv) {
     const char *scene_arg = "cornell", *outputs[8], *shader = NULL, *graph = NULL, *material = NULL;
     int nout = 0, i, quiet = 0, dump_osl = 0;
     const char *cam_type = NULL, *materialx = NULL, *volume = NULL;
+    const char *aov_exr = NULL, *deep_exr = NULL, *ocio = NULL, *lpe_passes[8];
+    int nlpe_passes = 0;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
     int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0, have_hetero = 0;
@@ -221,6 +227,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
         else if (!strcmp(a, "--aov")) aov_prefix = NEXT();
         else if (!strcmp(a, "--lpe")) lpe_prefix = NEXT();
+        else if (!strcmp(a, "--aov-exr")) aov_exr = NEXT();
+        else if (!strcmp(a, "--deep-exr")) deep_exr = NEXT();
+        else if (!strcmp(a, "--ocio")) ocio = NEXT();
+        else if (!strcmp(a, "--lpe-pass")) { if (nlpe_passes < 8) lpe_passes[nlpe_passes++] = NEXT(); else NEXT(); }
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -424,6 +434,10 @@ int main(int argc, char **argv) {
                    stats.b, stats.elapsed > 0.0 ? (double)stats.samples / stats.elapsed : 0.0);
         printf("\n");
     }
+    if (ocio && nora_ocio_apply(ocio, img, st.width * st.height) != 0) {
+        fprintf(stderr, "nora-cli: OCIO config %s has no gamma/matrix transform\n", ocio);
+        return 1;
+    }
     for (i = 0; i < nout; i++) {
         if (nora_write_image(outputs[i], img, st.width, st.height, exposure, tm) != 0) {
             fprintf(stderr, "nora-cli: cannot write %s\n", outputs[i]);
@@ -493,6 +507,117 @@ int main(int argc, char **argv) {
         nora_write_pfm(path, indirect, st.width, st.height);
         if (!quiet) printf("nora: wrote LPE passes %s-{direct,indirect}.pfm\n", lpe_prefix);
         free(direct); free(indirect);
+    }
+    if (aov_exr || deep_exr) {
+        size_t np = (size_t)st.width * st.height;
+        float *bufs[7];
+        nora_aov_set set;
+        int bi;
+        for (bi = 0; bi < 7; bi++) bufs[bi] = (float *)malloc(sizeof(float) * 3 * np);
+        set.albedo = bufs[0]; set.normal = bufs[1]; set.depth = bufs[2];
+        set.position = bufs[3]; set.uv = bufs[4]; set.object_id = bufs[5]; set.material_id = bufs[6];
+        if (!bufs[0] || nora_render_aovs_ex(s, &st, &set) != 0) {
+            fprintf(stderr, "nora-cli: AOV render failed\n");
+            return 1;
+        }
+        if (aov_exr) {
+            nora_exr_layer layers[8];
+            float *crypto = (float *)malloc(sizeof(float) * np);
+            char manifest[4096];
+            size_t mo = 0, px;
+            int mi;
+            layers[0].name = ""; layers[0].rgb = img;
+            layers[1].name = "albedo"; layers[1].rgb = bufs[0];
+            layers[2].name = "normal"; layers[2].rgb = bufs[1];
+            layers[3].name = "depth"; layers[3].rgb = bufs[2];
+            layers[4].name = "position"; layers[4].rgb = bufs[3];
+            layers[5].name = "uv"; layers[5].rgb = bufs[4];
+            layers[6].name = "object_id"; layers[6].rgb = bufs[5];
+            layers[7].name = "material_id"; layers[7].rgb = bufs[6];
+            /* crypto id per pixel from object-id colour match is lossy;
+             * use first-hit object index encoded in object_id R channel
+             * via nearest manifest colour is skipped: id from depth-free
+             * hash of pixel object colour. */
+            for (px = 0; px < np; px++) {
+                char key[64];
+                snprintf(key, sizeof key, "%.4f,%.4f,%.4f",
+                         bufs[5][3 * px], bufs[5][3 * px + 1], bufs[5][3 * px + 2]);
+                crypto[px] = nora_crypto_id(key);
+            }
+            mo += (size_t)snprintf(manifest + mo, sizeof manifest - mo, "{");
+            for (mi = 0; mi < s->nmeshes && mo < sizeof manifest - 128; mi++) {
+                v3 c = nora_id_color(s->meshes[mi].name);
+                char key[64];
+                uint32_t bits;
+                float id;
+                snprintf(key, sizeof key, "%.4f,%.4f,%.4f", c.x, c.y, c.z);
+                id = nora_crypto_id(key);
+                memcpy(&bits, &id, 4);
+                mo += (size_t)snprintf(manifest + mo, sizeof manifest - mo,
+                                       "%s\"%s\":\"%08x\"", mi ? "," : "", s->meshes[mi].name, bits);
+            }
+            snprintf(manifest + mo, sizeof manifest - mo, "}");
+            if (nora_write_exr_layers(aov_exr, layers, 8, crypto, manifest, st.width, st.height) != 0) {
+                fprintf(stderr, "nora-cli: multi-layer EXR unavailable (OpenEXR not compiled in)\n");
+                return 1;
+            }
+            if (!quiet) printf("nora: wrote multi-layer EXR %s\n", aov_exr);
+            free(crypto);
+        }
+        if (deep_exr) {
+            float *dep = (float *)malloc(sizeof(float) * np);
+            size_t px;
+            for (px = 0; px < np; px++) dep[px] = bufs[2][3 * px];
+            if (nora_write_exr_deep(deep_exr, img, dep, st.width, st.height) != 0) {
+                fprintf(stderr, "nora-cli: deep EXR unavailable (OpenEXR not compiled in)\n");
+                return 1;
+            }
+            if (!quiet) printf("nora: wrote deep EXR %s\n", deep_exr);
+            free(dep);
+        }
+        for (bi = 0; bi < 7; bi++) free(bufs[bi]);
+    }
+    if (nlpe_passes > 0) {
+        size_t np = (size_t)st.width * st.height;
+        float *direct = (float *)malloc(sizeof(float) * 3 * np);
+        nora_settings dst = st;
+        int pi;
+        dst.max_depth = 1;
+        dst.integrator = NORA_INT_PT;
+        if (!direct || nora_render_blocking(s, &dst, direct, NULL) != 0) {
+            fprintf(stderr, "nora-cli: LPE render failed\n");
+            return 1;
+        }
+        for (pi = 0; pi < nlpe_passes; pi++) {
+            const char *eq = strchr(lpe_passes[pi], '=');
+            char expr[128];
+            nora_lpe_kind kind;
+            size_t el, k;
+            if (!eq) { fprintf(stderr, "nora-cli: --lpe-pass needs EXPR=FILE\n"); return 2; }
+            el = (size_t)(eq - lpe_passes[pi]);
+            if (el >= sizeof expr) el = sizeof expr - 1;
+            memcpy(expr, lpe_passes[pi], el); expr[el] = 0;
+            kind = nora_lpe_parse(expr);
+            if (kind == NORA_LPE_INVALID) {
+                fprintf(stderr, "nora-cli: unsupported LPE expression %s\n", expr);
+                return 2;
+            }
+            if (kind == NORA_LPE_BEAUTY) {
+                nora_write_image(eq + 1, img, st.width, st.height, exposure, tm);
+            } else if (kind == NORA_LPE_DIRECT) {
+                nora_write_image(eq + 1, direct, st.width, st.height, exposure, tm);
+            } else {
+                float *ind = (float *)malloc(sizeof(float) * 3 * np);
+                for (k = 0; k < 3 * np; k++) {
+                    ind[k] = img[k] - direct[k];
+                    if (ind[k] < 0.0f) ind[k] = 0.0f;
+                }
+                nora_write_image(eq + 1, ind, st.width, st.height, exposure, tm);
+                free(ind);
+            }
+            if (!quiet) printf("nora: wrote LPE pass %s -> %s\n", expr, eq + 1);
+        }
+        free(direct);
     }
     free(img);
     nora_scene_destroy(s);

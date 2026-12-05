@@ -71,6 +71,9 @@ file carries the render settings).
   with many emitters spend shadow rays on the lights that matter from each shading point.
 - Nishita-style analytic sky (`--sky ELEV,AZIM[,TURB]`) and thin-film interference (`film_thickness` nm on conductor/Disney).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
+- Multi-layer EXR with Cryptomatte channels + manifest (`--aov-exr`) and deep scanline
+  EXR (`--deep-exr`, one sample/pixel) via optional OpenEXR; LPE subset passes
+  (`--lpe-pass 'C<RD>L=out.pfm'`); OCIO subset gamma/matrix (`--ocio`).
 - OpenVDB density volumes (`--volume FILE.vdb`, optional `NORA_WITH_OPENVDB`):
   density grid drives delta-tracking heterogeneous media.
 - USD import subset: USDA Mesh/Sphere/Cube prims (points, indices, normals, UVs,

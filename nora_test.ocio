@@ -1,0 +1,7 @@
+ocio_profile_version: 2
+colorspaces:
+  - !<ColorSpace>
+    name: test
+    from_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {gamma: 2.0}
