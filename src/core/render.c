@@ -3740,3 +3740,63 @@ int nora_gradient_reconstruct(float *img, int w, int h, float lambda) {
     return 0;
 }
 
+
+int nora_render_bake(const nora_scene *scene, const nora_settings *st, float *rgb) {
+    int W = st->width, H = st->height, x, y, spp = st->spp > 0 ? st->spp : 16;
+    if (!scene || !rgb || W <= 0 || H <= 0) return -1;
+    memset(rgb, 0, sizeof(float) * 3 * (size_t)W * H);
+    for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
+        float u = (x + 0.5f) / W, v = 1.0f - (y + 0.5f) / H;
+        int ti, found = -1;
+        float ba = 0, bb = 0, bc = 0;
+        for (ti = 0; ti < scene->ntris; ti++) {
+            const nora_tri *tr = &scene->tris[ti];
+            float u0, v0, u1, v1, u2, v2, den;
+            if (tr->t[0] < 0 || tr->t[1] < 0 || tr->t[2] < 0) continue;
+            u0 = scene->uv[2 * tr->t[0]]; v0 = scene->uv[2 * tr->t[0] + 1];
+            u1 = scene->uv[2 * tr->t[1]]; v1 = scene->uv[2 * tr->t[1] + 1];
+            u2 = scene->uv[2 * tr->t[2]]; v2 = scene->uv[2 * tr->t[2] + 1];
+            den = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2);
+            if (fabsf(den) < 1e-12f) continue;
+            ba = ((v1 - v2) * (u - u2) + (u2 - u1) * (v - v2)) / den;
+            bb = ((v2 - v0) * (u - u2) + (u0 - u2) * (v - v2)) / den;
+            bc = 1.0f - ba - bb;
+            if (ba >= -1e-4f && bb >= -1e-4f && bc >= -1e-4f) { found = ti; break; }
+        }
+        if (found < 0) continue;
+        {
+            const nora_tri *tr = &scene->tris[found];
+            v3 p = v3_add(v3_add(v3_scale(scene->pos[tr->v[0]], ba),
+                                 v3_scale(scene->pos[tr->v[1]], bb)),
+                          v3_scale(scene->pos[tr->v[2]], bc));
+            v3 n = v3_norm(v3_cross(v3_sub(scene->pos[tr->v[1]], scene->pos[tr->v[0]]),
+                                         v3_sub(scene->pos[tr->v[2]], scene->pos[tr->v[0]])));
+            v3 acc = v3_make(0, 0, 0);
+            uint32_t seed = 2166136261u ^ (uint32_t)(y * W + x);
+            int si;
+            v3 tang = fabsf(n.y) < 0.9f ? v3_norm(v3_cross(v3_make(0,1,0), n))
+                                        : v3_norm(v3_cross(v3_make(1,0,0), n));
+            v3 bit = v3_cross(n, tang);
+            for (si = 0; si < spp; si++) {
+                float r1, r2, phi, ct, sth;
+                v3 dir;
+                ray3 sr;
+                seed = seed * 1664525u + 1013904223u; r1 = (seed >> 8) / 16777216.0f;
+                seed = seed * 1664525u + 1013904223u; r2 = (seed >> 8) / 16777216.0f;
+                phi = 6.2831853f * r1; ct = sqrtf(r2); sth = sqrtf(1.0f - r2);
+                dir = v3_norm(v3_add(v3_add(v3_scale(tang, sth * cosf(phi)),
+                                                 v3_scale(bit, sth * sinf(phi))),
+                                          v3_scale(n, ct)));
+                sr.o = v3_add(p, v3_scale(n, 1e-4f)); sr.d = dir;
+                sr.tmin = 1e-4f; sr.tmax = 1e30f; sr.time = 0; sr.vis = 2;
+                if (!nora_occluded(scene, &sr))
+                    acc = v3_add(acc, nora_scene_env_radiance(scene, dir));
+            }
+            acc = v3_scale(acc, 1.0f / spp);
+            rgb[3 * (y * W + x)] = acc.x;
+            rgb[3 * (y * W + x) + 1] = acc.y;
+            rgb[3 * (y * W + x) + 2] = acc.z;
+        }
+    }
+    return 0;
+}

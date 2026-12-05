@@ -73,6 +73,7 @@ file carries the render settings).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
 - Nested dielectrics (material `priority`, medium stack with relative IOR),
   visibility masks per mesh (camera/shadow/diffuse/specular), texture cache stats.
+- Bake camera (`--bake`): lighting baked into UV space.
 - Tile rendering (`--tiles NX,NY`, `--tile X,Y,W,H` for distributed workers),
   display filters (`--display-filter vignette|grain|sharpen[:amount]`), `--profile`.
 - Shared-geometry instancing API (transform + material override), per-vertex
