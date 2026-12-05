@@ -415,7 +415,9 @@ const char *nora_mesh_format_extensions(void);               /* file-dialog filt
 /* OBJ/MTL import (third_party/obj, MIT). Returns NULL and fills err on failure. */
 nora_scene *nora_scene_load_obj(const char *path, char *err, size_t errcap);
 nora_scene *nora_scene_load_mesh(const char *path, char *err, size_t errcap);
-/* USDA subset import (Mesh/Sphere/Cube prims). */
+/* USD import: OpenUSD library when built in (USDA/USDC/USD + composition),
+ * otherwise a USDA subset parser (Mesh/Sphere/Cube prims). */
+int nora_usd_available(void);
 nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap);
 int nora_alembic_available(void);
 nora_scene *nora_scene_load_alembic(const char *path, char *err, size_t errcap);

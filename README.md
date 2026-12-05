@@ -97,10 +97,15 @@ file carries the render settings).
   fallback.
 - OpenVDB density volumes (`--volume FILE.vdb`, optional `NORA_WITH_OPENVDB`):
   density grid drives delta-tracking heterogeneous media.
-- USD import subset: USDA Mesh/Sphere/Cube prims (points, indices, normals, UVs,
-  translate, preview-surface colour). Alembic `.abc` poly-mesh import is
-  available when built against the Alembic library. Binary USDC and a full
-  Hydra delegate remain open. glTF embedded (bufferView/data-URI) images and
+- USD import: when built against OpenUSD (`NORA_WITH_USD`, found via
+  `find_package(pxr)` or `NORA_USD_INCLUDE_DIRS`/`NORA_USD_LIBRARIES`), stages
+  are opened through the USD library, so binary USDC, `.usd`, and composition
+  arcs work (Mesh/Sphere/Cube prims, world transforms, normals, UVs,
+  preview-surface/display colour). Without OpenUSD, a USDA subset parser
+  handles Mesh/Sphere/Cube prims. With OpenUSD imaging available, the HdNora
+  Hydra render delegate (`integrations/hydra/`) is built as `libhdNora.so`.
+  Alembic `.abc` poly-mesh import is available when built against the Alembic
+  library. glTF embedded (bufferView/data-URI) images and
   sparse accessors supported.
 - MaterialX import (`--materialx FILE.mtlx`): standard_surface/open_pbr_surface
   mapped to Disney/OpenPBR materials, with base-colour node-graph evaluation

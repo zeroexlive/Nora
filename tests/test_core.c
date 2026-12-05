@@ -903,6 +903,11 @@ void test_render(void) {
               "}\n"
               "def Sphere \"Ball\" { double radius = 0.5 }\n", f);
         fclose(f);
+#ifdef NORA_WITH_USD
+        CHECK(nora_usd_available() == 1);
+#else
+        CHECK(nora_usd_available() == 0);
+#endif
         us = nora_scene_load_mesh("nora_test.usda", err, sizeof err);
         CHECK(us != NULL);
         if (us) {
