@@ -112,3 +112,44 @@ extern "C" int nora_exr_write_deep(const char *path, const float *rgb, const flo
         return -1;
     }
 }
+
+extern "C" int nora_exr_write_deep_samples(const char *path, const unsigned int *counts_in,
+                                           const float *z, const float *rgba, int w, int h) {
+    try {
+        Header header(w, h);
+        const char *ch[5] = { "Z", "R", "G", "B", "A" };
+        for (int c = 0; c < 5; c++) header.channels().insert(ch[c], Channel(FLOAT));
+        DeepScanLineOutputFile file(path, header);
+        std::vector<unsigned int> counts(counts_in, counts_in + (size_t)w * h);
+        size_t total = 0;
+        for (size_t i = 0; i < (size_t)w * h; i++) total += counts[i];
+        std::vector<float> samples(total * 5);
+        for (size_t i = 0; i < total; i++) {
+            samples[i * 5 + 0] = z[i];
+            samples[i * 5 + 1] = rgba[i * 4 + 0];
+            samples[i * 5 + 2] = rgba[i * 4 + 1];
+            samples[i * 5 + 3] = rgba[i * 4 + 2];
+            samples[i * 5 + 4] = rgba[i * 4 + 3];
+        }
+        DeepFrameBuffer fb;
+        fb.insertSampleCountSlice(Slice(UINT, (char *)counts.data(), sizeof(unsigned int),
+                                        sizeof(unsigned int) * w));
+        static thread_local std::vector<float *> chan_ptrs[5];
+        for (int c = 0; c < 5; c++) {
+            chan_ptrs[c].resize((size_t)w * h);
+            size_t off = 0;
+            for (size_t i = 0; i < (size_t)w * h; i++) {
+                chan_ptrs[c][i] = total ? &samples[off * 5 + c] : nullptr;
+                off += counts[i];
+            }
+            fb.insert(ch[c], DeepSlice(FLOAT, (char *)chan_ptrs[c].data(),
+                                       sizeof(float *), sizeof(float *) * w,
+                                       sizeof(float) * 5));
+        }
+        file.setFrameBuffer(fb);
+        file.writePixels(h);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}

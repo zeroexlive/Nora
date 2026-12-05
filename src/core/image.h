@@ -26,6 +26,9 @@ int nora_exr_available(void);
 int nora_write_exr_layers(const char *path, const nora_exr_layer *layers, int nlayers,
                           const float *crypto_ids, const char *crypto_manifest, int w, int h);
 int nora_write_exr_deep(const char *path, const float *rgb, const float *depth, int w, int h);
+/* Multi-sample deep EXR: counts per pixel, packed z + rgba samples. */
+int nora_write_exr_deep_samples(const char *path, const unsigned int *counts,
+                                const float *z, const float *rgba, int w, int h);
 /* Cryptomatte id: MurmurHash3_32(name) as float32 bits (uint32_to_float32). */
 float nora_crypto_id(const char *name);
 /* OCIO subset: applies first gamma/matrix transform found in config. 0 ok. */
