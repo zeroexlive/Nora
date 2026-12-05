@@ -18,6 +18,18 @@ typedef enum nora_mat_type {
 
 extern const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT];
 
+/* Many-light tree node (Conty & Kulla 2018 style): BVH over emitter
+ * triangles aggregating power, bounds and emission cone. Leaves hold one
+ * light (start/count into light_tris, which build reorders by partition). */
+typedef struct nora_light_node {
+    v3 bmin, bmax;
+    v3 axis;            /* power-weighted mean emission direction */
+    float power;        /* sum of area * luminance(emission) */
+    float cone_cos;     /* cos of cone half-angle around axis */
+    int left, right;    /* child node indices, -1 at leaves */
+    int start, count;   /* light range */
+} nora_light_node;
+
 typedef struct nora_material {
     char name[64];
     nora_mat_type type;
@@ -149,7 +161,9 @@ typedef struct nora_scene {
     v3 bmin, bmax;
     int *light_tris; int nlights;
     float *light_cdf;                    /* nlights + 1 */
-    float *tri_light_prob;               /* per triangle selection probability (0 if not a light) */
+    float *tri_light_prob;               /* per triangle power-proportional prob (fallback) */
+    int *tri_light_idx;                  /* per triangle light index or -1 */
+    nora_light_node *light_nodes; int nlight_nodes;
     float env_prob;                      /* probability of picking the environment in NEE */
     /* environment map importance distribution (built by nora_scene_build):
      * a luminance x sin(theta) weight map over env_dw x env_dh texels, sampled
@@ -248,6 +262,12 @@ int nora_scene_set_sky(nora_scene *s, float sun_elevation_deg, float sun_azimuth
 int nora_scene_has_env(const nora_scene *s);
 v3 nora_scene_env_radiance(const nora_scene *s, v3 dir);
 float nora_scene_env_pdf(const nora_scene *s, v3 dir);   /* directional pdf, without env_prob */
+/* Many-light tree: choose an emitter triangle for shading point p.
+ * Returns light index (into light_tris) or -1; *pdf is the conditional
+ * selection probability (mesh-light branch only, without env_prob). */
+int nora_scene_sample_light(const nora_scene *s, v3 p, float u, float *pdf);
+/* Conditional probability the tree selects triangle tri from point p. */
+float nora_scene_light_pdf(const nora_scene *s, v3 p, int tri);
 /* Samples an environment direction from u0, u1 in [0,1); writes the direction
  * and its directional pdf (without env_prob). Returns 0 when there is no
  * environment light. Needs a built scene for map importance sampling. */

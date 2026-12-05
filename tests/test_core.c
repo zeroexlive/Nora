@@ -411,6 +411,57 @@ void test_render(void) {
         nora_render_destroy(r);
     }
     nora_scene_destroy(s);
+    /* many-light tree: pdfs sum to one, nearby lights sampled more */
+    {
+        nora_scene *ls = nora_scene_create();
+        nora_material em;
+        int gx, gy, mesh, i2, near_hits = 0, far_hits = 0;
+        double pdf_sum = 0.0;
+        v3 p = v3_make(0.5f, 0.5f, 2.0f);
+        memset(&em, 0, sizeof em);
+        strcpy(em.name, "Emit");
+        em.type = NORA_MAT_DIFFUSE; em.color = v3_make(1, 1, 1);
+        em.emission = v3_make(1, 1, 1); em.emission_strength = 1.0f;
+        em.color_tex = em.normal_tex = -1; em.ior = 1.5f;
+        nora_scene_add_material(ls, &em);
+        mesh = nora_scene_add_mesh(ls, "Lights", 0, 0);
+        for (gy = 0; gy < 8; gy++) for (gx = 0; gx < 8; gx++) {
+            float x = gx * 2.0f, y = gy * 2.0f;
+            int base = ls->npos;
+            nora_tri t;
+            nora_scene_add_pos(ls, v3_make(x, y, 0));
+            nora_scene_add_pos(ls, v3_make(x + 1, y, 0));
+            nora_scene_add_pos(ls, v3_make(x, y + 1, 0));
+            memset(&t, 0, sizeof t);
+            t.mat = 0; t.mesh = mesh;
+            t.v[0] = base; t.v[1] = base + 1; t.v[2] = base + 2;
+            t.n[0] = t.n[1] = t.n[2] = -1; t.t[0] = t.t[1] = t.t[2] = -1;
+            nora_scene_add_tri(ls, &t);
+        }
+        ls->meshes[mesh].tri_count = ls->ntris;
+        CHECK(nora_scene_build(ls) == 0);
+        CHECK(ls->nlights == 64 && ls->nlight_nodes > 64);
+        for (i2 = 0; i2 < ls->ntris; i2++) pdf_sum += nora_scene_light_pdf(ls, p, i2);
+        CHECK_NEAR(pdf_sum, 1.0, 1e-4);
+        for (i2 = 0; i2 < 20000; i2++) {
+            float u = (i2 + 0.5f) / 20000.0f, pdf = 0.0f;
+            int li = nora_scene_sample_light(ls, p, u, &pdf);
+            CHECK(li >= 0 && pdf > 0.0f);
+            CHECK_NEAR(pdf, nora_scene_light_pdf(ls, p, ls->light_tris[li]), 1e-6);
+            if (ls->light_tris[li] == 0) near_hits++;
+            if (ls->light_tris[li] == 63) far_hits++;
+            if (i2 > 10) break;   /* pdf-consistency spot check only */
+        }
+        for (i2 = 0; i2 < 20000; i2++) {
+            float pdf = 0.0f;
+            int li = nora_scene_sample_light(ls, p, (i2 + 0.5f) / 20000.0f, &pdf);
+            if (ls->light_tris[li] == 0) near_hits++;
+            if (ls->light_tris[li] == 63) far_hits++;
+        }
+        printf("  light tree: near %d far %d of 20000\n", near_hits, far_hits);
+        CHECK(near_hits > far_hits * 4);
+        nora_scene_destroy(ls);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);
