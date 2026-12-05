@@ -250,6 +250,17 @@ int nora_write_exr_layers(const char *path, const nora_exr_layer *layers, int nl
     return -1;
 #endif
 }
+int nora_write_exr_deep_samples(const char *path, const unsigned int *counts,
+                                const float *z, const float *rgba, int w, int h) {
+#ifdef NORA_WITH_OPENEXR
+    extern int nora_exr_write_deep_samples(const char *, const unsigned int *,
+                                           const float *, const float *, int, int);
+    return nora_exr_write_deep_samples(path, counts, z, rgba, w, h);
+#else
+    (void)path; (void)counts; (void)z; (void)rgba; (void)w; (void)h;
+    return -1;
+#endif
+}
 int nora_write_exr_deep(const char *path, const float *rgb, const float *depth, int w, int h) {
 #ifdef NORA_WITH_OPENEXR
     return nora_exr_write_deep(path, rgb, depth, w, h);
