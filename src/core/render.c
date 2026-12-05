@@ -2929,6 +2929,13 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
         if (!r->boot_I || !r->boot_cdf) { nora_render_destroy(r); return NULL; }
     }
     r->target = (int64_t)r->st.spp * (int64_t)npix;
+    if (st->crop_x1 > st->crop_x0 && st->crop_y1 > st->crop_y0 &&
+        integrator_is_ptlike(r->st.integrator)) {
+        r->region_x0 = st->crop_x0 < 0 ? 0 : st->crop_x0;
+        r->region_y0 = st->crop_y0 < 0 ? 0 : st->crop_y0;
+        r->region_x1 = st->crop_x1 > st->width ? st->width : st->crop_x1;
+        r->region_y1 = st->crop_y1 > st->height ? st->height : st->crop_y1;
+    }
     return r;
 }
 
@@ -3212,6 +3219,35 @@ int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float
     nora_render_resolve(r, rgb);
     if (stats) nora_render_get_stats(r, stats);
     nora_render_destroy(r);
+    return 0;
+}
+
+int nora_render_tiles(const nora_scene *scene, const nora_settings *st, int nx, int ny, float *rgb) {
+    int tx, ty;
+    size_t np = (size_t)st->width * st->height;
+    float *tile;
+    if (!scene || !st || !rgb || nx < 1 || ny < 1) return -1;
+    tile = (float *)malloc(sizeof(float) * 3 * np);
+    if (!tile) return -1;
+    memset(rgb, 0, sizeof(float) * 3 * np);
+    for (ty = 0; ty < ny; ty++) {
+        for (tx = 0; tx < nx; tx++) {
+            nora_settings ts = *st;
+            int x, y;
+            ts.integrator = NORA_INT_PT;
+            ts.crop_x0 = tx * st->width / nx;
+            ts.crop_x1 = (tx + 1) * st->width / nx;
+            ts.crop_y0 = ty * st->height / ny;
+            ts.crop_y1 = (ty + 1) * st->height / ny;
+            if (nora_render_blocking(scene, &ts, tile, NULL) != 0) { free(tile); return -1; }
+            for (y = ts.crop_y0; y < ts.crop_y1; y++)
+                for (x = ts.crop_x0; x < ts.crop_x1; x++) {
+                    size_t i = ((size_t)y * st->width + x) * 3;
+                    rgb[i] = tile[i]; rgb[i + 1] = tile[i + 1]; rgb[i + 2] = tile[i + 2];
+                }
+        }
+    }
+    free(tile);
     return 0;
 }
 

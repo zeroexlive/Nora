@@ -31,6 +31,7 @@ typedef struct nora_settings {
     int restir;                /* ReSTIR/RIS direct-light resampling preview (PT) */
     float shutter;             /* motion blur shutter fraction 0..1 (0 = off) */
     int embree;                /* use Embree traversal when available (default 1) */
+    int crop_x0, crop_y0, crop_x1, crop_y1;  /* tile crop; x1<=x0 = full frame */
 } nora_settings;
 
 void nora_settings_default(nora_settings *s);
@@ -73,6 +74,10 @@ int nora_render_set_spp(nora_render *r, int spp);
  * the render cannot do region updates (caller falls back to a full restart).
  * The caller must have applied the scene edit; indirect light from the edit
  * outside the rect is not updated, so pass a conservative rect. */
+/* Tile rendering: renders nx*ny tiles independently (PT) and composites.
+ * Each tile is the same crop a distributed worker would render with
+ * crop_x0..crop_y1 set. Returns 0 on success. */
+int nora_render_tiles(const nora_scene *scene, const nora_settings *st, int nx, int ny, float *rgb);
 int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1);
 void nora_render_set_time_limit(nora_render *r, float seconds);
 void nora_render_wait(nora_render *r);

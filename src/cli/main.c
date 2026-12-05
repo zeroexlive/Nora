@@ -57,6 +57,10 @@ static void usage(void) {
         "  --deep-exr FILE.exr   deep scanline EXR, one sample/pixel (OpenEXR builds)\n"
         "  --lpe-pass EXPR=FILE  LPE subset pass (C.*L, C<RD>L, C<RD>.*L), repeatable\n"
         "  --ocio FILE.ocio      OCIO subset: apply first gamma/matrix to output\n"
+        "  --tile X,Y,W,H        render only this tile (distributed worker)\n"
+        "  --tiles NX,NY         tile rendering: independent tiles composited\n"
+        "  --display-filter KIND[:AMOUNT]  vignette|grain|sharpen\n"
+        "  --profile             print profiling summary\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -140,7 +144,8 @@ int main(int argc, char **argv) {
     int nout = 0, i, quiet = 0, dump_osl = 0;
     const char *cam_type = NULL, *materialx = NULL, *volume = NULL;
     const char *aov_exr = NULL, *deep_exr = NULL, *ocio = NULL, *lpe_passes[8];
-    int nlpe_passes = 0;
+    int nlpe_passes = 0, profile = 0, tiles_nx = 0, tiles_ny = 0;
+    const char *display_filter = NULL;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
     int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0, have_hetero = 0;
@@ -231,6 +236,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--deep-exr")) deep_exr = NEXT();
         else if (!strcmp(a, "--ocio")) ocio = NEXT();
         else if (!strcmp(a, "--lpe-pass")) { if (nlpe_passes < 8) lpe_passes[nlpe_passes++] = NEXT(); else NEXT(); }
+        else if (!strcmp(a, "--tile")) {
+            int tx, ty, tw, th;
+            if (sscanf(NEXT(), "%d,%d,%d,%d", &tx, &ty, &tw, &th) == 4) {
+                cli.crop_x0 = tx; cli.crop_y0 = ty; cli.crop_x1 = tx + tw; cli.crop_y1 = ty + th;
+            }
+        }
+        else if (!strcmp(a, "--tiles")) sscanf(NEXT(), "%d,%d", &tiles_nx, &tiles_ny);
+        else if (!strcmp(a, "--display-filter")) display_filter = NEXT();
+        else if (!strcmp(a, "--profile")) profile = 1;
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -283,6 +297,8 @@ int main(int argc, char **argv) {
     if (have_sobol) st.sobol = 1;
     if (have_adaptive) st.adaptive = 1;
     if (have_restir) st.restir = 1;
+    st.crop_x0 = cli.crop_x0; st.crop_y0 = cli.crop_y0;
+    st.crop_x1 = cli.crop_x1; st.crop_y1 = cli.crop_y1;
     if (have_no_embree) st.embree = 0;
     if (st.width <= 0 || st.height <= 0 || st.width > 16384 || st.height > 16384) { fprintf(stderr, "nora-cli: bad image size\n"); return 2; }
     if (shader) {
@@ -358,6 +374,27 @@ int main(int argc, char **argv) {
     if (no_render) { nora_scene_destroy(s); return 0; }
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }
     hash = nora_scene_hash(s);
+    if (tiles_nx > 0 && tiles_ny > 0) {
+        float *timg = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+        double t0 = ntime_now();
+        int oi;
+        if (!timg || nora_render_tiles(s, &st, tiles_nx, tiles_ny, timg) != 0) {
+            fprintf(stderr, "nora-cli: tile rendering failed\n");
+            return 1;
+        }
+        if (display_filter) {
+            char kind[32]; float amt = 0.5f;
+            if (sscanf(display_filter, "%31[^:]:%f", kind, &amt) >= 1)
+                nora_display_filter(timg, st.width, st.height, kind, amt);
+        }
+        for (oi = 0; oi < nout; oi++) nora_write_image(outputs[oi], timg, st.width, st.height, exposure, tm);
+        if (!quiet) printf("nora: %dx%d tiles in %.2f s\n", tiles_nx, tiles_ny, ntime_now() - t0);
+        if (profile) printf("profile: tiles=%dx%d spp=%d threads=%d elapsed=%.3fs\n",
+                            tiles_nx, tiles_ny, st.spp, st.threads, ntime_now() - t0);
+        free(timg);
+        nora_scene_destroy(s);
+        return 0;
+    }
     if (resume) {
         char err[512];
         r = nora_render_load_checkpoint(s, hash, resume, have_threads ? cli.threads : st.threads, err, sizeof err);
@@ -433,6 +470,20 @@ int main(int argc, char **argv) {
                    100.0 * stats.acceptance, 100.0 * stats.acceptance_large, 100.0 * stats.acceptance_small,
                    stats.b, stats.elapsed > 0.0 ? (double)stats.samples / stats.elapsed : 0.0);
         printf("\n");
+    }
+    if (display_filter) {
+        char kind[32]; float amt = 0.5f;
+        if (sscanf(display_filter, "%31[^:]:%f", kind, &amt) < 1 ||
+            nora_display_filter(img, st.width, st.height, kind, amt) != 0) {
+            fprintf(stderr, "nora-cli: unknown display filter %s\n", display_filter);
+            return 2;
+        }
+    }
+    if (profile) {
+        printf("profile: integrator=%s %dx%d spp=%d threads=%d elapsed=%.3fs samples=%lld samples/s=%.0f\n",
+               nora_integrator_name(st.integrator), st.width, st.height, st.spp, st.threads,
+               stats.elapsed, (long long)stats.samples,
+               stats.elapsed > 0.0 ? (double)stats.samples / stats.elapsed : 0.0);
     }
     if (ocio && nora_ocio_apply(ocio, img, st.width * st.height) != 0) {
         fprintf(stderr, "nora-cli: OCIO config %s has no gamma/matrix transform\n", ocio);

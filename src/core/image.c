@@ -344,3 +344,46 @@ nora_lpe_kind nora_lpe_parse(const char *expr) {
     if (!strcmp(expr, "indirect")) return NORA_LPE_INDIRECT;
     return NORA_LPE_INVALID;
 }
+int nora_display_filter(float *rgb, int w, int h, const char *kind, float amount) {
+    int x, y;
+    if (!rgb || !kind) return -1;
+    if (!strcmp(kind, "vignette")) {
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+            float nx = 2.0f * x / (float)w - 1.0f, ny = 2.0f * y / (float)h - 1.0f;
+            float f = 1.0f - amount * (nx * nx + ny * ny) * 0.5f;
+            size_t i = ((size_t)y * w + x) * 3;
+            if (f < 0.0f) f = 0.0f;
+            rgb[i] *= f; rgb[i + 1] *= f; rgb[i + 2] *= f;
+        }
+        return 0;
+    }
+    if (!strcmp(kind, "grain")) {
+        uint32_t s = 12345u;
+        size_t i, n = (size_t)w * h * 3;
+        for (i = 0; i < n; i++) {
+            s = s * 1664525u + 1013904223u;
+            rgb[i] += amount * (((s >> 8) & 0xffff) / 32768.0f - 1.0f);
+            if (rgb[i] < 0.0f) rgb[i] = 0.0f;
+        }
+        return 0;
+    }
+    if (!strcmp(kind, "sharpen")) {
+        float *src = (float *)malloc(sizeof(float) * 3 * (size_t)w * h);
+        if (!src) return -1;
+        memcpy(src, rgb, sizeof(float) * 3 * (size_t)w * h);
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+            int xm = x > 0 ? x - 1 : x, xp = x + 1 < w ? x + 1 : x;
+            int ym = y > 0 ? y - 1 : y, yp = y + 1 < h ? y + 1 : y, c;
+            for (c = 0; c < 3; c++) {
+                size_t i = ((size_t)y * w + x) * 3 + c;
+                float blur = 0.25f * (src[((size_t)y * w + xm) * 3 + c] + src[((size_t)y * w + xp) * 3 + c] +
+                                      src[((size_t)ym * w + x) * 3 + c] + src[((size_t)yp * w + x) * 3 + c]);
+                rgb[i] = src[i] + amount * (src[i] - blur);
+                if (rgb[i] < 0.0f) rgb[i] = 0.0f;
+            }
+        }
+        free(src);
+        return 0;
+    }
+    return -1;
+}
