@@ -325,6 +325,12 @@ and the preview restarts (a running final render restarts as a final render). No
 trigger a reload. If the file cannot be loaded (for example half written) the current scene stays and the
 next change is picked up. The detection logic is unit tested with an injected file system (`watch` test).
 
+Material edits in the Properties panel during a PT render are finer-grained: only the conservative screen
+rect of the meshes using that material (expanded by 30% + 8 px for indirect/shadow spill) is cleared and
+re-rendered at full spp; the rest of the image keeps its accumulated samples. Emissive edits, OSL shader
+changes, MLT/BDPT renders and rects covering most of the frame fall back to a full restart, since their
+effect is global. Indirect light from the edit outside the rect is not updated until the next full render.
+
 ## Open Shading Language
 
 Nora supports OSL in two layers.

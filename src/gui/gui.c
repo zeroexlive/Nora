@@ -497,6 +497,52 @@ static void scene_changed(nora_gui *g) {
     restart_preview(g);
 }
 
+/* Material edit: in Render mode with a PT render, re-render only the
+ * conservative screen rect of the meshes using the material (expanded for
+ * indirect/shadow spill); everything else keeps its samples. Emissive
+ * edits and non-PT renders fall back to a full restart. */
+static void material_changed(nora_gui *g, int emission_changed) {
+    const nora_material *m;
+    float mnx = 1e30f, mny = 1e30f, mxx = -1e30f, mxy = -1e30f;
+    int i, k, found = 0, x0, y0, x1, y1, mx, my;
+    if (g->view_mode != VIEW_RENDER || !g->render || emission_changed ||
+        g->sel_mat < 0 || g->sel_mat >= g->scene->nmats) { scene_changed(g); return; }
+    m = &g->scene->mats[g->sel_mat];
+    if (m->shader >= 0 || v3_maxc(m->emission) * m->emission_strength > 0.0f) { scene_changed(g); return; }
+    for (i = 0; i < g->scene->ntris; i++) {
+        if (g->scene->tris[i].mat != g->sel_mat) continue;
+        if (g->scene->tris[i].mesh >= 0 && g->scene->meshes[g->scene->tris[i].mesh].hidden) continue;
+        for (k = 0; k < 3; k++) {
+            float px, py;
+            if (!nora_project(&g->scene->cam, g->render_w, g->render_h,
+                              g->scene->pos[g->scene->tris[i].v[k]], &px, &py, NULL)) {
+                scene_changed(g);   /* partly behind the camera: be safe */
+                return;
+            }
+            if (px < mnx) mnx = px;
+            if (py < mny) mny = py;
+            if (px > mxx) mxx = px;
+            if (py > mxy) mxy = py;
+            found = 1;
+        }
+    }
+    if (!found) { scene_changed(g); return; }
+    mx = (int)(0.30f * (mxx - mnx)) + 8;
+    my = (int)(0.30f * (mxy - mny)) + 8;
+    x0 = (int)mnx - mx; y0 = (int)mny - my;
+    x1 = (int)mxx + mx + 1; y1 = (int)mxy + my + 1;
+    if ((double)(x1 - x0) * (y1 - y0) > 0.8 * (double)g->render_w * g->render_h) {
+        scene_changed(g);
+        return;
+    }
+    if (nora_render_invalidate_region(g->render, x0, y0, x1, y1) != 0) { scene_changed(g); return; }
+    g->cam_pending = 0;   /* do not escalate to a full MLT render */
+    g->tex_dirty = 1;
+    if (nora_render_resume(g->render) != 0) { scene_changed(g); return; }
+    logf_(g, "material edit: re-rendering dirty region %dx%d of %dx%d",
+          x1 - x0, y1 - y0, g->render_w, g->render_h);
+}
+
 static void watch_update(nora_gui *g);
 
 static void load_env_map(nora_gui *g, const char *path) {
@@ -1307,6 +1353,12 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strcmp(cmd, "gizmo move")) { g->gizmo_mode = GIZMO_MOVE; return 0; }
     if (!strcmp(cmd, "gizmo rotate")) { g->gizmo_mode = GIZMO_ROTATE; return 0; }
     if (!strcmp(cmd, "gizmo scale")) { g->gizmo_mode = GIZMO_SCALE; return 0; }
+    if (!strncmp(cmd, "matcolor ", 9) && parse_v3(cmd + 9, &v) == 0) {
+        if (g->sel_mat < 0 || g->sel_mat >= g->scene->nmats) return -1;
+        g->scene->mats[g->sel_mat].color = v;
+        material_changed(g, 0);
+        return 0;
+    }
     if (!strncmp(cmd, "move ", 5) && parse_v3(cmd + 5, &v) == 0) return set_transform_cmd(g, 0, v);
     if (!strncmp(cmd, "rotate ", 7) && parse_v3(cmd + 7, &v) == 0) return set_transform_cmd(g, 1, v);
     if (!strncmp(cmd, "scale ", 6) && parse_v3(cmd + 6, &v) == 0) return set_transform_cmd(g, 2, v);
@@ -1794,13 +1846,14 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
     }
     cui_separator(ui);
     cui_label(ui, "Emission");
-    changed |= color_edit(ui, "mat_emit", &m->emission);
-    changed |= cui_slider(ui, "Strength", &m->emission_strength, 0, 50, .show_value = true, .format = "%.1f");
     {
+        int emission_changed = 0;
         bool ts = m->two_sided != 0;
-        if (cui_switch(ui, "Two-sided emission", &ts)) { m->two_sided = ts; changed = 1; }
+        emission_changed |= color_edit(ui, "mat_emit", &m->emission);
+        emission_changed |= cui_slider(ui, "Strength", &m->emission_strength, 0, 50, .show_value = true, .format = "%.1f");
+        if (cui_switch(ui, "Two-sided emission", &ts)) { m->two_sided = ts; emission_changed = 1; }
+        if (changed || emission_changed) material_changed(g, emission_changed);
     }
-    if (changed) scene_changed(g);
     cui_scroll_end(ui);
 }
 

@@ -2094,6 +2094,7 @@ struct nora_render {
     int nchains;
     int chains_ready;
     int started;
+    int region_x0, region_y0, region_x1, region_y1;  /* dirty rect; x1<=x0 = full frame */
 };
 
 static float rgb_lum(v3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
@@ -2116,7 +2117,10 @@ static int time_up(nora_render *r) {
     return 0;
 }
 
-static int64_t pt_units(const nora_render *r) { return (int64_t)r->st.spp * r->st.height; }
+static int region_active(const nora_render *r) { return r->region_x1 > r->region_x0 && r->region_y1 > r->region_y0; }
+static int64_t pt_units(const nora_render *r) {
+    return (int64_t)r->st.spp * (region_active(r) ? r->region_y1 - r->region_y0 : r->st.height);
+}
 static int64_t mlt_total(const nora_render *r) { return (int64_t)r->st.spp * r->st.width * r->st.height; }
 static int64_t chain_quota(const nora_render *r, int c) {
     int64_t total = mlt_total(r);
@@ -2196,11 +2200,14 @@ static void pt_worker(void *arg) {
         if (time_up(r)) break;   /* checked before claiming, so every claimed unit is finished */
         u = natomic_add64(&r->next_unit, 1) - 1;
         if (u >= units) { natomic_add64(&r->next_unit, -1); break; }
-        pass = (int)(u / H);
-        y = (int)(u % H);
+        {
+            int rh = region_active(r) ? r->region_y1 - r->region_y0 : H;
+            pass = (int)(u / rh);
+            y = (region_active(r) ? r->region_y0 : 0) + (int)(u % rh);
+        }
         sm.kind = r->st.sobol ? 2 : 0;
         pcg32_seed(&sm.rng, nhash64(r->st.seed ^ ((uint64_t)u * 0x2545F4914F6CDD1DULL)), (uint64_t)pass * 2654435761u + 1u);
-        for (x = 0; x < W; x++) {
+        for (x = region_active(r) ? r->region_x0 : 0; x < (region_active(r) ? r->region_x1 : W); x++) {
             float px, py, weight = 1.0f;
             sp4 L;
             v3 c;
@@ -2264,7 +2271,7 @@ static void pt_worker(void *arg) {
             }
         }
         if (batch && nb > 0) wavefront_flush(wk, batch, weights, pidxs, nb);
-        natomic_add64(&r->done, W);
+        natomic_add64(&r->done, region_active(r) ? r->region_x1 - r->region_x0 : W);
     }
     free(batch);
     free(weights);
@@ -2410,7 +2417,7 @@ static void master_fn(void *arg) {
     r->t_start = ntime_now();
     if (integrator_is_ptlike(r->st.integrator)) {
         r->phase = PHASE_RENDER;
-        if (r->guide && !r->guide_trained && !r->stop) {
+        if (r->guide && !r->guide_trained && !r->stop && !region_active(r)) {
             /* train on a discarded first slice, then freeze the guide so
              * the rendered estimator uses a fixed distribution */
             int i;
@@ -2432,7 +2439,7 @@ static void master_fn(void *arg) {
             r->guide_trained = 1;
         }
         if (r->st.adaptive && r->st.integrator == NORA_INT_PT && r->st.spp >= 16 &&
-            !r->adapt_done && !r->stop) {
+            !r->adapt_done && !r->stop && !region_active(r)) {
             /* phase 1: uniform quarter of the budget, estimate per-pixel
              * variance; phase 2 keeps samples with probability proportional
              * to stddev (weight-corrected, so the estimator stays unbiased) */
@@ -2620,6 +2627,44 @@ int nora_render_set_spp(nora_render *r, int spp) {
     return 0;
 }
 void nora_render_set_time_limit(nora_render *r, float seconds) { if (r && !natomic_load_int(&r->running)) r->st.time_limit = seconds; }
+
+int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1) {
+    int t, x, y;
+    if (!r || !r->started || r->st.integrator != NORA_INT_PT || r->st.guiding || r->st.adaptive)
+        return -1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > r->st.width) x1 = r->st.width;
+    if (y1 > r->st.height) y1 = r->st.height;
+    if (x1 <= x0 || y1 <= y0) return -1;
+    if (nora_render_pause(r) != 0) return -1;
+    for (t = 0; t < r->nthreads; t++) {
+        worker *wk = &r->workers[t];
+        for (y = y0; y < y1; y++)
+            for (x = x0; x < x1; x++) {
+                size_t pi = (size_t)y * r->st.width + x;
+                wk->film[pi * 3] = wk->film[pi * 3 + 1] = wk->film[pi * 3 + 2] = 0.0f;
+                if (wk->count) wk->count[pi] = 0.0f;
+                if (wk->adapt_m2) wk->adapt_m2[pi] = 0.0f;
+            }
+        /* material type edits can change MNEE eligibility */
+        wk->tc.has_specular = 0;
+        for (x = 0; x < r->scene->ntris; x++) {
+            const nora_material *mm;
+            if (r->scene->tris[x].mat < 0 || r->scene->tris[x].mat >= r->scene->nmats) continue;
+            mm = &r->scene->mats[r->scene->tris[x].mat];
+            if (mm->shader < 0 && mm->roughness * mm->roughness < 1e-4f &&
+                (mm->type == NORA_MAT_DIELECTRIC || mm->type == NORA_MAT_CONDUCTOR))
+                wk->tc.has_specular = 1;
+        }
+    }
+    r->region_x0 = x0; r->region_y0 = y0; r->region_x1 = x1; r->region_y1 = y1;
+    r->next_unit = 0;
+    r->done = 0;
+    r->target = (int64_t)r->st.spp * (x1 - x0) * (y1 - y0);
+    r->phase = PHASE_PAUSED;
+    return 0;
+}
 
 int nora_render_is_running(nora_render *r) { return r ? natomic_load_int(&r->running) : 0; }
 
