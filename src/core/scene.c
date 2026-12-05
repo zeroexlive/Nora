@@ -1053,6 +1053,218 @@ int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float rad
     return added;
 }
 
+/* ---- Loop subdivision + displacement ---- */
+typedef struct { v3 p; float u, v; int has_uv; } subdiv_vert;
+typedef struct { int v[3]; int mat; } subdiv_tri;
+
+static int subdiv_edge_find(int *ea, int *eb, int *emid, int ne, int a, int b) {
+    int i;
+    for (i = 0; i < ne; i++)
+        if ((ea[i] == a && eb[i] == b) || (ea[i] == b && eb[i] == a)) return emid[i];
+    return -1;
+}
+
+int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement) {
+    subdiv_vert *verts = NULL;
+    subdiv_tri *tris = NULL;
+    int nv = 0, nt = 0, level, i, k;
+    nora_mesh *me;
+    if (!s || mesh < 0 || mesh >= s->nmeshes || levels < 1 || levels > 4) return -1;
+    me = &s->meshes[mesh];
+    if (me->tri_count <= 0) return -1;
+    /* collect with vertex remapping by scene position index */
+    {
+        int *remap = (int *)malloc(sizeof(int) * (size_t)(s->npos > 0 ? s->npos : 1));
+        if (!remap) return -1;
+        for (i = 0; i < s->npos; i++) remap[i] = -1;
+        verts = (subdiv_vert *)malloc(sizeof(subdiv_vert) * (size_t)(me->tri_count * 3 + 1));
+        tris = (subdiv_tri *)malloc(sizeof(subdiv_tri) * (size_t)me->tri_count);
+        if (!verts || !tris) { free(remap); free(verts); free(tris); return -1; }
+        for (i = 0; i < me->tri_count; i++) {
+            const nora_tri *t = &s->tris[me->first_tri + i];
+            tris[nt].mat = t->mat;
+            for (k = 0; k < 3; k++) {
+                int pi = t->v[k];
+                if (remap[pi] < 0) {
+                    remap[pi] = nv;
+                    verts[nv].p = s->pos[pi];
+                    verts[nv].has_uv = t->t[k] >= 0;
+                    verts[nv].u = t->t[k] >= 0 ? s->uv[t->t[k] * 2] : 0.0f;
+                    verts[nv].v = t->t[k] >= 0 ? s->uv[t->t[k] * 2 + 1] : 0.0f;
+                    nv++;
+                }
+                tris[nt].v[k] = remap[pi];
+            }
+            nt++;
+        }
+        free(remap);
+    }
+    for (level = 0; level < levels; level++) {
+        int ne_cap = nt * 3, ne = 0;
+        int *ea = (int *)malloc(sizeof(int) * ne_cap);
+        int *eb = (int *)malloc(sizeof(int) * ne_cap);
+        int *emid = (int *)malloc(sizeof(int) * ne_cap);
+        int *ecount = (int *)malloc(sizeof(int) * ne_cap);
+        int *eopp0 = (int *)malloc(sizeof(int) * ne_cap);
+        int *eopp1 = (int *)malloc(sizeof(int) * ne_cap);
+        subdiv_vert *nv2 = (subdiv_vert *)malloc(sizeof(subdiv_vert) * (size_t)(nv + ne_cap + 1));
+        subdiv_tri *nt2 = (subdiv_tri *)malloc(sizeof(subdiv_tri) * (size_t)nt * 4);
+        int nnv, nnt = 0;
+        if (!ea || !eb || !emid || !ecount || !eopp0 || !eopp1 || !nv2 || !nt2) {
+            free(ea); free(eb); free(emid); free(ecount); free(eopp0); free(eopp1);
+            free(nv2); free(nt2); free(verts); free(tris);
+            return -1;
+        }
+        memcpy(nv2, verts, sizeof(subdiv_vert) * nv);
+        nnv = nv;
+        /* register edges with opposite vertices */
+        for (i = 0; i < nt; i++) {
+            for (k = 0; k < 3; k++) {
+                int a = tris[i].v[k], b = tris[i].v[(k + 1) % 3], opp = tris[i].v[(k + 2) % 3];
+                int j, found = -1;
+                for (j = 0; j < ne; j++)
+                    if ((ea[j] == a && eb[j] == b) || (ea[j] == b && eb[j] == a)) { found = j; break; }
+                if (found < 0) {
+                    found = ne++;
+                    ea[found] = a; eb[found] = b; ecount[found] = 0;
+                    eopp0[found] = eopp1[found] = -1;
+                    emid[found] = nnv++;
+                }
+                if (ecount[found] == 0) eopp0[found] = opp;
+                else if (ecount[found] == 1) eopp1[found] = opp;
+                ecount[found]++;
+            }
+        }
+        /* edge points */
+        for (i = 0; i < ne; i++) {
+            subdiv_vert *m = &nv2[emid[i]];
+            if (ecount[i] >= 2 && eopp1[i] >= 0) {
+                m->p = v3_add(v3_scale(v3_add(verts[ea[i]].p, verts[eb[i]].p), 3.0f / 8.0f),
+                              v3_scale(v3_add(verts[eopp0[i]].p, verts[eopp1[i]].p), 1.0f / 8.0f));
+            } else {
+                m->p = v3_scale(v3_add(verts[ea[i]].p, verts[eb[i]].p), 0.5f);
+            }
+            m->u = 0.5f * (verts[ea[i]].u + verts[eb[i]].u);
+            m->v = 0.5f * (verts[ea[i]].v + verts[eb[i]].v);
+            m->has_uv = verts[ea[i]].has_uv && verts[eb[i]].has_uv;
+        }
+        /* smoothed original vertices */
+        for (i = 0; i < nv; i++) {
+            v3 sum = v3_make(0, 0, 0);
+            int deg = 0, bnd = 0;
+            v3 bsum = v3_make(0, 0, 0);
+            int j;
+            for (j = 0; j < ne; j++) {
+                int other = -1;
+                if (ea[j] == i) other = eb[j];
+                else if (eb[j] == i) other = ea[j];
+                if (other >= 0) {
+                    sum = v3_add(sum, verts[other].p);
+                    deg++;
+                    if (ecount[j] < 2) { bsum = v3_add(bsum, verts[other].p); bnd++; }
+                }
+            }
+            if (bnd >= 2) {
+                nv2[i].p = v3_add(v3_scale(verts[i].p, 0.75f), v3_scale(bsum, 0.125f));
+            } else if (deg > 0) {
+                float beta = deg == 3 ? 3.0f / 16.0f : 3.0f / (8.0f * (float)deg);
+                nv2[i].p = v3_add(v3_scale(verts[i].p, 1.0f - deg * beta), v3_scale(sum, beta));
+            }
+        }
+        /* four child triangles per parent */
+        for (i = 0; i < nt; i++) {
+            int a = tris[i].v[0], b = tris[i].v[1], c = tris[i].v[2];
+            int ab = subdiv_edge_find(ea, eb, emid, ne, a, b);
+            int bc = subdiv_edge_find(ea, eb, emid, ne, b, c);
+            int ca = subdiv_edge_find(ea, eb, emid, ne, c, a);
+            int child[4][3] = { {a, ab, ca}, {ab, b, bc}, {ca, bc, c}, {ab, bc, ca} };
+            for (k = 0; k < 4; k++) {
+                nt2[nnt].v[0] = child[k][0]; nt2[nnt].v[1] = child[k][1]; nt2[nnt].v[2] = child[k][2];
+                nt2[nnt].mat = tris[i].mat;
+                nnt++;
+            }
+        }
+        free(ea); free(eb); free(emid); free(ecount); free(eopp0); free(eopp1);
+        free(verts); free(tris);
+        verts = nv2; tris = nt2; nv = nnv; nt = nnt;
+    }
+    /* smooth normals + displacement */
+    {
+        v3 *nrm = (v3 *)calloc((size_t)nv, sizeof(v3));
+        int *pos_idx = (int *)malloc(sizeof(int) * nv);
+        int *nrm_idx = (int *)malloc(sizeof(int) * nv);
+        int *uv_idx = (int *)malloc(sizeof(int) * nv);
+        nora_tri *new_tris;
+        int old_first = me->first_tri, old_count = me->tri_count, delta;
+        if (!nrm || !pos_idx || !nrm_idx || !uv_idx) {
+            free(nrm); free(pos_idx); free(nrm_idx); free(uv_idx); free(verts); free(tris);
+            return -1;
+        }
+        for (i = 0; i < nt; i++) {
+            v3 p0 = verts[tris[i].v[0]].p, p1 = verts[tris[i].v[1]].p, p2 = verts[tris[i].v[2]].p;
+            v3 fn = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0));
+            for (k = 0; k < 3; k++) nrm[tris[i].v[k]] = v3_add(nrm[tris[i].v[k]], fn);
+        }
+        for (i = 0; i < nv; i++) {
+            v3 p = verts[i].p;
+            v3 n = v3_len(nrm[i]) > 0.0f ? v3_norm(nrm[i]) : v3_make(0, 1, 0);
+            if (displacement != 0.0f) {
+                float height;
+                int mat = nt > 0 ? tris[0].mat : -1;
+                if (mat >= 0 && mat < s->nmats && s->mats[mat].color_tex >= 0 &&
+                    s->mats[mat].color_tex < s->ntexs && verts[i].has_uv) {
+                    v3 c = nora_texture_sample(&s->texs[s->mats[mat].color_tex], verts[i].u, 1.0f - verts[i].v);
+                    height = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+                } else {
+                    height = 0.5f + 0.5f * sinf(p.x * 0.11f) * sinf(p.y * 0.13f + 1.7f) * sinf(p.z * 0.09f + 0.6f);
+                }
+                p = v3_add(p, v3_scale(n, displacement * (height - 0.5f)));
+            }
+            pos_idx[i] = nora_scene_add_pos(s, p);
+            nrm_idx[i] = nora_scene_add_nrm(s, n);
+            uv_idx[i] = verts[i].has_uv ? nora_scene_add_uv(s, verts[i].u, verts[i].v) : -1;
+        }
+        /* splice new triangles in place of the old range */
+        delta = nt - old_count;
+        if (delta > 0) {
+            while (s->ntris + delta > s->cap_tris) {
+                int nc = s->cap_tris ? s->cap_tris * 2 : 256;
+                nora_tri *ntp = (nora_tri *)realloc(s->tris, sizeof(nora_tri) * nc);
+                if (!ntp) { free(nrm); free(pos_idx); free(nrm_idx); free(uv_idx); free(verts); free(tris); return -1; }
+                s->tris = ntp; s->cap_tris = nc;
+            }
+            memmove(&s->tris[old_first + nt], &s->tris[old_first + old_count],
+                    sizeof(nora_tri) * (size_t)(s->ntris - old_first - old_count));
+            s->ntris += delta;
+        } else if (delta < 0) {
+            memmove(&s->tris[old_first + nt], &s->tris[old_first + old_count],
+                    sizeof(nora_tri) * (size_t)(s->ntris - old_first - old_count));
+            s->ntris += delta;
+        }
+        for (i = 0; i < s->nmeshes; i++)
+            if (i != mesh && s->meshes[i].first_tri > old_first)
+                s->meshes[i].first_tri += delta;
+        me = &s->meshes[mesh];
+        me->first_tri = old_first;
+        me->tri_count = nt;
+        new_tris = &s->tris[old_first];
+        for (i = 0; i < nt; i++) {
+            memset(&new_tris[i], 0, sizeof new_tris[i]);
+            new_tris[i].mat = tris[i].mat;
+            new_tris[i].mesh = mesh;
+            for (k = 0; k < 3; k++) {
+                new_tris[i].v[k] = pos_idx[tris[i].v[k]];
+                new_tris[i].n[k] = nrm_idx[tris[i].v[k]];
+                new_tris[i].t[k] = uv_idx[tris[i].v[k]];
+            }
+        }
+        free(nrm); free(pos_idx); free(nrm_idx); free(uv_idx);
+    }
+    free(verts); free(tris);
+    s->built = 0;
+    return 0;
+}
+
 void nora_scene_bounds(const nora_scene *s, v3 *bmin, v3 *bmax) {
     int i;
     v3 mn = v3_splat(NORA_INFF), mx = v3_splat(-NORA_INFF);

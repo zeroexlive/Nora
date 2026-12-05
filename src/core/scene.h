@@ -197,6 +197,10 @@ int nora_scene_find_material(const nora_scene *s, const char *name);
 /* Hair curve: tessellates a polyline into 6-sided tube triangles with the
  * fibre tangent stored per triangle. Returns triangles added or -1. */
 int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float radius, int mat, int mesh);
+/* Loop subdivision of one mesh (levels 1..4) with optional displacement
+ * along smooth normals (height from the material colour texture, else a
+ * procedural pattern). Replaces the mesh triangles in place. 0 on success. */
+int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement);
 int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path, -1 on failure */
 void nora_material_default(nora_material *m, const char *name);
 
