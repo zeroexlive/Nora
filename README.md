@@ -59,7 +59,10 @@ file carries the render settings).
 - Heterogeneous media via delta tracking (`--medium-hetero SCALE`, value-noise density).
 - Gradient-domain screened-Poisson reconstruction (`--gradient LAMBDA`).
 - Texture MIP chains with trilinear LOD sampling and tangent-space normal maps (`normal_texture`/`normal_strength` in scene files).
-- ReSTIR/RIS direct-light resampling preview (`--restir`, PT; 8 candidates, reservoir selection, visibility only for the winner).
+- ReSTIR DI (`--restir`, PT): 8 RIS candidates at the first bounce merged with the pixel's
+  temporal reservoir and 3 spatial neighbours (radius 16, M capped at 32, geometry term in
+  the target), visibility only for the winner; deeper bounces keep plain RIS. Cornell mean
+  agrees with PT within ~1%; single-light scenes gain little, many-light scenes are the target.
 - Hardening suite: reference-mean regression bounds and parser fuzz-smoke (`hardening` CTest).
 - Sobol low-discrepancy sampler (`--sobol`) and variance-guided adaptive sampling (`--adaptive`, PT).
 - Many-light tree sampling (Conty & Kulla 2018 style): emitter triangles are clustered in a BVH

@@ -275,6 +275,20 @@ static void mlt_reject(mlt_state *m) {
 /* ------------------------------------------------------------- tracing */
 
 typedef struct guide guide;
+/* ReSTIR DI reservoir: one light sample (point + emitted radiance) with
+ * RIS weight sum and candidate count M, reused temporally (same pixel,
+ * later samples) and spatially (random neighbours). */
+typedef struct restir_res {
+    v3 lp;          /* light sample point */
+    v3 Le;          /* emitted radiance (RGB) */
+    float wsum;     /* RIS weight sum */
+    float M;        /* candidate count */
+    float phat;     /* target value (incl. geometry term) at its own point */
+    v3 ln;          /* light normal at lp (area lights) */
+    int gmode;      /* geometry term: 0 cos/dist^2, 1 1/dist^2, 2 directional */
+    int valid;
+} restir_res;
+
 typedef struct tctx {
     const nora_scene *s;
     const nora_settings *st;
@@ -283,6 +297,8 @@ typedef struct tctx {
     int has_specular;   /* scene has smooth dielectric/conductor for MNEE */
     int mnee_max_chain; /* longest successful MNEE chain (stats) */
     guide *guide;       /* path guiding (PT only), or NULL */
+    restir_res *restir; /* per-pixel reservoirs (PT + restir), or NULL */
+    nmutex *restir_lock;
 } tctx;
 
 static float power_heur(float a, float b) {
@@ -1269,10 +1285,14 @@ static int path_step(tctx *tc, path_state *ps) {
             float sel_dist = NORA_INFF, sel_pdf = 0.0f, sel_phat = 0.0f, wsum = 0.0f;
             sp4 sel_Le = sp_const(0), sel_f = sp_const(0);
             float sel_bpdf = 0.0f;
+            v3 sel_lp = v3_make(0, 0, 0), sel_ln = v3_make(0, 1, 0);
+            int sel_gmode = 0;
             for (cand = 0; cand < ncand; cand++) {
             float uls = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
             if (nora_bsdf_has_nondelta(&b) && (s->nlights > 0 || s->env_prob > 0.0f || s->nalights > 0)) {
                 v3 wi = v3_make(0, 0, 1);
+                v3 cand_lp = it.p, cand_ln = v3_make(0, 1, 0);
+                int cand_gmode = 0;
                 float dist = NORA_INFF, pdf_l = 0.0f;
                 sp4 Le = sp_const(0);
                 if (s->analytic_prob > 0.0f && uls < s->analytic_prob) {
@@ -1314,12 +1334,17 @@ static int path_step(tctx *tc, path_state *ps) {
                         }
                         if (atten > 0.0f)
                             Le = sp_scale(sp_from_rgb_illum(w, al->color), atten);
+                        cand_lp = al->type == NORA_LIGHT_DISTANT
+                                      ? v3_add(it.p, v3_scale(wi, 1000.0f)) : al->position;
+                        cand_gmode = al->type == NORA_LIGHT_DISTANT ? 2 : 1;
                     }
                 } else if (s->env_prob > 0.0f && (uls = (uls - s->analytic_prob) / fmaxf(1.0f - s->analytic_prob, 1e-6f)) < s->env_prob) {
                     float pdf_env = 0.0f;
                     if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
                         pdf_l = (1.0f - s->analytic_prob) * s->env_prob * pdf_env;
                         Le = env_radiance(s, wi, w);
+                        cand_lp = v3_add(it.p, v3_scale(wi, 1000.0f));
+                        cand_gmode = 2;
                     }
                 } else if (s->nlights > 0) {
                     float uu = s->env_prob > 0.0f ? (uls - s->env_prob) / (1.0f - s->env_prob) : uls;
@@ -1344,6 +1369,9 @@ static int path_step(tctx *tc, path_state *ps) {
                         Le = light_emission(tc, tri, b1, b2, wi, w, &lit);
                         cl = fabsf(v3_dot(lit.ng, wi));
                         pdf_l = (cl > 0.0f && area > 0.0f) ? (1.0f - s->analytic_prob) * (1.0f - s->env_prob) * sel_pdf * dist * dist / (area * cl) : 0.0f;
+                        cand_lp = lp;
+                        cand_ln = lit.ng;
+                        cand_gmode = 0;
                     }
                 }
                 if (pdf_l > 0.0f && !sp_is_black(Le)) {
@@ -1351,15 +1379,97 @@ static int path_step(tctx *tc, path_state *ps) {
                     sp4 f = nora_bsdf_eval(&b, wo, wi, &bpdf);
                     if (!sp_is_black(f)) {
                         float phat = 0.0f; { v3 pc = sp_to_rgb(w, sp_mul(f, Le)); phat = 0.2126f * pc.x + 0.7152f * pc.y + 0.0722f * pc.z; }
+                        if (st->restir) {
+                            float G = cand_gmode == 2 ? 1.0f
+                                      : cand_gmode == 1 ? 1.0f / fmaxf(dist * dist, 1e-6f)
+                                      : fabsf(v3_dot(cand_ln, wi)) / fmaxf(dist * dist, 1e-6f);
+                            phat *= G;
+                        }
                         float wi_ris = phat / pdf_l;
                         wsum += wi_ris;
                         if (phat > 0.0f && smp_next(sm) * wsum < wi_ris) {
                             sel_wi = wi; sel_dist = dist; sel_pdf = pdf_l;
                             sel_Le = Le; sel_f = f; sel_bpdf = bpdf; sel_phat = phat;
+                            sel_lp = cand_lp; sel_ln = cand_ln; sel_gmode = cand_gmode;
                         }
                     }
                 }
             }
+            }
+            /* ReSTIR reuse at the first bounce: merge this pixel's temporal
+             * reservoir and 3 spatial neighbours into the local reservoir
+             * (Bitterli et al. 2020), then store it back for later samples.
+             * Neighbour target values are re-evaluated at this shading point;
+             * M is capped so stale samples cannot dominate. */
+            if (st->restir && depth == 0 && tc->restir && sel_phat > 0.0f) {
+                int px = (int)ps->px, py = (int)ps->py;
+                if (px >= 0 && px < st->width && py >= 0 && py < st->height) {
+                    restir_res local;
+                    int nb;
+                    local.lp = sel_lp;
+                    local.Le = sp_to_rgb(w, sel_Le);
+                    local.wsum = wsum;
+                    local.M = (float)ncand;
+                    local.phat = sel_phat;
+                    local.ln = sel_ln;
+                    local.gmode = sel_gmode;
+                    local.valid = 1;
+                    for (nb = 0; nb < 4; nb++) {
+                        restir_res other;
+                        int ox = px, oy = py;
+                        float phat_cur, wgt_merge;
+                        if (nb > 0) {
+                            ox = px + (int)(smp_next(sm) * 33.0f) - 16;
+                            oy = py + (int)(smp_next(sm) * 33.0f) - 16;
+                            if (ox < 0 || ox >= st->width || oy < 0 || oy >= st->height) continue;
+                        }
+                        nmutex_lock(tc->restir_lock);
+                        other = tc->restir[(size_t)oy * st->width + ox];
+                        nmutex_unlock(tc->restir_lock);
+                        if (!other.valid || other.phat <= 0.0f || other.M <= 0.0f) continue;
+                        if (other.M > 32.0f) { other.wsum *= 32.0f / other.M; other.M = 32.0f; }
+                        {
+                            v3 d = v3_sub(other.lp, it.p);
+                            float dd = v3_len(d);
+                            v3 wi2 = dd > 0.0f ? v3_scale(d, 1.0f / dd) : v3_make(0, 1, 0);
+                            float bp2;
+                            sp4 f2 = nora_bsdf_eval(&b, wo, wi2, &bp2);
+                            v3 pc = sp_to_rgb(w, f2);
+                            phat_cur = (0.2126f * pc.x * other.Le.x + 0.7152f * pc.y * other.Le.y +
+                                        0.0722f * pc.z * other.Le.z);
+                            {
+                                float G = other.gmode == 2 ? 1.0f
+                                          : other.gmode == 1 ? 1.0f / fmaxf(dd * dd, 1e-6f)
+                                          : fabsf(v3_dot(other.ln, wi2)) / fmaxf(dd * dd, 1e-6f);
+                                phat_cur *= G;
+                            }
+                            if (phat_cur <= 0.0f) continue;
+                            wgt_merge = phat_cur * (other.wsum / other.phat);   /* p_hat * W * M */
+                            local.wsum += wgt_merge;
+                            local.M += other.M;
+                            if (smp_next(sm) * local.wsum < wgt_merge) {
+                                local.lp = other.lp;
+                                local.Le = other.Le;
+                                local.ln = other.ln;
+                                local.gmode = other.gmode;
+                                local.phat = phat_cur;
+                                sel_wi = wi2;
+                                sel_dist = dd;
+                                sel_Le = sp_from_rgb_illum(w, other.Le);
+                                sel_f = f2;
+                                sel_bpdf = bp2;
+                                sel_phat = phat_cur;
+                                sel_pdf = 1.0f;   /* reuse path: no MIS vs BSDF pdf */
+                            }
+                        }
+                    }
+                    wsum = local.wsum;
+                    ncand = (int)(local.M + 0.5f);
+                    if (ncand < 1) ncand = 1;
+                    nmutex_lock(tc->restir_lock);
+                    tc->restir[(size_t)py * st->width + px] = local;
+                    nmutex_unlock(tc->restir_lock);
+                }
             }
             if (sel_pdf > 0.0f && sel_phat > 0.0f) {
                 ray3 sr = {0};
@@ -2196,6 +2306,8 @@ struct nora_render {
     int guide_trained;
     int64_t pt_units_override;
     float *adapt_p;        /* adaptive keep probability per pixel, or NULL */
+    restir_res *restir;    /* ReSTIR reservoirs per pixel, or NULL */
+    nmutex restir_lock;
     int adapt_start_pass;
     int adapt_done;
     double train_deadline;
@@ -2639,6 +2751,10 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
     r->scene = scene;
     nora_scene_set_embree((nora_scene *)scene, st->embree);
     if (st->guiding && st->integrator == NORA_INT_PT) r->guide = guide_create(scene);
+    if (st->restir && st->integrator == NORA_INT_PT) {
+        r->restir = (restir_res *)calloc((size_t)st->width * (size_t)st->height, sizeof(restir_res));
+        nmutex_init(&r->restir_lock);
+    }
     r->st = *st;
     if (r->st.spp <= 0) r->st.spp = 1;
     if (r->st.max_depth <= 0) r->st.max_depth = 10;
@@ -2667,6 +2783,8 @@ nora_render *nora_render_create(const nora_scene *scene, const nora_settings *st
             wk->tc.osl = osl_exec_create();
             wk->tc.eps = 1e-4f * (e > 1.0f ? e : 1.0f);
             wk->tc.guide = r->guide;
+            wk->tc.restir = r->restir;
+            wk->tc.restir_lock = &r->restir_lock;
             wk->tc.has_specular = 0;
             {
                 int mi;
@@ -2865,6 +2983,7 @@ void nora_render_destroy(nora_render *r) {
     }
     free(r->workers);
     guide_destroy(r->guide);
+    if (r->restir) { free(r->restir); nmutex_destroy(&r->restir_lock); }
     free(r->adapt_p);
     free(r->boot_I);
     free(r->boot_cdf);
