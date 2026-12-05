@@ -512,6 +512,39 @@ void test_render(void) {
         CHECK(mr1 > 0.01 && fabs(mr1 - mr0) / mr0 > 0.02);
         nora_scene_destroy(ss);
     }
+    /* hair curves: tube tessellation + hair BSDF render */
+    {
+        nora_scene *hs = nora_scene_cornell(0);
+        nora_material hm;
+        int mesh, i2, added = 0;
+        nora_material_default(&hm, "Hair");
+        hm.type = NORA_MAT_HAIR;
+        hm.color = v3_make(0.45f, 0.25f, 0.12f);
+        hm.roughness = 0.25f;
+        {
+            int hmat = nora_scene_add_material(hs, &hm);
+            mesh = nora_scene_add_mesh(hs, "Hair", hs->ntris, 0);
+            for (i2 = 0; i2 < 200; i2++) {
+                float x = 150.0f + (i2 % 20) * 12.0f;
+                float z = 150.0f + (i2 / 20) * 25.0f;
+                v3 pts[4];
+                pts[0] = v3_make(x, 420.0f, z);
+                pts[1] = v3_make(x + 8.0f, 320.0f, z);
+                pts[2] = v3_make(x - 6.0f, 220.0f, z);
+                pts[3] = v3_make(x + 4.0f, 120.0f, z);
+                added += nora_scene_add_curve(hs, pts, 4, 1.2f, hmat, mesh);
+            }
+            hs->meshes[mesh].tri_count = hs->ntris - hs->meshes[mesh].first_tri;
+        }
+        CHECK(added == 200 * 3 * 12);
+        CHECK(nora_scene_build(hs) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 16;
+        CHECK(nora_render_blocking(hs, &st, b, NULL) == 0);
+        CHECK(!has_nan(b, W * H));
+        printf("  hair mean luminance %.4f (%d tris)\n", mean_lum(b, W * H), hs->ntris);
+        CHECK(mean_lum(b, W * H) > 0.01);
+        nora_scene_destroy(hs);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

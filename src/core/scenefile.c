@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic", "disney" };
+static const char *const k_types[NORA_MAT_TYPE_COUNT] = { "diffuse", "conductor", "dielectric", "plastic", "disney", "hair" };
 
 /* ------------------------------------------------------------- writing */
 

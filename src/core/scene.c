@@ -12,7 +12,7 @@
 
 static void free_real(nora_shader_slot *sl);
 
-const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic", "Disney" };
+const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic", "Disney", "Hair" };
 
 #define GROW(arr, n, cap, T)                                                     \
     do {                                                                         \
@@ -1005,6 +1005,43 @@ static int build_lights(nora_scene *s) {
         s->tri_light_prob[s->light_tris[i]] = (1.0f - s->env_prob) * (s->light_cdf[i + 1] - s->light_cdf[i]);
     free(w);
     return 0;
+}
+
+int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float radius, int mat, int mesh) {
+    int i, k, added = 0;
+    if (!s || !points || npoints < 2 || radius <= 0.0f) return -1;
+    for (i = 0; i + 1 < npoints; i++) {
+        v3 a = points[i], b = points[i + 1];
+        v3 tang = v3_sub(b, a);
+        float len = v3_len(tang);
+        frame3 fr;
+        int ring_a[6], ring_b[6];
+        if (len <= 0.0f) continue;
+        tang = v3_scale(tang, 1.0f / len);
+        fr = frame_from(tang);
+        for (k = 0; k < 6; k++) {
+            float ang = (float)k * NORA_PI / 3.0f;
+            v3 off = v3_add(v3_scale(fr.t, cosf(ang) * radius), v3_scale(fr.b, sinf(ang) * radius));
+            ring_a[k] = nora_scene_add_pos(s, v3_add(a, off));
+            ring_b[k] = nora_scene_add_pos(s, v3_add(b, off));
+            nora_scene_add_nrm(s, v3_norm(off));
+            nora_scene_add_nrm(s, v3_norm(off));
+        }
+        for (k = 0; k < 6; k++) {
+            int k2 = (k + 1) % 6;
+            nora_tri t;
+            memset(&t, 0, sizeof t);
+            t.mat = mat; t.mesh = mesh; t.tangent = tang;
+            t.t[0] = t.t[1] = t.t[2] = -1;
+            t.v[0] = ring_a[k]; t.v[1] = ring_b[k]; t.v[2] = ring_b[k2];
+            t.n[0] = t.n[1] = t.n[2] = -1;
+            if (nora_scene_add_tri(s, &t) < 0) return -1;
+            t.v[0] = ring_a[k]; t.v[1] = ring_b[k2]; t.v[2] = ring_a[k2];
+            if (nora_scene_add_tri(s, &t) < 0) return -1;
+            added += 2;
+        }
+    }
+    return added;
 }
 
 void nora_scene_bounds(const nora_scene *s, v3 *bmin, v3 *bmax) {
