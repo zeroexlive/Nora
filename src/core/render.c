@@ -70,6 +70,36 @@ ray3 nora_camera_ray(const nora_camera *c, int w, int h, float px, float py, flo
     ray3 ray = {0};
     ray.o = c->pos;
     ray.d = d;
+    if (c->type == NORA_CAM_ORTHO) {
+        float dist = v3_len(v3_sub(c->target, c->pos));
+        float ow = c->ortho_width > 0.0f ? c->ortho_width : 2.0f * th * aspect * dist;
+        float oh = ow / aspect;
+        ray.o = v3_add(c->pos, v3_add(v3_scale(r, (px / (float)w - 0.5f) * ow),
+                                      v3_scale(u, (0.5f - py / (float)h) * oh)));
+        ray.d = f;
+        ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+        return ray;
+    }
+    if (c->type == NORA_CAM_SPHERICAL) {
+        float lon = (px / (float)w - 0.5f) * 2.0f * NORA_PI;
+        float lat = (0.5f - py / (float)h) * NORA_PI;
+        ray.d = v3_norm(v3_add(v3_scale(f, cosf(lat) * cosf(lon)),
+                        v3_add(v3_scale(r, cosf(lat) * sinf(lon)), v3_scale(u, sinf(lat)))));
+        ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+        return ray;
+    }
+    if (c->type == NORA_CAM_FISHEYE) {
+        float nx = 2.0f * px / (float)w - 1.0f;
+        float ny = (1.0f - 2.0f * py / (float)h) / aspect;
+        float rr = sqrtf(nx * nx + ny * ny);
+        float theta = rr * 0.5f * c->vfov_deg * NORA_PI / 180.0f;
+        float phi = atan2f(ny, nx);
+        ray.d = v3_norm(v3_add(v3_scale(f, cosf(theta)),
+                        v3_add(v3_scale(r, sinf(theta) * cosf(phi)),
+                               v3_scale(u, sinf(theta) * sinf(phi)))));
+        ray.tmin = 0.0f; ray.tmax = NORA_INFF;
+        return ray;
+    }
     ray.tmin = 0.0f;
     ray.tmax = NORA_INFF;
     if (c->aperture > 0.0f) {

@@ -126,7 +126,8 @@ file carries the render settings).
     tubes with per-triangle fibre tangents, shaded with a Kajiya-Kay/Marschner-R longitudinal
     Gaussian highlight plus diffuse fibre scattering.
 - GGX with visible normal sampling (Heitz 2018).
-- Thin lens camera (aperture and focus distance).
+- Thin lens camera (aperture and focus distance); camera types perspective / ortho /
+  spherical 360 / fisheye (`--camera-type`, scene camera `"type"`).
 - Loop subdivision + displacement (per-object `subdivision` levels and `displacement` in scene
   files, or `nora_scene_subdivide_mesh`): smooth Loop rules with boundary handling, displaced
   along smooth normals by colour-texture height or a procedural pattern.

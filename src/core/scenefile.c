@@ -448,6 +448,13 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         s->cam.vfov_deg = rf(cam, "fov", s->cam.vfov_deg);
         s->cam.aperture = rf(cam, "aperture", 0);
         s->cam.focus_dist = rf(cam, "focus_distance", 0);
+        {
+            const char *ct = js_str(js_get(cam, "type"), "perspective");
+            s->cam.type = !strcmp(ct, "ortho") ? NORA_CAM_ORTHO
+                          : !strcmp(ct, "spherical") ? NORA_CAM_SPHERICAL
+                          : !strcmp(ct, "fisheye") ? NORA_CAM_FISHEYE : NORA_CAM_PERSPECTIVE;
+            s->cam.ortho_width = rf(cam, "ortho_width", 0);
+        }
     } else {
         nora_scene_apply_transforms(s);
         nora_scene_frame_camera(s);
