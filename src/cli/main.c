@@ -61,6 +61,7 @@ static void usage(void) {
         "  --tiles NX,NY         tile rendering: independent tiles composited\n"
         "  --display-filter KIND[:AMOUNT]  vignette|grain|sharpen\n"
         "  --profile             print profiling summary\n"
+        "  --bake                bake lighting into UV space (bake camera)\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -144,7 +145,7 @@ int main(int argc, char **argv) {
     int nout = 0, i, quiet = 0, dump_osl = 0;
     const char *cam_type = NULL, *materialx = NULL, *volume = NULL;
     const char *aov_exr = NULL, *deep_exr = NULL, *ocio = NULL, *lpe_passes[8];
-    int nlpe_passes = 0, profile = 0, tiles_nx = 0, tiles_ny = 0;
+    int nlpe_passes = 0, profile = 0, tiles_nx = 0, tiles_ny = 0, bake = 0;
     const char *display_filter = NULL;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--tiles")) sscanf(NEXT(), "%d,%d", &tiles_nx, &tiles_ny);
         else if (!strcmp(a, "--display-filter")) display_filter = NEXT();
         else if (!strcmp(a, "--profile")) profile = 1;
+        else if (!strcmp(a, "--bake")) bake = 1;
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -374,6 +376,14 @@ int main(int argc, char **argv) {
     if (no_render) { nora_scene_destroy(s); return 0; }
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }
     hash = nora_scene_hash(s);
+    if (bake) {
+        float *bimg = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+        int oi;
+        if (!bimg || nora_render_bake(s, &st, bimg) != 0) { fprintf(stderr, "nora-cli: bake failed\n"); return 1; }
+        for (oi = 0; oi < nout; oi++) nora_write_image(outputs[oi], bimg, st.width, st.height, exposure, tm);
+        if (!quiet) printf("nora: baked %dx%d UV lighting\n", st.width, st.height);
+        free(bimg); nora_scene_destroy(s); return 0;
+    }
     if (tiles_nx > 0 && tiles_ny > 0) {
         float *timg = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
         double t0 = ntime_now();

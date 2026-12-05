@@ -107,7 +107,7 @@ typedef struct nora_shader_slot {
 } nora_shader_slot;
 
 typedef enum nora_camera_type { NORA_CAM_PERSPECTIVE = 0, NORA_CAM_ORTHO,
-                                NORA_CAM_SPHERICAL, NORA_CAM_FISHEYE } nora_camera_type;
+                                NORA_CAM_SPHERICAL, NORA_CAM_FISHEYE, NORA_CAM_BAKE } nora_camera_type;
 typedef struct nora_camera {
     v3 pos, target, up;
     float vfov_deg;

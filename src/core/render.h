@@ -77,6 +77,10 @@ int nora_render_set_spp(nora_render *r, int spp);
 /* Tile rendering: renders nx*ny tiles independently (PT) and composites.
  * Each tile is the same crop a distributed worker would render with
  * crop_x0..crop_y1 set. Returns 0 on success. */
+/* Bake camera: renders lighting into UV space. Each pixel maps to the
+ * triangle whose UVs contain it; shading is cosine-hemisphere Monte Carlo
+ * against the environment with occlusion. Pixels outside UV space are 0. */
+int nora_render_bake(const nora_scene *scene, const nora_settings *st, float *rgb);
 int nora_render_tiles(const nora_scene *scene, const nora_settings *st, int nx, int ny, float *rgb);
 int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1);
 void nora_render_set_time_limit(nora_render *r, float seconds);
