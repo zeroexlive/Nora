@@ -47,6 +47,7 @@ static void usage(void) {
         "  --no-embree           use the built-in BVH instead of Embree traversal\n"
         "  --gradient LAMBDA     gradient-domain screened-Poisson reconstruction\n"
         "  --denoise [STRENGTH]  guided a-trous denoiser using albedo/normal/depth AOVs\n"
+        "  --oidn                Intel Open Image Denoise (OIDN) with albedo/normal AOVs\n"
         "  --shutter F           motion blur shutter fraction 0..1 (mesh velocity)\n"
         "  --medium SS,SA,G      medium scattering, absorption, HG g\n"
         "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
@@ -123,7 +124,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_no_embree = 0, have_gradient = 0, have_denoise = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_no_embree = 0, have_gradient = 0, have_denoise = 0, have_oidn = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL, *lpe_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -201,6 +202,7 @@ int main(int argc, char **argv) {
             have_denoise = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') denoise_strength = (float)atof(NEXT());
         }
+        else if (!strcmp(a, "--oidn")) have_oidn = 1;
         else if (!strcmp(a, "--sky")) { const char *e = NEXT(); have_sky = 1; sscanf(e, "%f,%f,%f", &sky_el, &sky_az, &sky_turb); }
         else if (!strcmp(a, "--dump-osl")) dump_osl = 1;
         else if (!strcmp(a, "--camera-pos")) { const char *e = NEXT(); have_cam_pos = sscanf(e, "%f,%f,%f", &cam_pos.x, &cam_pos.y, &cam_pos.z) == 3; if (!have_cam_pos) { fprintf(stderr, "nora-cli: --camera-pos needs X,Y,Z\n"); return 2; } }
@@ -374,6 +376,17 @@ int main(int argc, char **argv) {
         if (alb && nrm && dep && nora_render_aovs(s, &st, alb, nrm, dep) == 0)
             nora_denoise_guided(img, alb, nrm, dep, st.width, st.height, denoise_strength);
         free(alb); free(nrm); free(dep);
+    }
+    if (have_oidn) {
+        size_t np = (size_t)st.width * st.height;
+        float *alb = (float *)malloc(sizeof(float) * 3 * np);
+        float *nrm = (float *)malloc(sizeof(float) * 3 * np);
+        if (!nora_oidn_available()) { fprintf(stderr, "nora-cli: OIDN not compiled in (install OpenImageDenoise and rebuild)\n"); return 1; }
+        if (alb && nrm && nora_render_aovs(s, &st, alb, nrm, NULL) == 0 &&
+            nora_denoise_oidn(img, alb, nrm, st.width, st.height) != 0) {
+            fprintf(stderr, "nora-cli: OIDN denoising failed\n"); return 1;
+        }
+        free(alb); free(nrm);
     }
     nora_render_get_stats(r, &stats);
     nora_render_destroy(r);
