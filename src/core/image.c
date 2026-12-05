@@ -291,6 +291,12 @@ float nora_crypto_id(const char *name) {
     }
 }
 int nora_ocio_apply(const char *config_path, float *rgb, int npix) {
+#ifdef NORA_WITH_OCIO
+    {
+        extern int nora_ocio_apply_lib(const char *, float *, int);
+        if (nora_ocio_apply_lib(config_path, rgb, npix) == 0) return 0;
+    }
+#endif
     FILE *f = fopen(config_path, "rb");
     char *doc;
     long n;
