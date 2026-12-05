@@ -202,6 +202,8 @@ typedef struct nora_scene {
     int density_dims[3];
     v3 density_min, density_max;
     float density_scale; /* multiplier applied to grid values */
+    /* overlapping second medium: sphere region wins over the base medium */
+    v3 medium2_center; float medium2_radius, medium2_ss, medium2_sa;
     char name[128];
     char base_dir[512];                  /* for relative texture paths */
 
