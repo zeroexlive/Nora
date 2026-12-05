@@ -106,6 +106,14 @@ struct nora_gui {
     double spp, time_limit, threads, max_depth, width, height;
     bool auto_mlt;
     bool denoise_guided, denoise_oidn;
+    bool guiding, sms, sobol, adaptive, restir, embree;
+    double bootstrap, chains, seed, shutter, gradient;
+    int display_filter_idx;
+    float display_filter_amt;
+    double sky_elev, sky_azim, sky_turb;
+    double tiles_nx, tiles_ny, frame_start, frame_end, temporal;
+    double subdiv_levels, subdiv_disp, scatter_count, scatter_radius;
+    int sel_light, add_light_type;
     int tonemap_idx;
 
     /* active render */
@@ -182,6 +190,8 @@ struct nora_gui {
     char import_path[512];
     char export_path[512];
     char env_path[512];         /* equirectangular environment map */
+    char aov_prefix[512], ocio_path[512], volume_path[512], materialx_path[512];
+    char tex_path[512];
     char ckpt_path[512];
     char err[512];
     gui_log log;
@@ -425,6 +435,16 @@ static void base_settings(nora_gui *g, nora_settings *st) {
     st->max_depth = (int)g->max_depth;
     st->width = (int)g->width;
     st->height = (int)g->height;
+    st->bootstrap = (int)g->bootstrap;
+    st->chains = (int)g->chains;
+    st->seed = (uint64_t)g->seed;
+    st->guiding = g->guiding;
+    st->sms = g->sms;
+    st->sobol = g->sobol;
+    st->adaptive = g->adaptive;
+    st->restir = g->restir;
+    st->shutter = (float)g->shutter;
+    st->embree = g->embree;
 }
 
 static void settings_to_ui(nora_gui *g, const nora_settings *st) {
@@ -438,6 +458,16 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
     g->max_depth = st->max_depth;
     g->width = st->width;
     g->height = st->height;
+    g->bootstrap = st->bootstrap;
+    g->chains = st->chains;
+    g->seed = (double)st->seed;
+    g->guiding = st->guiding != 0;
+    g->sms = st->sms != 0;
+    g->sobol = st->sobol != 0;
+    g->adaptive = st->adaptive != 0;
+    g->restir = st->restir != 0;
+    g->shutter = st->shutter;
+    g->embree = st->embree != 0;
 }
 
 static int ensure_built(nora_gui *g) {
@@ -573,7 +603,8 @@ static void apply_denoise(nora_gui *g) {
     size_t np;
     float *alb, *nrm, *dep;
     if (!g->render || g->render_kind != 2 || nora_render_is_running(g->render)) return;
-    if (!g->denoise_guided && !g->denoise_oidn) return;
+    if (!g->denoise_guided && !g->denoise_oidn && g->gradient <= 0 &&
+        g->display_filter_idx == 0 && !g->ocio_path[0]) return;
     np = (size_t)g->render_w * g->render_h;
     alb = (float *)malloc(sizeof(float) * 3 * np);
     nrm = (float *)malloc(sizeof(float) * 3 * np);
@@ -586,6 +617,16 @@ static void apply_denoise(nora_gui *g) {
             logf_(g, "OIDN: not compiled in (install OpenImageDenoise and rebuild)");
     }
     free(alb); free(nrm); free(dep);
+    if (g->gradient > 0)
+        nora_gradient_reconstruct(g->rgb, g->render_w, g->render_h, (float)g->gradient);
+    if (g->display_filter_idx > 0) {
+        static const char *const kinds[] = { "", "vignette", "grain", "sharpen" };
+        nora_display_filter(g->rgb, g->render_w, g->render_h,
+                            kinds[g->display_filter_idx], g->display_filter_amt);
+    }
+    if (g->ocio_path[0] &&
+        nora_ocio_apply(g->ocio_path, g->rgb, g->render_w * g->render_h) != 0)
+        logf_(g, "OCIO: %s has no usable transform", g->ocio_path);
 }
 
 static void update_texture(nora_gui *g, cui_ctx *ui, int force) {
@@ -1268,6 +1309,14 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->width = 512;
     g->height = 512;
     g->auto_mlt = true;
+    g->embree = true;
+    g->bootstrap = 100000; g->chains = 64; g->seed = 0; g->shutter = 0;
+    g->display_filter_amt = 0.5f;
+    g->sky_elev = 45; g->sky_azim = 0; g->sky_turb = 2;
+    g->tiles_nx = 2; g->tiles_ny = 2; g->frame_start = 1; g->frame_end = 1;
+    g->subdiv_levels = 1; g->scatter_count = 100; g->scatter_radius = 5;
+    g->sel_light = -1;
+    snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
     g->exposure = 0.0f;
     g->view_mode = VIEW_EDIT;   /* solid editor by default; realtime/render is opt-in */
     g->gizmo_mode = GIZMO_MOVE;
@@ -1389,6 +1438,23 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strncmp(cmd, "scale ", 6) && parse_v3(cmd + 6, &v) == 0) return set_transform_cmd(g, 2, v);
     if (sscanf(cmd, "mode %511s", a) == 1) { g->mode_idx = !strcmp(a, "spectral"); return 0; }
     if (sscanf(cmd, "integrator %511s", a) == 1) { g->integrator_idx = !strcmp(a, "pt") ? 1 : !strcmp(a, "bdpt") ? 2 : !strcmp(a, "mmlt") ? 3 : 0; return 0; }
+    if (!strncmp(cmd, "feature ", 8)) {
+        char name[64], onoff[16];
+        bool *slot = NULL;
+        if (sscanf(cmd + 8, "%63s %15s", name, onoff) != 2) return -1;
+        if (!strcmp(name, "guiding")) slot = &g->guiding;
+        else if (!strcmp(name, "sms")) slot = &g->sms;
+        else if (!strcmp(name, "sobol")) slot = &g->sobol;
+        else if (!strcmp(name, "adaptive")) slot = &g->adaptive;
+        else if (!strcmp(name, "restir")) slot = &g->restir;
+        else if (!strcmp(name, "embree")) slot = &g->embree;
+        else if (!strcmp(name, "oidn")) slot = &g->denoise_oidn;
+        else if (!strcmp(name, "denoise")) slot = &g->denoise_guided;
+        if (!slot) return -1;
+        *slot = !strcmp(onoff, "on");
+        g->tex_dirty = 1;
+        return 0;
+    }
     if (!strcmp(cmd, "denoise oidn on")) { g->denoise_oidn = true; g->tex_dirty = 1; return 0; }
     if (!strcmp(cmd, "denoise oidn off")) { g->denoise_oidn = false; g->tex_dirty = 1; return 0; }
     if (!strcmp(cmd, "denoise guided on")) { g->denoise_guided = true; g->tex_dirty = 1; return 0; }
@@ -1761,6 +1827,33 @@ static void outliner_panel(nora_gui *g, cui_ctx *ui) {
             select_material(g, i);
         cui_pop_id(ui);
     }
+    cui_gap(ui, 6);
+    cui_muted(ui, "Lights");
+    for (i = 0; i < g->scene->nalights; i++) {
+        static const char *const lnames[] = { "Point", "Spot", "Distant", "Rect", "Disk", "Cylinder" };
+        char nm[64];
+        snprintf(nm, sizeof nm, "%s light %d", lnames[g->scene->alights[i].type], i);
+        cui_push_id_int(ui, 20000 + i);
+        if (cui_list_item(ui, nm, .icon = CUI_ICON_SUN, .selected = g->sel_light == i)) g->sel_light = i;
+        cui_pop_id(ui);
+    }
+    {
+        static const char *const ltypes[] = { "Point", "Spot", "Distant", "Rect", "Disk", "Cylinder" };
+        cui_select(ui, "add_light_type", ltypes, 6, &g->add_light_type, .label = "New light type");
+        if (cui_button(ui, "Add light", .size = CUI_SIZE_SM)) {
+            nora_light l;
+            memset(&l, 0, sizeof l);
+            l.type = (nora_light_type)g->add_light_type;
+            l.position = v3_make(0, 5, 0);
+            l.direction = v3_make(0, -1, 0);
+            l.color = v3_make(1, 1, 1);
+            l.intensity = 10.0f;
+            l.cone_deg = 45.0f;
+            l.width = 1.0f; l.height = 1.0f;
+            g->sel_light = nora_scene_add_light(g->scene, &l);
+            scene_changed(g);
+        }
+    }
     cui_scroll_end(ui);
 }
 
@@ -1836,16 +1929,70 @@ static void transform_fields(nora_gui *g, cui_ctx *ui) {
     }
 }
 
+static int vec3_fields(cui_ctx *ui, const char *prefix, v3 *value);
 static void properties_panel(nora_gui *g, cui_ctx *ui) {
     nora_material *m;
     int changed = 0, type;
     cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "props_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 10 });
+    if (g->sel_light >= 0 && g->sel_light < g->scene->nalights) {
+        nora_light *l = &g->scene->alights[g->sel_light];
+        static const char *const ltypes[] = { "Point", "Spot", "Distant", "Rect", "Disk", "Cylinder" };
+        int lt = (int)l->type, lc = 0;
+        double grp = l->group, sgrp = l->shadow_group;
+        cui_heading(ui, "Light", 4);
+        if (cui_select(ui, "light_type", ltypes, 6, &lt, .label = "Type")) { l->type = (nora_light_type)lt; lc = 1; }
+        cui_label(ui, "Colour");
+        lc |= color_edit(ui, "light_color", &l->color);
+        lc |= cui_slider(ui, "Intensity", &l->intensity, 0, 1000, .show_value = true, .format = "%.1f");
+        cui_label(ui, "Position");
+        lc |= vec3_fields(ui, "light_pos", &l->position);
+        cui_label(ui, "Direction");
+        lc |= vec3_fields(ui, "light_dir", &l->direction);
+        lc |= cui_slider(ui, "Spot cone (deg)", &l->cone_deg, 1, 180, .show_value = true, .format = "%.0f");
+        lc |= cui_slider(ui, "Penumbra", &l->penumbra, 0, 1, .show_value = true, .format = "%.2f");
+        lc |= cui_slider(ui, "Width / radius", &l->width, 0.01f, 100, .show_value = true, .format = "%.2f");
+        lc |= cui_slider(ui, "Height", &l->height, 0.01f, 100, .show_value = true, .format = "%.2f");
+        lc |= cui_slider(ui, "Gobo filter", &l->gobo, 0, 1, .show_value = true, .format = "%.2f");
+        lc |= cui_slider(ui, "Barn-door cut (deg, 0 = off)", &l->barn_deg, 0, 180, .show_value = true, .format = "%.0f");
+        lc |= cui_slider(ui, "Cookie filter", &l->cookie, 0, 1, .show_value = true, .format = "%.2f");
+        if (cui_number(ui, "light_group", &grp, 0, 63, .label = "LightMix / linking group", .step = 1)) { l->group = (int)grp; lc = 1; }
+        if (cui_number(ui, "light_sgroup", &sgrp, 0, 63, .label = "Shadow-link group", .step = 1)) { l->shadow_group = (int)sgrp; lc = 1; }
+        if (lc) scene_changed(g);
+        cui_separator(ui);
+    }
     if (g->sel_mesh >= 0 && g->sel_mesh < g->scene->nmeshes && !g->scene->meshes[g->sel_mesh].hidden) {
         cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
             cui_icon(ui, CUI_ICON_BOX, 16, CUI_COLOR_ACCENT);
             cui_heading(ui, g->scene->meshes[g->sel_mesh].name, 4);
         }
         transform_fields(g, ui);
+        cui_label(ui, "Geometry");
+        cui_row(ui, .gap = 8) {
+            cui_number(ui, "subdiv_levels", &g->subdiv_levels, 1, 4, .label = "Subdiv levels", .step = 1, .width = CUI_FILL);
+            cui_number(ui, "subdiv_disp", &g->subdiv_disp, 0, 10, .label = "Displacement", .step = 0.1, .decimals = 2, .width = CUI_FILL);
+        }
+        if (cui_button(ui, "Subdivide (Loop)", .size = CUI_SIZE_SM)) {
+            if (nora_scene_subdivide_mesh(g->scene, g->sel_mesh, (int)g->subdiv_levels, (float)g->subdiv_disp) == 0)
+                scene_changed(g);
+            else logf_(g, "subdivide failed");
+        }
+        cui_row(ui, .gap = 8) {
+            cui_number(ui, "scatter_count", &g->scatter_count, 1, 100000, .label = "Scatter count", .step = 10, .width = CUI_FILL);
+            cui_number(ui, "scatter_radius", &g->scatter_radius, 0.1, 1000, .label = "Scatter radius", .step = 0.5, .decimals = 1, .width = CUI_FILL);
+        }
+        if (cui_button(ui, "Scatter instances", .size = CUI_SIZE_SM)) {
+            v3 c = nora_mesh_center(&g->scene->meshes[g->sel_mesh]);
+            int n = nora_scene_scatter(g->scene, g->sel_mesh, (int)g->scatter_count, c,
+                                       (float)g->scatter_radius, 0.8f, 1.2f, 12345);
+            logf_(g, "scattered %d instances", n);
+            scene_changed(g);
+        }
+        if (cui_button(ui, "Add instance (offset +X)", .size = CUI_SIZE_SM)) {
+            int ni = nora_scene_add_instance(g->scene, g->sel_mesh, v3_make(2, 0, 0),
+                                             v3_make(1, 1, 1), v3_make(0, 0, 0), -1, NULL);
+            if (ni >= 0) { select_mesh(g, ni); scene_changed(g); }
+            else logf_(g, "instance failed");
+        }
         cui_separator(ui);
     }
     if (g->sel_mat < 0 || g->sel_mat >= g->scene->nmats) {
@@ -1873,6 +2020,35 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
         changed |= cui_slider(ui, "Abbe number (0 = no dispersion)", &m->abbe, 0, 90, .show_value = true, .format = "%.0f");
         cui_muted(ui, "Dispersion is visible in spectral mode.");
     }
+    if (m->type == NORA_MAT_DISNEY || m->type == NORA_MAT_OPENPBR) {
+        changed |= cui_slider(ui, "Metallic", &m->metallic, 0, 1, .show_value = true, .format = "%.2f");
+        changed |= cui_slider(ui, "Specular", &m->specular, 0, 1, .show_value = true, .format = "%.2f");
+        changed |= cui_slider(ui, "Clearcoat", &m->clearcoat, 0, 1, .show_value = true, .format = "%.2f");
+    }
+    if (m->type == NORA_MAT_OPENPBR) {
+        changed |= cui_slider(ui, "Transmission", &m->transmission, 0, 1, .show_value = true, .format = "%.2f");
+        changed |= cui_slider(ui, "Sheen / fuzz", &m->sheen, 0, 1, .show_value = true, .format = "%.2f");
+    }
+    changed |= cui_slider(ui, "Thin-film thickness (nm, 0 = off)", &m->film_thickness, 0, 1000, .show_value = true, .format = "%.0f");
+    {
+        double prio = m->priority;
+        if (cui_number(ui, "mat_priority", &prio, -100, 100, .label = "Nested-dielectric priority", .step = 1)) { m->priority = (int)prio; changed = 1; }
+    }
+    cui_label(ui, "Textures");
+    cui_input(ui, "tex_path", g->tex_path, sizeof g->tex_path, .label = "Texture file (.png/.jpg/.hdr)");
+    cui_row(ui, .gap = 8) {
+        if (cui_button(ui, "Set colour map", .size = CUI_SIZE_SM)) {
+            int ti = nora_scene_load_texture(g->scene, g->tex_path);
+            if (ti >= 0) { m->color_tex = ti; changed = 1; } else logf_(g, "texture: cannot load %s", g->tex_path);
+        }
+        if (cui_button(ui, "Set normal map", .size = CUI_SIZE_SM)) {
+            int ti = nora_scene_load_texture(g->scene, g->tex_path);
+            if (ti >= 0) { m->normal_tex = ti; changed = 1; } else logf_(g, "texture: cannot load %s", g->tex_path);
+        }
+        if (cui_button(ui, "Clear maps", .size = CUI_SIZE_SM)) { m->color_tex = -1; m->normal_tex = -1; changed = 1; }
+    }
+    if (m->normal_tex >= 0)
+        changed |= cui_slider(ui, "Normal strength", &m->normal_strength, 0, 4, .show_value = true, .format = "%.2f");
     cui_separator(ui);
     cui_label(ui, "Subsurface scattering");
     changed |= cui_slider(ui, "SSS weight", &m->sss_weight, 0, 1, .show_value = true, .format = "%.2f");
@@ -1891,6 +2067,152 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
         if (changed || emission_changed) material_changed(g, emission_changed);
     }
     cui_scroll_end(ui);
+}
+
+
+/* ------------------------------------------------------- output actions */
+/* Blocking exports mirroring the CLI passes, using current panel settings. */
+static void gui_write_aovs(nora_gui *g) {
+    nora_settings st; size_t np; float *bufs[7]; nora_aov_set set; int bi;
+    const char *names[7] = { "albedo", "normal", "depth", "position", "uv", "object-id", "material-id" };
+    char path[1024];
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    np = (size_t)st.width * st.height;
+    for (bi = 0; bi < 7; bi++) bufs[bi] = (float *)malloc(sizeof(float) * 3 * np);
+    set.albedo = bufs[0]; set.normal = bufs[1]; set.depth = bufs[2];
+    set.position = bufs[3]; set.uv = bufs[4]; set.object_id = bufs[5]; set.material_id = bufs[6];
+    if (!bufs[0] || nora_render_aovs_ex(g->scene, &st, &set) != 0) { logf_(g, "AOV render failed"); }
+    else {
+        for (bi = 0; bi < 7; bi++) {
+            snprintf(path, sizeof path, "%s-%s.pfm", g->aov_prefix, names[bi]);
+            nora_write_pfm(path, bufs[bi], st.width, st.height);
+        }
+        logf_(g, "wrote AOVs %s-{albedo,normal,depth,position,uv,object-id,material-id}.pfm", g->aov_prefix);
+    }
+    for (bi = 0; bi < 7; bi++) free(bufs[bi]);
+}
+static void gui_write_lpe(nora_gui *g) {
+    nora_settings st, dst; size_t np, k; float *direct, *beauty; char path[1024];
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    np = (size_t)st.width * st.height;
+    direct = (float *)malloc(sizeof(float) * 3 * np);
+    beauty = (float *)malloc(sizeof(float) * 3 * np);
+    dst = st; dst.max_depth = 1; dst.integrator = NORA_INT_PT;
+    if (!direct || !beauty || nora_render_blocking(g->scene, &st, beauty, NULL) != 0 ||
+        nora_render_blocking(g->scene, &dst, direct, NULL) != 0) { logf_(g, "LPE render failed"); }
+    else {
+        snprintf(path, sizeof path, "%s-direct.pfm", g->aov_prefix);
+        nora_write_pfm(path, direct, st.width, st.height);
+        for (k = 0; k < 3 * np; k++) { beauty[k] -= direct[k]; if (beauty[k] < 0) beauty[k] = 0; }
+        snprintf(path, sizeof path, "%s-indirect.pfm", g->aov_prefix);
+        nora_write_pfm(path, beauty, st.width, st.height);
+        logf_(g, "wrote LPE passes %s-{direct,indirect}.pfm", g->aov_prefix);
+    }
+    free(direct); free(beauty);
+}
+static void gui_write_exr(nora_gui *g, int deep) {
+    nora_settings st; size_t np; float *img, *bufs[7]; nora_aov_set set; int bi, rc;
+    if (!nora_exr_available()) { logf_(g, "EXR: OpenEXR not compiled in"); return; }
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    np = (size_t)st.width * st.height;
+    img = (float *)malloc(sizeof(float) * 3 * np);
+    for (bi = 0; bi < 7; bi++) bufs[bi] = (float *)malloc(sizeof(float) * 3 * np);
+    set.albedo = bufs[0]; set.normal = bufs[1]; set.depth = bufs[2];
+    set.position = bufs[3]; set.uv = bufs[4]; set.object_id = bufs[5]; set.material_id = bufs[6];
+    if (!img || !bufs[0] || nora_render_blocking(g->scene, &st, img, NULL) != 0 ||
+        nora_render_aovs_ex(g->scene, &st, &set) != 0) { logf_(g, "EXR render failed"); rc = -1; }
+    else if (deep) {
+        rc = nora_write_exr_deep(g->save_path, img, bufs[2], st.width, st.height);
+        logf_(g, rc == 0 ? "wrote deep EXR %s" : "deep EXR failed", g->save_path);
+    } else {
+        nora_exr_layer layers[8];
+        layers[0].name = ""; layers[0].rgb = img;
+        layers[1].name = "albedo"; layers[1].rgb = bufs[0];
+        layers[2].name = "normal"; layers[2].rgb = bufs[1];
+        layers[3].name = "depth"; layers[3].rgb = bufs[2];
+        layers[4].name = "position"; layers[4].rgb = bufs[3];
+        layers[5].name = "uv"; layers[5].rgb = bufs[4];
+        layers[6].name = "object_id"; layers[6].rgb = bufs[5];
+        layers[7].name = "material_id"; layers[7].rgb = bufs[6];
+        rc = nora_write_exr_layers(g->save_path, layers, 8, NULL, NULL, st.width, st.height);
+        logf_(g, rc == 0 ? "wrote multi-layer EXR %s" : "multi-layer EXR failed", g->save_path);
+    }
+    free(img);
+    for (bi = 0; bi < 7; bi++) free(bufs[bi]);
+}
+static void gui_lightmix(nora_gui *g) {
+    nora_settings st; int groups[64], ng = 0, gi, li; float *passes; char path[1024];
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    for (li = 0; li < g->scene->nalights; li++) {
+        int grp = g->scene->alights[li].group, seen = 0, k;
+        for (k = 0; k < ng; k++) if (groups[k] == grp) seen = 1;
+        if (!seen && ng < 64) groups[ng++] = grp;
+    }
+    passes = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height * (ng + 1));
+    if (!passes || nora_render_lightmix(g->scene, &st, groups, ng, passes) != 0) { logf_(g, "LightMix failed"); }
+    else {
+        snprintf(path, sizeof path, "%s-base.pfm", g->aov_prefix);
+        nora_write_image(path, passes, st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
+        for (gi = 0; gi < ng; gi++) {
+            snprintf(path, sizeof path, "%s-group%d.pfm", g->aov_prefix, groups[gi]);
+            nora_write_image(path, passes + (size_t)(gi + 1) * 3 * st.width * st.height,
+                             st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
+        }
+        logf_(g, "LightMix: base + %d group passes (%s-*.pfm)", ng, g->aov_prefix);
+    }
+    free(passes);
+}
+static void gui_bake(nora_gui *g) {
+    nora_settings st; float *img;
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+    if (!img || nora_render_bake(g->scene, &st, img) != 0) logf_(g, "bake failed");
+    else {
+        nora_write_image(g->save_path, img, st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
+        logf_(g, "baked %dx%d UV lighting to %s", st.width, st.height, g->save_path);
+    }
+    free(img);
+}
+static void gui_tiles(nora_gui *g) {
+    nora_settings st; float *img;
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+    if (!img || nora_render_tiles(g->scene, &st, (int)g->tiles_nx, (int)g->tiles_ny, img) != 0)
+        logf_(g, "tile rendering failed");
+    else {
+        nora_write_image(g->save_path, img, st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
+        logf_(g, "rendered %dx%d tiles to %s", (int)g->tiles_nx, (int)g->tiles_ny, g->save_path);
+    }
+    free(img);
+}
+static void gui_frames(nora_gui *g) {
+    nora_settings st; float *accum = NULL, *frame; int fr;
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    frame = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+    if (!frame) return;
+    for (fr = (int)g->frame_start; fr <= (int)g->frame_end; fr++) {
+        char path[1024];
+        const char *pct = strstr(g->save_path, "%04d");
+        st.seed = (uint64_t)g->seed + (uint64_t)fr;
+        if (nora_render_blocking(g->scene, &st, frame, NULL) != 0) { logf_(g, "frame %d failed", fr); break; }
+        if (g->temporal > 0 && accum) nora_temporal_blend(accum, frame, st.width, st.height, (float)g->temporal);
+        else {
+            if (!accum) accum = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+            memcpy(accum, frame, sizeof(float) * 3 * (size_t)st.width * st.height);
+        }
+        if (pct) snprintf(path, sizeof path, "%.*s%04d%s", (int)(pct - g->save_path), g->save_path, fr, pct + 4);
+        else snprintf(path, sizeof path, "nora_%04d.png", fr);
+        nora_write_image(path, accum, st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
+        logf_(g, "frame %d -> %s", fr, path);
+    }
+    free(accum); free(frame);
 }
 
 static void render_panel(nora_gui *g, cui_ctx *ui) {
@@ -1942,14 +2264,58 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         cui_number(ui, "h", &g->height, 16, 8192, .label = "Height", .step = 64, .width = CUI_FILL);
     }
     cui_switch(ui, "Switch to MLT when the camera stops", &g->auto_mlt);
+    cui_label(ui, "Sampling");
+    cui_switch(ui, "Path guiding (PT)", &g->guiding);
+    cui_switch(ui, "SMS caustics (biased)", &g->sms);
+    cui_switch(ui, "Sobol sampler (PT/BDPT)", &g->sobol);
+    cui_switch(ui, "Adaptive sampling (PT)", &g->adaptive);
+    cui_switch(ui, "ReSTIR direct-light resampling (PT)", &g->restir);
+    cui_switch(ui, "Embree traversal (off = built-in BVH)", &g->embree);
+    cui_number(ui, "bootstrap", &g->bootstrap, 0, 1e7, .label = "MLT bootstrap paths", .step = 1000);
+    cui_number(ui, "chains", &g->chains, 1, 4096, .label = "MLT Markov chains", .step = 1);
+    cui_number(ui, "seed", &g->seed, 0, 1e9, .label = "Random seed", .step = 1);
+    cui_number(ui, "shutter", &g->shutter, 0, 1, .label = "Shutter fraction", .step = 0.05, .decimals = 2);
     cui_label(ui, "Denoising (applied to the finished render)");
     if (cui_switch(ui, "Guided a-trous denoise", &g->denoise_guided)) g->tex_dirty = 1;
     if (cui_switch(ui, "Intel OIDN denoise", &g->denoise_oidn)) g->tex_dirty = 1;
     if (!nora_oidn_available())
         cui_muted(ui, "OIDN not compiled in: install OpenImageDenoise and rebuild");
+    if (cui_number(ui, "gradient", &g->gradient, 0, 100, .label = "Gradient-domain reconstruction lambda (0 = off)", .step = 0.1, .decimals = 2)) g->tex_dirty = 1;
+    {
+        static const char *const dfs[] = { "None", "Vignette", "Grain", "Sharpen" };
+        if (cui_select(ui, "display_filter", dfs, 4, &g->display_filter_idx, .label = "Display filter")) g->tex_dirty = 1;
+        if (g->display_filter_idx > 0 &&
+            cui_slider(ui, "Display filter amount", &g->display_filter_amt, 0, 2, .show_value = true, .format = "%.2f")) g->tex_dirty = 1;
+    }
+    cui_input(ui, "ocio_path", g->ocio_path, sizeof g->ocio_path, .label = "OCIO config (.ocio, empty = off)");
     cui_separator(ui);
     if (cui_slider(ui, "Exposure (EV)", &g->exposure, -5, 5, .show_value = true, .format = "%.1f")) g->tex_dirty = 1;
     if (cui_select(ui, "tonemap", tms, 3, &g->tonemap_idx, .label = "Tone mapping")) g->tex_dirty = 1;
+    cui_separator(ui);
+    cui_label(ui, "Output passes (blocking, current settings)");
+    cui_input(ui, "aov_prefix", g->aov_prefix, sizeof g->aov_prefix, .label = "Pass file prefix");
+    cui_row(ui, .gap = 8) {
+        if (cui_button(ui, "Write AOVs", .size = CUI_SIZE_SM)) gui_write_aovs(g);
+        if (cui_button(ui, "Write LPE", .size = CUI_SIZE_SM)) gui_write_lpe(g);
+        if (cui_button(ui, "LightMix", .size = CUI_SIZE_SM)) gui_lightmix(g);
+    }
+    cui_row(ui, .gap = 8) {
+        if (cui_button(ui, "Multi-layer EXR", .size = CUI_SIZE_SM)) gui_write_exr(g, 0);
+        if (cui_button(ui, "Deep EXR", .size = CUI_SIZE_SM)) gui_write_exr(g, 1);
+        if (cui_button(ui, "Bake UV lighting", .size = CUI_SIZE_SM)) gui_bake(g);
+    }
+    if (!nora_exr_available()) cui_muted(ui, "EXR passes need an OpenEXR build");
+    cui_row(ui, .gap = 8) {
+        cui_number(ui, "tiles_nx", &g->tiles_nx, 1, 64, .label = "Tiles X", .step = 1, .width = CUI_FILL);
+        cui_number(ui, "tiles_ny", &g->tiles_ny, 1, 64, .label = "Tiles Y", .step = 1, .width = CUI_FILL);
+        if (cui_button(ui, "Render tiles", .size = CUI_SIZE_SM)) gui_tiles(g);
+    }
+    cui_row(ui, .gap = 8) {
+        cui_number(ui, "frame_start", &g->frame_start, 0, 100000, .label = "Frame start", .step = 1, .width = CUI_FILL);
+        cui_number(ui, "frame_end", &g->frame_end, 0, 100000, .label = "Frame end", .step = 1, .width = CUI_FILL);
+        cui_number(ui, "temporal", &g->temporal, 0, 1, .label = "Temporal blend", .step = 0.05, .decimals = 2, .width = CUI_FILL);
+    }
+    if (cui_button(ui, "Render sequence (output may contain %04d)", .size = CUI_SIZE_SM)) gui_frames(g);
     cui_separator(ui);
     cui_label(ui, "Environment");
     cui_input(ui, "env_path", g->env_path, sizeof g->env_path, .label = "Environment map (.hdr, .png, .jpg)");
@@ -1962,12 +2328,54 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         if (cui_slider(ui, "Environment rotation", &g->scene->env_rotation, -180.0f, 180.0f,
                        .show_value = true, .format = "%.0f deg")) scene_changed(g);
     }
+    cui_label(ui, "Constant environment colour");
+    if (color_edit(ui, "env_color", &g->scene->env_color)) scene_changed(g);
+    cui_row(ui, .gap = 8) {
+        cui_number(ui, "sky_elev", &g->sky_elev, -10, 90, .label = "Sky sun elevation", .step = 1, .width = CUI_FILL);
+        cui_number(ui, "sky_azim", &g->sky_azim, -180, 360, .label = "Azimuth", .step = 1, .width = CUI_FILL);
+        cui_number(ui, "sky_turb", &g->sky_turb, 1, 10, .label = "Turbidity", .step = 0.5, .decimals = 1, .width = CUI_FILL);
+    }
+    if (cui_button(ui, "Apply Nishita sky", .size = CUI_SIZE_SM)) {
+        if (nora_scene_set_sky(g->scene, (float)g->sky_elev, (float)g->sky_azim, (float)g->sky_turb) == 0) {
+            g->scene->env_color = v3_make(0, 0, 0);
+            scene_changed(g);
+        } else logf_(g, "sky failed");
+    }
+    cui_label(ui, "Volume medium");
+    {
+        double ss = g->scene->medium_ss, sa = g->scene->medium_sa, gg = g->scene->medium_g, het = g->scene->medium_hetero;
+        int mc = 0;
+        cui_row(ui, .gap = 8) {
+            mc |= cui_number(ui, "med_ss", &ss, 0, 100, .label = "Scattering", .step = 0.1, .decimals = 3, .width = CUI_FILL);
+            mc |= cui_number(ui, "med_sa", &sa, 0, 100, .label = "Absorption", .step = 0.1, .decimals = 3, .width = CUI_FILL);
+            mc |= cui_number(ui, "med_g", &gg, -0.99, 0.99, .label = "HG g", .step = 0.05, .decimals = 2, .width = CUI_FILL);
+            mc |= cui_number(ui, "med_het", &het, 0, 100, .label = "Hetero scale", .step = 0.1, .decimals = 2, .width = CUI_FILL);
+        }
+        if (mc) {
+            g->scene->medium_ss = (float)ss; g->scene->medium_sa = (float)sa;
+            g->scene->medium_g = (float)gg; g->scene->medium_hetero = (float)het;
+            scene_changed(g);
+        }
+    }
+    cui_input(ui, "volume_path", g->volume_path, sizeof g->volume_path, .label = "OpenVDB volume (.vdb)");
+    if (cui_button(ui, "Load volume", .size = CUI_SIZE_SM)) {
+        char err[512];
+        if (!nora_vdb_available()) logf_(g, "OpenVDB not compiled in");
+        else if (nora_scene_load_vdb(g->scene, g->volume_path, 1.0f, err, sizeof err) != 0) logf_(g, "volume: %s", err);
+        else { logf_(g, "loaded volume %s", g->volume_path); scene_changed(g); }
+    }
+    cui_input(ui, "materialx_path", g->materialx_path, sizeof g->materialx_path, .label = "MaterialX file (.mtlx)");
+    if (cui_button(ui, "Import MaterialX materials", .size = CUI_SIZE_SM)) {
+        char err[512];
+        if (nora_scene_load_materialx(g->scene, g->materialx_path, err, sizeof err) != 0) logf_(g, "MaterialX: %s", err);
+        else { logf_(g, "imported MaterialX %s", g->materialx_path); ensure_graphs(g); scene_changed(g); }
+    }
     cui_separator(ui);
     cui_label(ui, "Files");
     if (cui_switch(ui, "Hot reload (watch the scene's files)", &g->hot_reload) && g->hot_reload) watch_update(g);
     cui_textf(ui, "%d watched file%s, polled every 0.5 s", g->ndeps, g->ndeps == 1 ? "" : "s");
     cui_input(ui, "scene_path", g->scene_path, sizeof g->scene_path, .label = "Scene / model file");
-    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import model (.obj/.stl/.ply/.off/.gltf/.glb)");
+    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import model (.obj/.stl/.ply/.off/.gltf/.glb/.usda/.usd/.usdc/.abc)");
     cui_input(ui, "export_path", g->export_path, sizeof g->export_path, .label = "Export model (.obj/.stl/.ply/.off/.gltf/.glb)");
     cui_scroll_end(ui);
 }
@@ -1994,6 +2402,11 @@ static void camera_panel(nora_gui *g, cui_ctx *ui) {
     cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
         cui_icon(ui, CUI_ICON_CAMERA, 16, CUI_COLOR_ACCENT);
         cui_heading(ui, "Camera", 4);
+    }
+    {
+        static const char *const ctypes[] = { "Perspective", "Orthographic", "Spherical", "Fisheye", "Bake (UV)" };
+        int ct = (int)cam->type;
+        if (cui_select(ui, "cam_type", ctypes, 5, &ct, .label = "Camera type")) { cam->type = (nora_camera_type)ct; changed = 1; }
     }
     cui_label(ui, "Position");
     if (vec3_fields(ui, "cam_pos", &cam->pos)) { cam_from_scene(g); changed = 1; }
