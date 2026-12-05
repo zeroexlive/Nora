@@ -693,6 +693,39 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* rect area light + portal + shadow linking */
+    {
+        nora_scene *rs = nora_scene_cornell(0);
+        nora_light rl;
+        nora_portal po;
+        double m0, m1;
+        CHECK(rs != NULL);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32; st.shutter = 0;
+        CHECK(nora_scene_build(rs) == 0);
+        CHECK(nora_render_blocking(rs, &st, a, NULL) == 0);
+        m0 = mean_lum(a, W * H);
+        memset(&rl, 0, sizeof rl);
+        rl.type = NORA_LIGHT_RECT;
+        rl.position = v3_make(278, 500, 278);
+        rl.direction = v3_make(0, -1, 0);
+        rl.color = v3_make(1, 1, 1);
+        rl.intensity = 3.0f;
+        rl.width = 200.0f; rl.height = 200.0f;
+        nora_scene_add_light(rs, &rl);
+        memset(&po, 0, sizeof po);
+        po.center = v3_make(278, 548, 278);
+        po.normal = v3_make(0, -1, 0);
+        po.width = 200.0f; po.height = 200.0f;
+        nora_scene_add_portal(rs, &po);
+        rs->env_color = v3_make(0.2f, 0.2f, 0.25f);
+        CHECK(nora_scene_build(rs) == 0);
+        CHECK(nora_render_blocking(rs, &st, b, NULL) == 0);
+        m1 = mean_lum(b, W * H);
+        printf("  rect+portal mean: base %.4f lit %.4f\n", m0, m1);
+        CHECK(!has_nan(b, W * H));
+        CHECK(m1 > m0 * 1.05);
+        nora_scene_destroy(rs);
+    }
     /* OpenPBR material variants render finite */
     {
         nora_scene *os = nora_scene_cornell(1);

@@ -68,7 +68,7 @@ void nora_scene_destroy(nora_scene *s) {
     int i;
     if (!s) return;
     free_built(s);
-    free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights);
+    free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights); free(s->portals);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
     for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }
     free(s->texs);
@@ -145,6 +145,15 @@ void nora_material_default(nora_material *m, const char *name) {
     m->sss_radius = 1.0f;
     m->sss_color = v3_make(0.9f, 0.6f, 0.5f);
     m->shader = -1;
+}
+
+int nora_scene_add_portal(nora_scene *s, const nora_portal *p) {
+    GROW(s->portals, s->nportals, s->cap_portals, nora_portal);
+    s->portals[s->nportals] = *p;
+    if (v3_len(s->portals[s->nportals].normal) > 0.0f)
+        s->portals[s->nportals].normal = v3_norm(s->portals[s->nportals].normal);
+    s->built = 0;
+    return s->nportals++;
 }
 
 int nora_scene_load_texture(nora_scene *s, const char *path) {
@@ -1495,7 +1504,7 @@ NORA_INLINE int tri_hit(const nora_tri_accel *t, int i, const ray3 *r, float tma
     return 1;
 }
 
-static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) {
+static int traverse_g(const nora_scene *s, const ray3 *r, nora_hit *hit, int any, int ignore_group) {
     int stack[96], sp = 0, found = 0, ni = s->tlas_root >= 0 ? s->tlas_root : 0;
     float o[3], inv[3], tmax = r->tmax, tn;
     if (!s->built || s->nnodes == 0) return 0;
@@ -1530,6 +1539,11 @@ static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) 
                     hit_ok = tri_hit(&s->accel, i, &rr, tmax, &t, &b1, &b2);
                 } else {
                     hit_ok = tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2);
+                }
+                if (hit_ok && ignore_group != 0) {
+                    int mm = s->tris[s->prim_idx[i]].mesh;
+                    if (mm >= 0 && mm < s->nmeshes && s->meshes[mm].shadow_group == ignore_group)
+                        hit_ok = 0;
                 }
                 if (hit_ok) {
                     found = 1;
@@ -1677,7 +1691,7 @@ int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
         return 1;
     }
 #endif
-    return traverse(s, r, hit, 0);
+    return traverse_g(s, r, hit, 0, 0);
 }
 int nora_occluded(const nora_scene *s, const ray3 *r) {
 #ifdef NORA_WITH_EMBREE
@@ -1695,7 +1709,12 @@ int nora_occluded(const nora_scene *s, const ray3 *r) {
         return ray.tfar < 0.0f;
     }
 #endif
-    { nora_hit h; return traverse(s, r, &h, 1); }
+    { nora_hit h; return traverse_g(s, r, &h, 1, 0); }
+}
+int nora_occluded_ex(const nora_scene *s, const ray3 *r, int ignore_group) {
+    nora_hit h;
+    if (ignore_group == 0) return nora_occluded(s, r);
+    return traverse_g(s, r, &h, 1, ignore_group);
 }
 
 /* ------------------------------------------------------------ instances */
