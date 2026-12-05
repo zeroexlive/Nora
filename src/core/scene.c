@@ -40,6 +40,7 @@ nora_scene *nora_scene_create(void) {
 
 static void free_built(nora_scene *s) {
     free(s->nodes); s->nodes = NULL; s->nnodes = 0;
+    free(s->blas_roots); s->blas_roots = NULL; s->tlas_root = -1;
     free(s->prim_idx); s->prim_idx = NULL;
     { int k; for (k = 0; k < 9; k++) { free(s->accel.c[k]); s->accel.c[k] = NULL; } }
     free(s->light_tris); s->light_tris = NULL; s->nlights = 0;
@@ -751,6 +752,51 @@ static int tri_live(const nora_scene *s, int i) {
     return !(m >= 0 && m < s->nmeshes && s->meshes[m].hidden);
 }
 
+
+/* TLAS over mesh bounds: median split, leaves encode count = -(mesh+1).
+ * Children are allocated as an adjacent pair before recursing so the
+ * traversal invariant right = left + 1 holds. */
+static int tlas_build_rec(bbuild *b, bprim *mprims, int *midx, int first, int count, int ni) {
+    int i, a;
+    float bmin[3] = { NORA_INFF, NORA_INFF, NORA_INFF };
+    float bmax[3] = { -NORA_INFF, -NORA_INFF, -NORA_INFF };
+    float cmin[3] = { NORA_INFF, NORA_INFF, NORA_INFF };
+    float cmax[3] = { -NORA_INFF, -NORA_INFF, -NORA_INFF };
+    for (i = first; i < first + count; i++) {
+        const bprim *p = &mprims[midx[i]];
+        for (a = 0; a < 3; a++) {
+            bmin[a] = fminf(bmin[a], p->bmin[a]); bmax[a] = fmaxf(bmax[a], p->bmax[a]);
+            cmin[a] = fminf(cmin[a], p->c[a]); cmax[a] = fmaxf(cmax[a], p->c[a]);
+        }
+    }
+    for (a = 0; a < 3; a++) { b->nodes[ni].bmin[a] = bmin[a]; b->nodes[ni].bmax[a] = bmax[a]; }
+    if (count <= 1) {
+        b->nodes[ni].left_or_first = 0;
+        b->nodes[ni].count = -(midx[first] + 1);
+        return ni;
+    }
+    {
+        int axis = 0, mid, left, right;
+        float ext = 0.0f;
+        for (a = 0; a < 3; a++)
+            if (cmax[a] - cmin[a] > ext) { ext = cmax[a] - cmin[a]; axis = a; }
+        for (i = first + 1; i < first + count; i++) {
+            int v = midx[i], j = i - 1;
+            while (j >= first && mprims[midx[j]].c[axis] > mprims[v].c[axis]) { midx[j + 1] = midx[j]; j--; }
+            midx[j + 1] = v;
+        }
+        mid = first + count / 2;
+        left = bvh_new_node(b);
+        right = bvh_new_node(b);
+        if (left < 0 || right != left + 1) return -1;
+        b->nodes[ni].left_or_first = left;
+        b->nodes[ni].count = 0;
+        if (tlas_build_rec(b, mprims, midx, first, mid - first, left) < 0) return -1;
+        if (tlas_build_rec(b, mprims, midx, mid, first + count - mid, right) < 0) return -1;
+    }
+    return ni;
+}
+
 static int build_bvh(nora_scene *s) {
     bbuild b;
     int i, root, nlive = 0;
@@ -778,8 +824,94 @@ static int build_bvh(nora_scene *s) {
         if (tri_live(s, i)) b.idx[nlive++] = i;
     }
     if (nlive == 0) { free(b.prims); free(b.idx); return 0; }
-    root = bvh_new_node(&b);
-    bvh_split(&b, root, 0, nlive, 0);
+    s->tlas_root = -1;
+    {
+        /* two-level instancing BVH when every live triangle belongs to a
+         * mesh and there are at least two non-empty meshes */
+        int eligible = s->nmeshes >= 2;
+        int *mesh_count = NULL, *mesh_start = NULL, nonempty = 0;
+        if (eligible) {
+            mesh_count = (int *)calloc((size_t)s->nmeshes, sizeof(int));
+            mesh_start = (int *)malloc(sizeof(int) * (size_t)s->nmeshes);
+            if (!mesh_count || !mesh_start) eligible = 0;
+        }
+        if (eligible) {
+            int *grouped = (int *)malloc(sizeof(int) * (size_t)nlive);
+            int *cursor = (int *)malloc(sizeof(int) * (size_t)s->nmeshes);
+            if (!grouped || !cursor) eligible = 0;
+            else {
+                for (i = 0; i < nlive; i++) {
+                    int mm = s->tris[b.idx[i]].mesh;
+                    if (mm < 0 || mm >= s->nmeshes) { eligible = 0; break; }
+                    mesh_count[mm]++;
+                }
+                if (eligible) {
+                    int acc = 0, mm;
+                    for (mm = 0; mm < s->nmeshes; mm++) {
+                        mesh_start[mm] = acc;
+                        cursor[mm] = acc;
+                        acc += mesh_count[mm];
+                        if (mesh_count[mm] > 0) nonempty++;
+                    }
+                    if (nonempty < 2) eligible = 0;
+                    else {
+                        for (i = 0; i < nlive; i++) {
+                            int mm = s->tris[b.idx[i]].mesh;
+                            grouped[cursor[mm]++] = b.idx[i];
+                        }
+                        memcpy(b.idx, grouped, sizeof(int) * (size_t)nlive);
+                    }
+                }
+            }
+            free(grouped); free(cursor);
+        }
+        if (eligible) {
+            bprim *mprims = (bprim *)calloc((size_t)s->nmeshes, sizeof(bprim));
+            int *midx = (int *)malloc(sizeof(int) * (size_t)nonempty);
+            int mm, nm = 0;
+            s->blas_roots = (int *)malloc(sizeof(int) * (size_t)s->nmeshes);
+            if (!mprims || !midx || !s->blas_roots) { free(mprims); free(midx); eligible = 0; }
+            else {
+                for (mm = 0; mm < s->nmeshes; mm++) {
+                    int j, a;
+                    s->blas_roots[mm] = -1;
+                    if (mesh_count[mm] == 0) continue;
+                    for (a = 0; a < 3; a++) {
+                        mprims[mm].bmin[a] = NORA_INFF;
+                        mprims[mm].bmax[a] = -NORA_INFF;
+                    }
+                    for (j = mesh_start[mm]; j < mesh_start[mm] + mesh_count[mm]; j++) {
+                        const bprim *p = &b.prims[b.idx[j]];
+                        for (a = 0; a < 3; a++) {
+                            mprims[mm].bmin[a] = fminf(mprims[mm].bmin[a], p->bmin[a]);
+                            mprims[mm].bmax[a] = fmaxf(mprims[mm].bmax[a], p->bmax[a]);
+                        }
+                    }
+                    for (a = 0; a < 3; a++)
+                        mprims[mm].c[a] = 0.5f * (mprims[mm].bmin[a] + mprims[mm].bmax[a]);
+                    midx[nm++] = mm;
+                }
+                for (mm = 0; mm < s->nmeshes; mm++) {
+                    if (mesh_count[mm] == 0) continue;
+                    root = bvh_new_node(&b);
+                    s->blas_roots[mm] = root;
+                    bvh_split(&b, root, mesh_start[mm], mesh_count[mm], 0);
+                }
+                root = bvh_new_node(&b);
+                s->tlas_root = tlas_build_rec(&b, mprims, midx, 0, nm, root);
+                if (s->tlas_root < 0) eligible = 0;
+            }
+            free(mprims); free(midx);
+        }
+        if (!eligible) {
+            free(s->blas_roots); s->blas_roots = NULL;
+            s->tlas_root = -1;
+            b.nnodes = 0;
+            root = bvh_new_node(&b);
+            bvh_split(&b, root, 0, nlive, 0);
+        }
+        free(mesh_count); free(mesh_start);
+    }
     s->nodes = b.nodes;
     s->nnodes = b.nnodes;
     s->prim_idx = b.idx;
@@ -1356,16 +1488,21 @@ NORA_INLINE int tri_hit(const nora_tri_accel *t, int i, const ray3 *r, float tma
 }
 
 static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) {
-    int stack[96], sp = 0, found = 0, ni = 0;
+    int stack[96], sp = 0, found = 0, ni = s->tlas_root >= 0 ? s->tlas_root : 0;
     float o[3], inv[3], tmax = r->tmax, tn;
     if (!s->built || s->nnodes == 0) return 0;
     o[0] = r->o.x; o[1] = r->o.y; o[2] = r->o.z;
     inv[0] = 1.0f / (r->d.x != 0.0f ? r->d.x : 1e-30f);
     inv[1] = 1.0f / (r->d.y != 0.0f ? r->d.y : 1e-30f);
     inv[2] = 1.0f / (r->d.z != 0.0f ? r->d.z : 1e-30f);
-    if (!ray_box(s->nodes[0].bmin, s->nodes[0].bmax, o, inv, tmax, &tn)) return 0;
+    if (!ray_box(s->nodes[ni].bmin, s->nodes[ni].bmax, o, inv, tmax, &tn)) return 0;
     for (;;) {
         const nora_bvh_node *n = &s->nodes[ni];
+        if (n->count < 0) {
+            /* TLAS leaf: descend into the mesh BLAS */
+            ni = s->blas_roots[-(n->count + 1)];
+            continue;
+        }
         if (n->count > 0) {
             int i;
             for (i = n->left_or_first; i < n->left_or_first + n->count; i++) {
