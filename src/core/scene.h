@@ -68,6 +68,7 @@ typedef struct nora_material {
     v3 edge_tint;              /* conductor reflectance at grazing angles (Gulbrandsen 2014) */
     float roughness;           /* perceptual roughness, GGX alpha = roughness^2; 0 = smooth */
     float ior;                 /* dielectric / plastic coat index of refraction (at 587.6 nm) */
+    int priority;              /* nested-dielectric priority (higher wins) */
     float abbe;                /* Abbe number; 0 = no dispersion. Used in spectral mode only */
     float metallic;            /* Disney: 0 dielectric, 1 metal */
     float specular;            /* Disney: dielectric F0 scale (0.5 = F0 0.04) */
@@ -138,6 +139,7 @@ typedef struct nora_mesh {
     v3 velocity;               /* motion blur: displacement over the shutter */
     int light_group;           /* light linking: 0 = all analytic lights */
     int shadow_group;          /* shadow linking group */
+    int visibility;            /* mask: 1 camera 2 shadow 4 diffuse 8 specular; 0 = all */
     quat rot;
     v3 pivot;
     int first_pos, npos, first_nrm, nnrm;   /* owned vertex ranges (after nora_scene_own_vertices) */
@@ -227,6 +229,7 @@ typedef struct nora_scene {
     float env_power;                     /* integral of environment luminance over the sphere */
     int built;
     int has_motion;            /* any mesh velocity nonzero (swept BVH) */
+    int has_visibility;        /* any mesh visibility mask set */
     void *embree_scene;        /* RTCScene when built with Embree, else NULL */
     int *embree_prim_tri;      /* Embree primID -> triangle index */
     int use_embree;            /* runtime backend select (default 1 when available) */
@@ -270,6 +273,8 @@ int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path
 /* OpenVDB density volume import (NORA_WITH_OPENVDB builds). 0 on success. */
 int nora_vdb_available(void);
 int nora_scene_load_vdb(nora_scene *s, const char *path, float scale, char *err, size_t errcap);
+/* Texture cache stats: entries and total bytes (cache is keyed by path). */
+void nora_scene_texture_cache_stats(const nora_scene *s, int *entries, size_t *bytes);
 int nora_scene_load_materialx(nora_scene *s, const char *path, char *err, size_t errcap);
 void nora_material_default(nora_material *m, const char *name);
 

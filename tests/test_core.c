@@ -693,6 +693,38 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* visibility masks + nested dielectric priority */
+    {
+        nora_scene *vs2 = nora_scene_cornell(1);
+        int i2, gi;
+        double m0, m1;
+        CHECK(vs2 != NULL);
+        gi = nora_scene_find_material(vs2, "Glass");
+        CHECK(gi >= 0);
+        vs2->mats[gi].priority = 10;
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 16; st.shutter = 0;
+        st.crop_x0 = st.crop_y0 = st.crop_x1 = st.crop_y1 = 0;
+        CHECK(nora_scene_build(vs2) == 0);
+        CHECK(nora_render_blocking(vs2, &st, a, NULL) == 0);
+        m0 = mean_lum(a, W * H);
+        /* hide tall block from camera rays only */
+        for (i2 = 0; i2 < vs2->nmeshes; i2++)
+            if (!strcmp(vs2->meshes[i2].name, "Tall block"))
+                vs2->meshes[i2].visibility = 2 | 4 | 8;
+        CHECK(nora_scene_build(vs2) == 0);
+        CHECK(vs2->has_visibility);
+        CHECK(nora_render_blocking(vs2, &st, b, NULL) == 0);
+        m1 = mean_lum(b, W * H);
+        printf("  visibility mean: base %.4f camera-hidden %.4f\n", m0, m1);
+        CHECK(!has_nan(b, W * H));
+        CHECK(fabs(m1 - m0) / m0 > 0.005);
+        {
+            int entries; size_t bytes;
+            nora_scene_texture_cache_stats(vs2, &entries, &bytes);
+            CHECK(entries >= 0);
+        }
+        nora_scene_destroy(vs2);
+    }
     /* tile rendering + display filters */
     {
         nora_scene *ts = nora_scene_cornell(0);
