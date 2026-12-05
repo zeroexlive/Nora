@@ -16,6 +16,7 @@ else()
     set(CMAKE_C_STANDARD 99)
 endif()
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -166,6 +167,12 @@ if(NORA_WITH_OSL)
     target_link_libraries(nora_core PUBLIC nora_osl_real)
     target_compile_definitions(nora_core PUBLIC NORA_WITH_OSL=1)
 endif()
+
+# ---------------------------------------------------------------- public C API
+add_library(nora_api SHARED src/api/nora_api.c)
+target_include_directories(nora_api PUBLIC include)
+target_link_libraries(nora_api PRIVATE nora_core nora_graph)
+nora_warnings(nora_api)
 
 # ---------------------------------------------------------------- command line renderer
 add_executable(nora-cli src/cli/main.c)
