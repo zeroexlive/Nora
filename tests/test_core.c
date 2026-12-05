@@ -614,6 +614,45 @@ void test_render(void) {
         free(pos); free(oid); free(mid);
         nora_scene_destroy(as);
     }
+    /* analytic lights: point/spot/distant + linking */
+    {
+        nora_scene *ls2 = nora_scene_cornell(0);
+        nora_light pl, sl;
+        double m0, m1, m2;
+        CHECK(ls2 != NULL);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32; st.shutter = 0;
+        CHECK(nora_scene_build(ls2) == 0);
+        CHECK(nora_render_blocking(ls2, &st, a, NULL) == 0);
+        m0 = mean_lum(a, W * H);
+        memset(&pl, 0, sizeof pl);
+        pl.type = NORA_LIGHT_POINT;
+        pl.position = v3_make(278, 400, 278);
+        pl.color = v3_make(1, 0.6f, 0.4f);
+        pl.intensity = 200000.0f;
+        nora_scene_add_light(ls2, &pl);
+        memset(&sl, 0, sizeof sl);
+        sl.type = NORA_LIGHT_SPOT;
+        sl.position = v3_make(100, 500, 100);
+        sl.direction = v3_make(0.3f, -1, 0.3f);
+        sl.color = v3_make(0.4f, 0.6f, 1);
+        sl.intensity = 300000.0f;
+        sl.cone_deg = 35.0f; sl.penumbra = 0.5f; sl.gobo = 0.5f;
+        nora_scene_add_light(ls2, &sl);
+        CHECK(nora_scene_build(ls2) == 0);
+        CHECK(ls2->analytic_prob > 0.0f);
+        CHECK(nora_render_blocking(ls2, &st, b, NULL) == 0);
+        m1 = mean_lum(b, W * H);
+        /* link both lights to a group no mesh has: contribution vanishes */
+        ls2->alights[0].group = 7;
+        ls2->alights[1].group = 7;
+        CHECK(nora_render_blocking(ls2, &st, b, NULL) == 0);
+        m2 = mean_lum(b, W * H);
+        printf("  analytic lights mean: base %.4f lit %.4f linked-away %.4f\n", m0, m1, m2);
+        CHECK(!has_nan(b, W * H));
+        CHECK(m1 > m0 * 1.05);
+        CHECK(fabs(m2 - m0) / m0 < 0.08);
+        nora_scene_destroy(ls2);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

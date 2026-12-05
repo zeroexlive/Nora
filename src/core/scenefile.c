@@ -380,6 +380,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         me->source_mesh = mi;
         me->translate = rv3(js_get(ov, "translation"), v3_make(0, 0, 0));
         me->velocity = rv3(js_get(ov, "velocity"), v3_make(0, 0, 0));
+        me->light_group = (int)js_num(js_get(ov, "light_group"), 0);
         {
             int subdiv = (int)js_num(js_get(ov, "subdivision"), 0);
             float disp = rf(ov, "displacement", 0.0f);
@@ -387,6 +388,29 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         }
         me->scale = rv3(js_get(ov, "scale"), v3_make(1, 1, 1));
         nora_mesh_set_euler(me, rv3(js_get(ov, "rotation"), v3_make(0, 0, 0)));
+    }
+    {
+        const js_value *lights = js_get(root, "lights");
+        if (lights && lights->kind == JS_ARR) {
+            int li;
+            for (li = 0; li < js_len(lights); li++) {
+                const js_value *lv = js_at(lights, li);
+                const char *type = js_str(js_get(lv, "type"), "point");
+                nora_light l;
+                memset(&l, 0, sizeof l);
+                l.type = !strcmp(type, "spot") ? NORA_LIGHT_SPOT
+                         : !strcmp(type, "distant") ? NORA_LIGHT_DISTANT : NORA_LIGHT_POINT;
+                l.position = rv3(js_get(lv, "position"), v3_make(0, 0, 0));
+                l.direction = rv3(js_get(lv, "direction"), v3_make(0, -1, 0));
+                l.color = rv3(js_get(lv, "color"), v3_make(1, 1, 1));
+                l.intensity = rf(lv, "intensity", 1.0f);
+                l.cone_deg = rf(lv, "cone_deg", 30.0f);
+                l.penumbra = rf(lv, "penumbra", 0.5f);
+                l.gobo = rf(lv, "gobo", 0.0f);
+                l.group = (int)js_num(js_get(lv, "group"), 0);
+                nora_scene_add_light(s, &l);
+            }
+        }
     }
     /* camera, environment */
     cam = js_get(root, "camera");
