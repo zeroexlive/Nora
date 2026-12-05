@@ -693,6 +693,29 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* USDA import */
+    {
+        FILE *f = fopen("nora_test.usda", "w");
+        char err[256];
+        nora_scene *us;
+        CHECK(f != NULL);
+        fputs("#usda 1.0\n"
+              "def Mesh \"Quad\" {\n"
+              "  point3f[] points = [(-1,0,-1),(1,0,-1),(1,0,1),(-1,0,1)]\n"
+              "  int[] faceVertexCounts = [4]\n"
+              "  int[] faceVertexIndices = [0,1,2,3]\n"
+              "  double3 xformOp:translate = (0, 1, 0)\n"
+              "}\n"
+              "def Sphere \"Ball\" { double radius = 0.5 }\n", f);
+        fclose(f);
+        us = nora_scene_load_mesh("nora_test.usda", err, sizeof err);
+        CHECK(us != NULL);
+        if (us) {
+            CHECK(us->ntris == 2 + 16 * 24 * 2);
+            CHECK(nora_scene_build(us) == 0);
+            nora_scene_destroy(us);
+        } else printf("  usd: %s\n", err);
+    }
     /* MaterialX import */
     {
         FILE *f = fopen("nora_test.mtlx", "w");
