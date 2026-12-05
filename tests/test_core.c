@@ -591,6 +591,29 @@ void test_render(void) {
         CHECK(!has_nan(b, W * H) && mean_lum(b, W * H) > 0.01);
         nora_scene_destroy(ds2);
     }
+    /* expanded AOVs + Cryptomatte-lite IDs */
+    {
+        nora_scene *as = nora_scene_cornell(0);
+        float *pos = (float *)malloc(sizeof(float) * 3 * W * H);
+        float *oid = (float *)malloc(sizeof(float) * 3 * W * H);
+        float *mid = (float *)malloc(sizeof(float) * 3 * W * H);
+        nora_aov_set set;
+        int k, nonzero = 0;
+        v3 c1, c2;
+        memset(&set, 0, sizeof set);
+        set.position = pos; set.object_id = oid; set.material_id = mid;
+        CHECK(as && nora_scene_build(as) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB;
+        CHECK(nora_render_aovs_ex(as, &st, &set) == 0);
+        for (k = 0; k < W * H; k++) if (oid[k * 3] + oid[k * 3 + 1] + oid[k * 3 + 2] > 0.0f) nonzero++;
+        printf("  aov object-id coverage %d/%d px\n", nonzero, W * H);
+        CHECK(nonzero > W * H / 2);
+        CHECK(!has_nan(pos, W * H));
+        c1 = nora_id_color("Tall block"); c2 = nora_id_color("Tall block");
+        CHECK(c1.x == c2.x && c1.y == c2.y && c1.z == c2.z);
+        free(pos); free(oid); free(mid);
+        nora_scene_destroy(as);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

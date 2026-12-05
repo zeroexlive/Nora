@@ -49,7 +49,8 @@ static void usage(void) {
         "  --shutter F           motion blur shutter fraction 0..1 (mesh velocity)\n"
         "  --medium SS,SA,G      medium scattering, absorption, HG g\n"
         "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
-        "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
+        "  --aov PREFIX          write AOV PFMs: albedo/normal/depth/position/uv/object-id/material-id + crypto manifest\n"
+        "  --lpe PREFIX          write PREFIX-direct.pfm and PREFIX-indirect.pfm light-path passes\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
         "  --tonemap clamp|reinhard|aces   PNG tone mapping (default clamp)\n"
         "  --shader FILE.osl     compile with the built-in OSL compiler and assign it ...\n"
@@ -122,7 +123,7 @@ int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
     int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_gradient = 0, have_denoise = 0, no_render = 0, interrupted = 0;
-    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL;
+    const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL, *lpe_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
     uint64_t hash;
@@ -208,6 +209,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
         else if (!strcmp(a, "--aov")) aov_prefix = NEXT();
+        else if (!strcmp(a, "--lpe")) lpe_prefix = NEXT();
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
         else if (!strcmp(a, "--medium")) { const char *e = NEXT(); have_medium = 1; sscanf(e, "%f,%f,%f", &medium_ss, &medium_sa, &medium_g); }
         else if (!strcmp(a, "--env-map")) env_map = NEXT();
@@ -388,22 +390,67 @@ int main(int argc, char **argv) {
         if (!quiet) printf("nora: wrote %s\n", outputs[i]);
     }
     if (aov_prefix) {
-        float *alb = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
-        float *nrm = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
-        float *dep = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * (size_t)st.height);
+        size_t np = (size_t)st.width * st.height;
+        float *bufs[7];
+        const char *names[7] = { "albedo", "normal", "depth", "position", "uv", "object-id", "material-id" };
+        nora_aov_set set;
         char path[1024];
-        if (!alb || !nrm || !dep || nora_render_aovs(s, &st, alb, nrm, dep) != 0) {
+        int bi;
+        for (bi = 0; bi < 7; bi++) bufs[bi] = (float *)malloc(sizeof(float) * 3 * np);
+        set.albedo = bufs[0]; set.normal = bufs[1]; set.depth = bufs[2];
+        set.position = bufs[3]; set.uv = bufs[4]; set.object_id = bufs[5]; set.material_id = bufs[6];
+        if (!bufs[0] || nora_render_aovs_ex(s, &st, &set) != 0) {
             fprintf(stderr, "nora-cli: AOV render failed\n");
             return 1;
         }
-        snprintf(path, sizeof path, "%s-albedo.pfm", aov_prefix);
-        nora_write_pfm(path, alb, st.width, st.height);
-        snprintf(path, sizeof path, "%s-normal.pfm", aov_prefix);
-        nora_write_pfm(path, nrm, st.width, st.height);
-        snprintf(path, sizeof path, "%s-depth.pfm", aov_prefix);
-        nora_write_pfm(path, dep, st.width, st.height);
-        if (!quiet) printf("nora: wrote AOVs %s-{albedo,normal,depth}.pfm\n", aov_prefix);
-        free(alb); free(nrm); free(dep);
+        for (bi = 0; bi < 7; bi++) {
+            snprintf(path, sizeof path, "%s-%s.pfm", aov_prefix, names[bi]);
+            nora_write_pfm(path, bufs[bi], st.width, st.height);
+            free(bufs[bi]);
+        }
+        /* Cryptomatte-lite manifest: hash colour -> object/material name */
+        snprintf(path, sizeof path, "%s-crypto.txt", aov_prefix);
+        {
+            FILE *mf = fopen(path, "w");
+            if (mf) {
+                int mi;
+                for (mi = 0; mi < s->nmeshes; mi++) {
+                    v3 c = nora_id_color(s->meshes[mi].name);
+                    fprintf(mf, "object %.6f %.6f %.6f %s\n", c.x, c.y, c.z, s->meshes[mi].name);
+                }
+                for (mi = 0; mi < s->nmats; mi++) {
+                    v3 c = nora_id_color(s->mats[mi].name);
+                    fprintf(mf, "material %.6f %.6f %.6f %s\n", c.x, c.y, c.z, s->mats[mi].name);
+                }
+                fclose(mf);
+            }
+        }
+        if (!quiet) printf("nora: wrote AOVs %s-{albedo,normal,depth,position,uv,object-id,material-id}.pfm + crypto manifest\n", aov_prefix);
+    }
+    if (lpe_prefix) {
+        /* light-path passes: direct = depth<=1 render, indirect = beauty - direct */
+        size_t np = (size_t)st.width * st.height;
+        float *direct = (float *)malloc(sizeof(float) * 3 * np);
+        float *indirect = (float *)malloc(sizeof(float) * 3 * np);
+        nora_settings dst = st;
+        char path[1024];
+        size_t k;
+        dst.max_depth = 1;
+        dst.integrator = NORA_INT_PT;
+        if (!direct || !indirect || nora_render_blocking(s, &dst, direct, NULL) != 0) {
+            fprintf(stderr, "nora-cli: LPE render failed\n");
+            return 1;
+        }
+        for (k = 0; k < 3 * np; k++) {
+            indirect[k] = img[k] - direct[k];
+            if (indirect[k] < 0.0f) indirect[k] = 0.0f;
+        }
+        snprintf(path, sizeof path, "%s-direct.pfm", lpe_prefix);
+        nora_write_pfm(path, direct, st.width, st.height);
+        snprintf(path, sizeof path, "%s-indirect.pfm", lpe_prefix);
+        nora_write_pfm(path, indirect, st.width, st.height);
+        if (!quiet) printf("nora: wrote LPE passes %s-{direct,indirect}.pfm\n", lpe_prefix);
+        free(direct); free(indirect);
     }
     free(img);
     nora_scene_destroy(s);
