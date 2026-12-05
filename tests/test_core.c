@@ -693,6 +693,32 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* instancing + catmark + deformation velocity */
+    {
+        nora_scene *is = nora_scene_cornell(0);
+        int src = -1, inst, i2, tris0;
+        v3 cube_v[8] = { {-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1} };
+        int cube_q[24] = { 0,3,2,1, 4,5,6,7, 0,1,5,4, 2,3,7,6, 0,4,7,3, 1,2,6,5 };
+        int cm;
+        CHECK(is != NULL);
+        for (i2 = 0; i2 < is->nmeshes; i2++)
+            if (!strcmp(is->meshes[i2].name, "Short block")) src = i2;
+        CHECK(src >= 0);
+        tris0 = is->ntris;
+        inst = nora_scene_add_instance(is, src, v3_make(0, 200, 0), v3_make(0.5f, 0.5f, 0.5f),
+                                       v3_make(0, 30, 0), -1, "Block instance");
+        CHECK(inst >= 0 && is->ntris > tris0);
+        cm = nora_scene_add_catmark(is, cube_v, 8, cube_q, 6, 2, NULL, 0.0f, 0, "Catmark cube");
+        CHECK(cm >= 0 && is->meshes[cm].tri_count == 6 * 16 * 2);
+        CHECK(nora_scene_set_vertex_velocity(is, 0, v3_make(10, 0, 0)) == 0);
+        CHECK(nora_scene_build(is) == 0);
+        CHECK(is->has_motion);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 8; st.shutter = 1.0f;
+        CHECK(nora_render_blocking(is, &st, b, NULL) == 0);
+        st.shutter = 0.0f;
+        CHECK(!has_nan(b, W * H));
+        nora_scene_destroy(is);
+    }
     /* EXR layers/deep/crypto, LPE, OCIO */
     {
         float rgb[3 * 4] = { 1,0,0, 0,1,0, 0,0,1, 0.5f,0.5f,0.5f };

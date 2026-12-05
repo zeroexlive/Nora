@@ -173,6 +173,7 @@ typedef struct nora_tri_accel { float *c[9]; } nora_tri_accel;
 
 typedef struct nora_scene {
     v3 *pos; int npos, cap_pos;
+    v3 *vel;             /* per-vertex velocity (deformation motion blur), or NULL */
     v3 *nrm; int nnrm, cap_nrm;
     float *uv; int nuv, cap_uv;          /* 2 floats each */
     nora_tri *tris; int ntris, cap_tris;
@@ -247,6 +248,18 @@ int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float rad
  * along smooth normals (height from the material colour texture, else a
  * procedural pattern). Replaces the mesh triangles in place. 0 on success. */
 int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement);
+/* Shared-geometry instance: copies src mesh triangles with a new transform
+ * and optional material override (-1 = keep). Returns new mesh index. */
+int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
+                            v3 euler_deg, int mat_override, const char *name);
+/* Deformation motion blur: per-vertex velocity over the shutter. */
+int nora_scene_set_vertex_velocity(nora_scene *s, int vertex, v3 vel);
+/* Catmull-Clark subdivision of a quad mesh (quads = nquads*4 indices).
+ * Optional per-vertex vector displacement (disp, may be NULL) scaled by
+ * disp_scale, applied before subdivision. Returns mesh index or -1. */
+int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,
+                           const int *quads, int nquads, int levels,
+                           const v3 *disp, float disp_scale, int mat, const char *name);
 int nora_scene_add_light(nora_scene *s, const nora_light *l);
 int nora_scene_add_portal(nora_scene *s, const nora_portal *p);
 /* Occlusion ignoring meshes whose shadow_group equals ignore_group (0 = none). */
