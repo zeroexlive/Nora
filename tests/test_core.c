@@ -653,6 +653,25 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* OpenPBR material variants render finite */
+    {
+        nora_scene *os = nora_scene_cornell(1);
+        int gi = nora_scene_find_material(os, "Glass");
+        CHECK(os && gi >= 0);
+        os->mats[gi].type = NORA_MAT_OPENPBR;
+        os->mats[gi].color = v3_make(0.8f, 0.5f, 0.3f);
+        os->mats[gi].metallic = 0.2f;
+        os->mats[gi].roughness = 0.3f;
+        os->mats[gi].transmission = 0.6f;
+        os->mats[gi].clearcoat = 0.5f;
+        os->mats[gi].sheen = 0.4f;
+        CHECK(nora_scene_build(os) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32; st.shutter = 0;
+        CHECK(nora_render_blocking(os, &st, b, NULL) == 0);
+        printf("  openpbr mean luminance %.4f\n", mean_lum(b, W * H));
+        CHECK(!has_nan(b, W * H) && mean_lum(b, W * H) > 0.01);
+        nora_scene_destroy(os);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

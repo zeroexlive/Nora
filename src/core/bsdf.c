@@ -657,6 +657,64 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
         }
         break;
     }
+    case NORA_MAT_OPENPBR: {
+        /* OpenPBR Surface mapping: base diffuse/metal, specular GGX with
+         * F0 from specular IOR, transmission dielectric, coat, fuzz sheen. */
+        float metal = nclampf(m->metallic, 0.0f, 1.0f);
+        float trans = nclampf(m->transmission, 0.0f, 1.0f);
+        float ior = m->ior > 0.0f ? m->ior : 1.5f;
+        float f0d = powf((ior - 1.0f) / (ior + 1.0f), 2.0f) * nclampf(m->specular * 2.0f, 0.0f, 1.0f);
+        nora_lobe sp;
+        int i;
+        if (metal < 1.0f && trans < 1.0f) {
+            l.type = LOBE_DIFFUSE; l.two_sided = 1;
+            l.w = sp_scale(sp_from_rgb(w, base), (1.0f - metal) * (1.0f - trans));
+            push_lobe(out, &l);
+        }
+        if (m->sheen > 0.0f) {
+            nora_lobe fz;
+            memset(&fz, 0, sizeof fz);
+            fz.type = LOBE_DIFFUSE; fz.N = it->ns; fz.two_sided = 1;
+            fz.w = sp_scale(sp_from_rgb(w, v3_make(1, 1, 1)), 0.3f * nclampf(m->sheen, 0.0f, 1.0f));
+            push_lobe(out, &fz);
+        }
+        memset(&sp, 0, sizeof sp);
+        sp.type = LOBE_CONDUCTOR; sp.N = it->ns; sp.two_sided = 1;
+        sp.alpha = fmaxf(m->roughness * m->roughness, 0.001f);
+        sp.w = sp_const(1.0f);
+        {
+            v3 f0 = v3_make(f0d + (base.x - f0d) * metal,
+                            f0d + (base.y - f0d) * metal,
+                            f0d + (base.z - f0d) * metal);
+            v3 edge = v3_make(1.0f, 1.0f, 1.0f);
+            if (!w->spectral) {
+                for (i = 0; i < 3; i++) nora_gulbrandsen(v3_get(f0, i), v3_get(edge, i), &sp.cond_n.v[i], &sp.cond_k.v[i]);
+                sp.cond_n.v[3] = 1.0f; sp.cond_k.v[3] = 0.0f;
+            } else {
+                sp4 r = sp_from_rgb(w, f0), g = sp_from_rgb(w, edge);
+                for (i = 0; i < NORA_NWL; i++) nora_gulbrandsen(r.v[i], g.v[i], &sp.cond_n.v[i], &sp.cond_k.v[i]);
+            }
+        }
+        push_lobe(out, &sp);
+        if (trans > 0.0f) {
+            nora_lobe tr;
+            memset(&tr, 0, sizeof tr);
+            tr.type = LOBE_DIELECTRIC; tr.N = it->ns; tr.mode = DIEL_BOTH;
+            tr.alpha = fmaxf(m->roughness * m->roughness, 0.0f);
+            tr.eta = ior;
+            tr.w = sp_scale(sp_from_rgb(w, base), trans);
+            push_lobe(out, &tr);
+        }
+        if (m->clearcoat > 0.0f) {
+            nora_lobe cc;
+            memset(&cc, 0, sizeof cc);
+            cc.type = LOBE_DIELECTRIC; cc.N = it->ns; cc.two_sided = 1; cc.mode = DIEL_REFLECT;
+            cc.alpha = 0.0625f; cc.eta = 1.5f;
+            cc.w = sp_const(0.25f * nclampf(m->clearcoat, 0.0f, 1.0f));
+            push_lobe(out, &cc);
+        }
+        break;
+    }
     case NORA_MAT_PLASTIC: {
         nora_lobe c;
         float co = fabsf(v3_dot(it->ns, wo));

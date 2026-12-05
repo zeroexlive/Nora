@@ -12,7 +12,7 @@
 
 static void free_real(nora_shader_slot *sl);
 
-const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic", "Disney", "Hair" };
+const char *const nora_mat_type_names[NORA_MAT_TYPE_COUNT] = { "Diffuse", "Conductor", "Dielectric", "Plastic", "Disney", "Hair", "OpenPBR" };
 
 #define GROW(arr, n, cap, T)                                                     \
     do {                                                                         \

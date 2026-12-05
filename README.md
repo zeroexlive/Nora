@@ -111,6 +111,8 @@ file carries the render settings).
     albedo; scene file + Properties panel): the path enters the closed mesh, walks with isotropic
     scattering and per-channel absorption, and exits at another surface point.
   - Emission on any material (one- or two-sided).
+  - OpenPBR Surface (`openpbr` material): base colour, metalness, specular IOR/roughness,
+    transmission, coat and fuzz sheen mapped onto Nora lobes.
   - Hair (`hair` material + `nora_scene_add_curve`): polyline curves tessellated into 6-sided
     tubes with per-triangle fibre tangents, shaded with a Kajiya-Kay/Marschner-R longitudinal
     Gaussian highlight plus diffuse fibre scattering.
