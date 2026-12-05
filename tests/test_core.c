@@ -693,6 +693,26 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* camera types */
+    {
+        nora_camera cam;
+        ray3 r0, r1;
+        memset(&cam, 0, sizeof cam);
+        cam.pos = v3_make(0, 0, 5); cam.target = v3_make(0, 0, 0); cam.up = v3_make(0, 1, 0);
+        cam.vfov_deg = 40.0f;
+        cam.type = NORA_CAM_ORTHO; cam.ortho_width = 4.0f;
+        r0 = nora_camera_ray(&cam, 64, 64, 0, 32, 0.5f, 0.5f);
+        r1 = nora_camera_ray(&cam, 64, 64, 63, 32, 0.5f, 0.5f);
+        CHECK(fabsf(r0.d.z + 1.0f) < 1e-5f && fabsf(r1.o.x - r0.o.x - 3.9375f) < 0.01f);
+        cam.type = NORA_CAM_SPHERICAL;
+        r0 = nora_camera_ray(&cam, 64, 32, 32, 16, 0.5f, 0.5f);
+        r1 = nora_camera_ray(&cam, 64, 32, 0, 16, 0.5f, 0.5f);
+        CHECK(r0.d.z < -0.99f && r1.d.z > 0.99f);
+        cam.type = NORA_CAM_FISHEYE; cam.vfov_deg = 180.0f;
+        r0 = nora_camera_ray(&cam, 64, 64, 32, 32, 0.5f, 0.5f);
+        r1 = nora_camera_ray(&cam, 64, 64, 63, 32, 0.5f, 0.5f);
+        CHECK(r0.d.z < -0.99f && fabsf(r1.d.z) < 0.1f);
+    }
     /* rect area light + portal + shadow linking */
     {
         nora_scene *rs = nora_scene_cornell(0);

@@ -105,11 +105,15 @@ typedef struct nora_shader_slot {
     char *graph_json;          /* inline shader graph (owned), the source was generated from it */
 } nora_shader_slot;
 
+typedef enum nora_camera_type { NORA_CAM_PERSPECTIVE = 0, NORA_CAM_ORTHO,
+                                NORA_CAM_SPHERICAL, NORA_CAM_FISHEYE } nora_camera_type;
 typedef struct nora_camera {
     v3 pos, target, up;
     float vfov_deg;
     float aperture;            /* lens radius in scene units; 0 = pinhole */
     float focus_dist;          /* 0 = distance to target */
+    nora_camera_type type;     /* perspective / ortho / spherical 360 / fisheye */
+    float ortho_width;         /* ortho: world width of frame (0 = from fov+dist) */
 } nora_camera;
 
 typedef struct nora_tri {
