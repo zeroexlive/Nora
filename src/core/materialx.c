@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* attribute value inside a tag span [tag, tagend), or NULL */
 static int attr(const char *tag, const char *tagend, const char *name, char *out, size_t cap) {
@@ -57,6 +58,114 @@ static int image_file(const char *doc, const char *node, char *out, size_t cap) 
     return 0;
 }
 
+/* Evaluate a MaterialX node graph to a constant colour (and texture when
+ * the graph bottoms out at an image node). Supports constant, image, mix,
+ * multiply, add, subtract, invert, clamp, gamma. */
+static int eval_node(const char *doc, const char *node, int depth, v3 *rgb, int *tex, nora_scene *s);
+static int node_input(const char *doc, const char *node, const char *input,
+                      int depth, v3 *rgb, int *tex, nora_scene *s, float *scalar);
+static const char *find_node(const char *doc, const char *node, char *kind, size_t kcap,
+                             const char **tagend, const char **end) {
+    const char *p = doc;
+    while ((p = strchr(p, '<')) != NULL) {
+        const char *te = strchr(p, '>');
+        char nm[128];
+        size_t kl = 0;
+        if (!te) return NULL;
+        if (p[1] == '/' || p[1] == '?' || p[1] == '!') { p = te; continue; }
+        while (p[1 + kl] && p[1 + kl] != ' ' && p[1 + kl] != '>' && kl < kcap - 1) {
+            kind[kl] = p[1 + kl]; kl++;
+        }
+        kind[kl] = 0;
+        if (attr(p, te, "name", nm, sizeof nm) && !strcmp(nm, node)) {
+            char close[80];
+            *tagend = te;
+            snprintf(close, sizeof close, "</%s>", kind);
+            *end = strstr(te, close);
+            if (!*end) *end = te + 4096;
+            return p;
+        }
+        p = te;
+    }
+    return NULL;
+}
+static int node_input(const char *doc, const char *node, const char *input,
+                      int depth, v3 *rgb, int *tex, nora_scene *s, float *scalar) {
+    char kind[64];
+    const char *te, *end, *in;
+    if (!find_node(doc, node, kind, sizeof kind, &te, &end)) return 0;
+    in = te;
+    while ((in = strstr(in, "<input")) != NULL && in < end) {
+        const char *ie = strchr(in, '>');
+        char inm[64], val[512], ref[128];
+        if (!ie) return 0;
+        if (attr(in, ie, "name", inm, sizeof inm) && !strcmp(inm, input)) {
+            if (attr(in, ie, "nodename", ref, sizeof ref))
+                return eval_node(doc, ref, depth + 1, rgb, tex, s);
+            if (attr(in, ie, "value", val, sizeof val)) {
+                float x, y, z;
+                if (parse_vec(val, &x, &y, &z)) { *rgb = v3_make(x, y, z); if (scalar) *scalar = x; }
+                else { float f = (float)atof(val); *rgb = v3_make(f, f, f); if (scalar) *scalar = f; }
+                return 1;
+            }
+            return 0;
+        }
+        in = ie;
+    }
+    return 0;
+}
+static int eval_node(const char *doc, const char *node, int depth, v3 *rgb, int *tex, nora_scene *s) {
+    char kind[64];
+    const char *te, *end;
+    v3 a = v3_make(0,0,0), b = v3_make(0,0,0);
+    float sc = 0.5f;
+    if (depth > 16) return 0;
+    if (!find_node(doc, node, kind, sizeof kind, &te, &end)) return 0;
+    if (!strcmp(kind, "image")) {
+        char file[512];
+        if (image_file(doc, node, file, sizeof file)) {
+            *tex = nora_scene_load_texture(s, file);
+            *rgb = v3_make(1, 1, 1);
+            return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(kind, "constant"))
+        return node_input(doc, node, "value", depth, rgb, tex, s, NULL);
+    if (!strcmp(kind, "mix")) {
+        node_input(doc, node, "bg", depth, &a, tex, s, NULL);
+        node_input(doc, node, "fg", depth, &b, tex, s, NULL);
+        { v3 m = v3_make(0,0,0); node_input(doc, node, "mix", depth, &m, tex, s, &sc); }
+        *rgb = v3_add(v3_scale(a, 1.0f - sc), v3_scale(b, sc));
+        return 1;
+    }
+    if (!strcmp(kind, "multiply") || !strcmp(kind, "add") || !strcmp(kind, "subtract")) {
+        node_input(doc, node, "in1", depth, &a, tex, s, NULL);
+        node_input(doc, node, "in2", depth, &b, tex, s, NULL);
+        if (kind[0] == 'm') *rgb = v3_make(a.x*b.x, a.y*b.y, a.z*b.z);
+        else if (kind[0] == 'a') *rgb = v3_add(a, b);
+        else *rgb = v3_sub(a, b);
+        return 1;
+    }
+    if (!strcmp(kind, "invert")) {
+        node_input(doc, node, "in", depth, &a, tex, s, NULL);
+        *rgb = v3_make(1-a.x, 1-a.y, 1-a.z);
+        return 1;
+    }
+    if (!strcmp(kind, "clamp") || !strcmp(kind, "gamma")) {
+        node_input(doc, node, "in", depth, &a, tex, s, NULL);
+        if (kind[0] == 'c') {
+            *rgb = v3_make(fminf(fmaxf(a.x,0),1), fminf(fmaxf(a.y,0),1), fminf(fmaxf(a.z,0),1));
+        } else {
+            v3 g = v3_make(1,1,1);
+            node_input(doc, node, "gamma", depth, &g, tex, s, &sc);
+            *rgb = v3_make(powf(fmaxf(a.x,0), sc), powf(fmaxf(a.y,0), sc), powf(fmaxf(a.z,0), sc));
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int nora_scene_load_materialx(nora_scene *s, const char *path, char *err, size_t errcap) {
     char *doc = nora_read_file(path, NULL);
     const char *p;
@@ -92,9 +201,12 @@ int nora_scene_load_materialx(nora_scene *s, const char *path, char *err, size_t
                     if (!strcmp(inm, "base_color") || !strcmp(inm, "base_color") ) {
                         if (has_val && parse_vec(val, &x, &y, &z)) m.color = v3_make(x, y, z);
                         else if (attr(in, ie, "nodename", node, sizeof node)) {
-                            char file[512];
-                            if (image_file(doc, node, file, sizeof file))
-                                m.color_tex = nora_scene_load_texture(s, file);
+                            v3 c = m.color;
+                            int tex = -1;
+                            if (eval_node(doc, node, 0, &c, &tex, s)) {
+                                m.color = c;
+                                if (tex >= 0) m.color_tex = tex;
+                            }
                         }
                     } else if (!strcmp(inm, "metalness") && has_val) m.metallic = (float)atof(val);
                     else if (!strcmp(inm, "specular_roughness") && has_val) m.roughness = (float)atof(val);
