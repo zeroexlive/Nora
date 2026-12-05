@@ -770,6 +770,64 @@ void test_render(void) {
         CHECK(!has_nan(b, W * H));
         nora_scene_destroy(is);
     }
+    /* Embree shared-geometry instances must match the built-in BVH */
+    {
+        nora_scene *is = nora_scene_cornell(0);
+        int src = -1, inst, inst2, i2, shared, sources, shared_tris, mism = 0, hits = 0;
+        pcg32 g;
+        v3 mn, mx, center;
+        pcg32_seed(&g, 1234, 5);
+        CHECK(is != NULL);
+        for (i2 = 0; i2 < is->nmeshes; i2++)
+            if (!strcmp(is->meshes[i2].name, "Short block")) src = i2;
+        CHECK(src >= 0);
+        inst = nora_scene_add_instance(is, src, v3_make(0, 200, 0), v3_make(0.5f, 0.5f, 0.5f),
+                                       v3_make(0, 30, 0), -1, "Shared instance A");
+        inst2 = nora_scene_add_instance(is, src, v3_make(200, 0, 0), v3_make(1.5f, 0.75f, 1.0f),
+                                        v3_make(15, 0, 20), 0, "Shared instance B");
+        CHECK(inst >= 0 && inst2 >= 0);
+        CHECK(nora_scene_build(is) == 0);
+        nora_scene_embree_instance_stats(is, &shared, &sources, &shared_tris);
+        printf("  embree shared instances: %d sources: %d tris: %d\n",
+               shared, sources, shared_tris);
+        if (nora_embree_available()) {
+            CHECK(shared == 2 && sources == 1);
+            CHECK(shared_tris == 2 * is->meshes[src].tri_count);
+        } else {
+            CHECK(shared == 0 && sources == 0 && shared_tris == 0);
+        }
+        nora_mesh_world_bounds(is, inst, &mn, &mx);
+        center = v3_scale(v3_add(mn, mx), 0.5f);
+        for (i2 = 0; i2 < 1000; i2++) {
+            ray3 r; nora_hit h1, h2; int g1, g2;
+            r.o = v3_add(center, v3_make(pcg32_float(&g) * 300 - 150,
+                                         pcg32_float(&g) * 300 - 150,
+                                         pcg32_float(&g) * 300 - 150));
+            r.d = v3_norm(v3_sub(center, r.o));
+            r.tmin = 0; r.tmax = NORA_INFF; r.time = 0; r.vis = 0;
+            nora_scene_set_embree(is, 0); g1 = nora_intersect(is, &r, &h1);
+            nora_scene_set_embree(is, 1); g2 = nora_intersect(is, &r, &h2);
+            if (g1) hits++;
+            if (g1 != g2 || (g1 && (h1.tri != h2.tri || fabsf(h1.t - h2.t) > 1e-3f))) {
+                if (mism < 10)
+                    printf("  shared mismatch %d: g %d/%d tri %d/%d t %.6f/%.6f o %.3f %.3f %.3f d %.3f %.3f %.3f\n",
+                           i2, g1, g2, g1 ? h1.tri : -1, g2 ? h2.tri : -1,
+                           g1 ? h1.t : -1.0f, g2 ? h2.t : -1.0f,
+                           r.o.x, r.o.y, r.o.z, r.d.x, r.d.y, r.d.z);
+                mism++;
+            }
+            CHECK(nora_occluded(is, &r) == g2);
+        }
+        CHECK(hits > 100);
+        CHECK(mism == 0);
+        /* Editing the source invalidates the stored instance relationship:
+         * Embree must fall back to expanded geometry, not move instances. */
+        is->meshes[src].translate.x += 10.0f;
+        CHECK(nora_scene_build(is) == 0);
+        nora_scene_embree_instance_stats(is, &shared, &sources, &shared_tris);
+        CHECK(shared == 0 && sources == 0 && shared_tris == 0);
+        nora_scene_destroy(is);
+    }
     /* EXR layers/deep/crypto, LPE, OCIO */
     {
         float rgb[3 * 4] = { 1,0,0, 0,1,0, 0,0,1, 0.5f,0.5f,0.5f };
