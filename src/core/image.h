@@ -32,6 +32,8 @@ int nora_ocio_apply(const char *config_path, float *rgb, int npix);
 typedef enum nora_lpe_kind { NORA_LPE_INVALID = -1, NORA_LPE_BEAUTY = 0,
                              NORA_LPE_DIRECT, NORA_LPE_INDIRECT } nora_lpe_kind;
 nora_lpe_kind nora_lpe_parse(const char *expr);
+/* Display filters: "vignette", "grain", "sharpen" with amount. 0 ok. */
+int nora_display_filter(float *rgb, int w, int h, const char *kind, float amount);
 
 float nora_srgb_to_linear(float c);
 float nora_linear_to_srgb(float c);

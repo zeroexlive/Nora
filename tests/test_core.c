@@ -693,6 +693,25 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* tile rendering + display filters */
+    {
+        nora_scene *ts = nora_scene_cornell(0);
+        double m0, m1;
+        CHECK(ts != NULL);
+        CHECK(nora_scene_build(ts) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 16; st.shutter = 0;
+        st.crop_x0 = st.crop_y0 = st.crop_x1 = st.crop_y1 = 0;
+        CHECK(nora_render_blocking(ts, &st, a, NULL) == 0);
+        m0 = mean_lum(a, W * H);
+        CHECK(nora_render_tiles(ts, &st, 2, 2, b) == 0);
+        m1 = mean_lum(b, W * H);
+        printf("  tiles mean: full %.4f tiled %.4f\n", m0, m1);
+        CHECK(!has_nan(b, W * H));
+        CHECK(fabs(m1 - m0) / m0 < 0.05);
+        CHECK(nora_display_filter(b, W, H, "vignette", 0.5f) == 0);
+        CHECK(nora_display_filter(b, W, H, "bogus", 0.5f) != 0);
+        nora_scene_destroy(ts);
+    }
     /* instancing + catmark + deformation velocity */
     {
         nora_scene *is = nora_scene_cornell(0);
