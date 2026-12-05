@@ -1078,6 +1078,12 @@ static float med_noise(v3 p) {
            ((c001 * (1 - u) + c101 * u) * (1 - v) + (c011 * (1 - u) + c111 * u) * v) * w;
 }
 static float med_density(const nora_scene *s, v3 p) {
+    if (s->medium2_radius > 0.0f) {
+        v3 d = v3_sub(p, s->medium2_center);
+        float base = s->medium_ss + s->medium_sa;
+        if (v3_dot(d, d) < s->medium2_radius * s->medium2_radius && base > 0.0f)
+            return (s->medium2_ss + s->medium2_sa) / base;
+    }
     if (s->density) {
         float fx = (p.x - s->density_min.x) / fmaxf(s->density_max.x - s->density_min.x, 1e-9f);
         float fy = (p.y - s->density_min.y) / fmaxf(s->density_max.y - s->density_min.y, 1e-9f);
@@ -1181,6 +1187,7 @@ static int path_step(tctx *tc, path_state *ps) {
             float sigma_t = s->medium_ss + s->medium_sa;
             float t_surf = has_hit ? hit.t : NORA_INFF;
             float t_scat;
+            float equi_pdf = 0.0f;
             if (s->medium_hetero > 0.0f) {
                 /* delta tracking against majorant sigma_t (density <= 1) */
                 float t = 0.0f;
@@ -1195,6 +1202,23 @@ static int path_step(tctx *tc, path_state *ps) {
                         break;
                     }
                 }
+            } else if (s->nalights > 0 && t_surf < NORA_INFF && smp_next(sm) < 0.5f) {
+                /* equiangular sampling toward first analytic light */
+                v3 lp = s->alights[0].position;
+                v3 to_l = v3_sub(lp, ray.o);
+                float tc = v3_dot(to_l, ray.d);
+                float D2 = v3_dot(to_l, to_l) - tc * tc;
+                float D = sqrtf(fmaxf(D2, 1e-8f));
+                float th_a = atanf((0.0f - tc) / D);
+                float th_b = atanf((t_surf - tc) / D);
+                float uff = smp_next(sm);
+                float th = th_a + uff * (th_b - th_a);
+                t_scat = tc + D * tanf(th);
+                if (t_scat < 0.0f) t_scat = 0.0f;
+                /* store pdf ratio in a thread-local via settings hack:
+                 * weight applied below through equi_weight variable */
+                equi_pdf = 0.5f * D / ((th_b - th_a) * (D2 + (t_scat - tc) * (t_scat - tc)))
+                         + 0.5f * sigma_t * expf(-sigma_t * t_scat);
             } else {
                 float uff = smp_next(sm);
                 t_scat = -logf(1.0f - uff * 0.999999f) / sigma_t;
@@ -1205,7 +1229,21 @@ static int path_step(tctx *tc, path_state *ps) {
                 float g = s->medium_g;
                 float uls, ua, ub, up1, up2, urr;
                 if (depth >= st->max_depth) { done = 1; break; }
-                beta = sp_scale(beta, albedo);
+                if (equi_pdf > 0.0f)
+                    beta = sp_scale(beta, s->medium_ss * expf(-sigma_t * t_scat) / equi_pdf);
+                else if (s->nalights > 0 && s->medium_hetero <= 0.0f) {
+                    v3 to_l = v3_sub(s->alights[0].position, ray.o);
+                    float tc2 = v3_dot(to_l, ray.d);
+                    float D2 = fmaxf(v3_dot(to_l, to_l) - tc2 * tc2, 1e-8f);
+                    float D = sqrtf(D2);
+                    float th_a = atanf(-tc2 / D), th_b = atanf((t_surf - tc2) / D);
+                    float pe = (t_scat < t_surf && th_b > th_a)
+                        ? D / ((th_b - th_a) * (D2 + (t_scat - tc2) * (t_scat - tc2))) : 0.0f;
+                    float pmix = 0.5f * pe + 0.5f * sigma_t * expf(-sigma_t * t_scat);
+                    beta = sp_scale(beta, s->medium_ss * expf(-sigma_t * t_scat) / pmix);
+                }
+                else
+                    beta = sp_scale(beta, albedo);
                 /* volume next event estimation */
                 uls = smp_next(sm); ua = smp_next(sm); ub = smp_next(sm);
                 if (s->nlights > 0 || s->env_prob > 0.0f) {
