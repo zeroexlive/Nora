@@ -801,10 +801,15 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     float pdf_bsdf = 0.0f, det_jac;
     sp4 f0;
     if (s->nlights <= 0) return sp_const(0);
-    hi = s->nlights - 1;
-    if (ul >= 1.0f) ul = 0.999999f;
-    while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= ul) lo = mid + 1; else hi = mid; }
-    tri = s->light_tris[lo];
+    (void)hi;
+    {
+        float sel_pdf = 0.0f;
+        lo = nora_scene_sample_light(s, a, ul, &sel_pdf);
+        if (lo < 0) return sp_const(0);
+        tri = s->light_tris[lo];
+        /* pdf_pos set below from sel_pdf via cdf slot reuse */
+        pdf_pos = sel_pdf;
+    }
     t = &s->tris[tri];
     p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
     su = sqrtf(ua);
@@ -813,7 +818,7 @@ static sp4 mnee_contrib(tctx *tc, v3 a, v3 nga, v3 wo, const nora_bsdf *bsdf0,
     lp = v3_add(v3_add(v3_scale(p0, 1.0f - b1 - b2), v3_scale(p1, b1)), v3_scale(p2, b2));
     area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_scale(v3_sub(p2, p0), 1.0f)));
     if (area <= 0.0f) return sp_const(0);
-    pdf_pos = (s->light_cdf[lo + 1] - s->light_cdf[lo]) / area;
+    pdf_pos = pdf_pos / area;   /* tree selection pdf / area */
     if (pdf_pos <= 0.0f) return sp_const(0);
     dist_ab = v3_len(v3_sub(lp, a));
     if (dist_ab <= 0.0f) return sp_const(0);
@@ -1150,14 +1155,13 @@ static int path_step(tctx *tc, path_state *ps) {
                         }
                     } else if (s->nlights > 0) {
                         float uu = s->env_prob > 0.0f ? (uls - s->env_prob) / (1.0f - s->env_prob) : uls;
-                        int lo = 0, hi = s->nlights - 1, tri;
-                        float su, b1, b2, area, cl;
+                        int lo, tri;
+                        float su, b1, b2, area, cl, sel_pdf = 0.0f;
                         const nora_tri *t;
                         v3 p0, p1, p2, lp, d;
                         nora_isect lit;
-                        if (uu >= 1.0f) uu = 0.999999f;
-                        while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= uu) lo = mid + 1; else hi = mid; }
-                        tri = s->light_tris[lo];
+                        lo = nora_scene_sample_light(s, vp, uu, &sel_pdf);
+                        tri = lo >= 0 ? s->light_tris[lo] : -1;
                         t = &s->tris[tri];
                         p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
                         su = sqrtf(ua);
@@ -1171,7 +1175,7 @@ static int path_step(tctx *tc, path_state *ps) {
                             area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
                             Le = light_emission(tc, tri, b1, b2, wi, w, &lit);
                             cl = fabsf(v3_dot(lit.ng, wi));
-                            pdf_l = (cl > 0.0f && area > 0.0f) ? s->tri_light_prob[tri] * dist * dist / (area * cl) : 0.0f;
+                            pdf_l = (cl > 0.0f && area > 0.0f) ? (1.0f - s->env_prob) * sel_pdf * dist * dist / (area * cl) : 0.0f;
                         }
                     }
                     if (pdf_l > 0.0f && !sp_is_black(Le)) {
@@ -1239,7 +1243,7 @@ static int path_step(tctx *tc, path_state *ps) {
         if (!sp_is_black(b.Le)) {
             float wgt = 1.0f;
             if (!specular) {
-                float pl = s->tri_light_prob ? s->tri_light_prob[hit.tri] : 0.0f;
+                float pl = (1.0f - s->env_prob) * nora_scene_light_pdf(s, prev_p, hit.tri);
                 if (pl > 0.0f) {
                     const nora_tri *t = &s->tris[hit.tri];
                     v3 e1 = v3_sub(s->pos[t->v[1]], s->pos[t->v[0]]), e2 = v3_sub(s->pos[t->v[2]], s->pos[t->v[0]]);
@@ -1277,14 +1281,13 @@ static int path_step(tctx *tc, path_state *ps) {
                     }
                 } else if (s->nlights > 0) {
                     float uu = s->env_prob > 0.0f ? (uls - s->env_prob) / (1.0f - s->env_prob) : uls;
-                    int lo = 0, hi = s->nlights - 1, li, tri;
-                    float su, b1, b2, area, cl;
+                    int li, tri;
+                    float su, b1, b2, area, cl, sel_pdf = 0.0f;
                     const nora_tri *t;
                     v3 p0, p1, p2, lp, d;
                     nora_isect lit;
-                    while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= uu) lo = mid + 1; else hi = mid; }
-                    li = lo;
-                    tri = s->light_tris[li];
+                    li = nora_scene_sample_light(s, it.p, uu, &sel_pdf);
+                    tri = li >= 0 ? s->light_tris[li] : -1;
                     t = &s->tris[tri];
                     p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
                     su = sqrtf(ua);
@@ -1298,7 +1301,7 @@ static int path_step(tctx *tc, path_state *ps) {
                         area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
                         Le = light_emission(tc, tri, b1, b2, wi, w, &lit);
                         cl = fabsf(v3_dot(lit.ng, wi));
-                        pdf_l = (cl > 0.0f && area > 0.0f) ? s->tri_light_prob[tri] * dist * dist / (area * cl) : 0.0f;
+                        pdf_l = (cl > 0.0f && area > 0.0f) ? (1.0f - s->env_prob) * sel_pdf * dist * dist / (area * cl) : 0.0f;
                     }
                 }
                 if (pdf_l > 0.0f && !sp_is_black(Le)) {
@@ -1606,8 +1609,8 @@ static void bdpt_generate(tctx *tc, smp *sm, swl *w, bdpt_path *bp, int *strat_s
             bp->env_Le = env_radiance(s, bp->env_dir, w);
     } else if (s->nlights > 0) {
         float uu = s->env_prob > 0.0f ? (uchoice - s->env_prob) / (1.0f - s->env_prob) : uchoice;
-        int lo = 0, hi = s->nlights - 1, tri;
-        float su, area;
+        int lo, tri;
+        float su, area, sel_pdf = 0.0f;
         const nora_tri *t;
         v3 p0, p1, p2;
         nora_isect lit;
@@ -1616,10 +1619,8 @@ static void bdpt_generate(tctx *tc, smp *sm, swl *w, bdpt_path *bp, int *strat_s
         v3 dir_local, dir;
         float cos_l;
         sp4 beta;
-        if (uu < 0.0f) uu = 0.0f;
-        if (uu >= 1.0f) uu = 0.999999f;
-        while (lo < hi) { int mid = (lo + hi) / 2; if (s->light_cdf[mid + 1] <= uu) lo = mid + 1; else hi = mid; }
-        tri = s->light_tris[lo];
+        lo = nora_scene_sample_light(s, s->cam.pos, uu, &sel_pdf);
+        tri = lo >= 0 ? s->light_tris[lo] : 0;
         t = &s->tris[tri];
         p0 = s->pos[t->v[0]]; p1 = s->pos[t->v[1]]; p2 = s->pos[t->v[2]];
         su = sqrtf(ua);
@@ -1630,7 +1631,7 @@ static void bdpt_generate(tctx *tc, smp *sm, swl *w, bdpt_path *bp, int *strat_s
                        v3_scale(p2, v0->b2));
         v0->tri = tri;
         area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
-        bp->pdf_pos = area > 0.0f ? s->tri_light_prob[tri] / area : 0.0f;
+        bp->pdf_pos = area > 0.0f ? (1.0f - s->env_prob) * sel_pdf / area : 0.0f;
         (void)light_emission(tc, tri, v0->b1, v0->b2, v3_make(0, 0, 1), w, &lit);
         v0->it = lit;
         v0->p = lit.p;

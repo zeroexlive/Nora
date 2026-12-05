@@ -62,6 +62,10 @@ file carries the render settings).
 - ReSTIR/RIS direct-light resampling preview (`--restir`, PT; 8 candidates, reservoir selection, visibility only for the winner).
 - Hardening suite: reference-mean regression bounds and parser fuzz-smoke (`hardening` CTest).
 - Sobol low-discrepancy sampler (`--sobol`) and variance-guided adaptive sampling (`--adaptive`, PT).
+- Many-light tree sampling (Conty & Kulla 2018 style): emitter triangles are clustered in a BVH
+  aggregating power, bounds and emission cone; NEE (surface, volume, MNEE, BDPT light start) picks a
+  light by cluster importance (power x orientation / distance^2) with exact selection pdfs, so scenes
+  with many emitters spend shadow rays on the lights that matter from each shading point.
 - Nishita-style analytic sky (`--sky ELEV,AZIM[,TURB]`) and thin-film interference (`film_thickness` nm on conductor/Disney).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.

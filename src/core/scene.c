@@ -45,6 +45,8 @@ static void free_built(nora_scene *s) {
     free(s->light_tris); s->light_tris = NULL; s->nlights = 0;
     free(s->light_cdf); s->light_cdf = NULL;
     free(s->tri_light_prob); s->tri_light_prob = NULL;
+    free(s->tri_light_idx); s->tri_light_idx = NULL;
+    free(s->light_nodes); s->light_nodes = NULL; s->nlight_nodes = 0;
     free(s->env_alias_y); s->env_alias_y = NULL;
     free(s->env_alias_x); s->env_alias_x = NULL;
     free(s->env_pdf); s->env_pdf = NULL;
@@ -793,17 +795,171 @@ static float tri_area(const nora_scene *s, const nora_tri *t) {
     return 0.5f * v3_len(v3_cross(e1, e2));
 }
 
+
+/* ---- many-light tree (Conty & Kulla 2018, simplified SAOH) ---- */
+typedef struct {
+    nora_scene *s;
+    float *power;       /* per light, parallel to light_tris */
+    int cap;
+} light_build;
+
+static v3 light_centroid(const nora_scene *s, int tri) {
+    const nora_tri *t = &s->tris[tri];
+    return v3_scale(v3_add(v3_add(s->pos[t->v[0]], s->pos[t->v[1]]), s->pos[t->v[2]]), 1.0f / 3.0f);
+}
+static v3 light_normal(const nora_scene *s, int tri) {
+    const nora_tri *t = &s->tris[tri];
+    v3 n = v3_norm(v3_cross(v3_sub(s->pos[t->v[1]], s->pos[t->v[0]]),
+                            v3_sub(s->pos[t->v[2]], s->pos[t->v[0]])));
+    const nora_material *m = &s->mats[t->mat];
+    if (m->two_sided) return v3_make(0, 0, 0);   /* emits both ways: full cone */
+    return n;
+}
+
+static int light_build_rec(light_build *b, int start, int count) {
+    nora_scene *s = b->s;
+    int idx, i;
+    nora_light_node *nd;
+    if (s->nlight_nodes >= b->cap) return -1;
+    idx = s->nlight_nodes++;
+    nd = &s->light_nodes[idx];
+    memset(nd, 0, sizeof *nd);
+    nd->left = nd->right = -1;
+    nd->start = start; nd->count = count;
+    nd->bmin = v3_splat(NORA_INFF); nd->bmax = v3_splat(-NORA_INFF);
+    {
+        v3 axis_sum = v3_make(0, 0, 0);
+        for (i = start; i < start + count; i++) {
+            int tri = s->light_tris[i];
+            const nora_tri *t = &s->tris[tri];
+            int k;
+            for (k = 0; k < 3; k++) {
+                v3 q = s->pos[t->v[k]];
+                nd->bmin = v3_make(fminf(nd->bmin.x, q.x), fminf(nd->bmin.y, q.y), fminf(nd->bmin.z, q.z));
+                nd->bmax = v3_make(fmaxf(nd->bmax.x, q.x), fmaxf(nd->bmax.y, q.y), fmaxf(nd->bmax.z, q.z));
+            }
+            nd->power += b->power[i];
+            axis_sum = v3_add(axis_sum, v3_scale(light_normal(s, tri), b->power[i]));
+        }
+        if (v3_len(axis_sum) > 1e-12f) nd->axis = v3_norm(axis_sum);
+        else nd->axis = v3_make(0, 1, 0);
+        nd->cone_cos = 1.0f;
+        for (i = start; i < start + count; i++) {
+            v3 n = light_normal(s, s->light_tris[i]);
+            float c = v3_len(n) > 0.5f ? v3_dot(n, nd->axis) : -1.0f;
+            if (c < nd->cone_cos) nd->cone_cos = c;
+        }
+    }
+    if (count <= 1) return idx;
+    /* split at median centroid along longest centroid axis */
+    {
+        v3 cmn = v3_splat(NORA_INFF), cmx = v3_splat(-NORA_INFF), ext;
+        int axis, mid, lo, hi;
+        float pivot;
+        for (i = start; i < start + count; i++) {
+            v3 c = light_centroid(s, s->light_tris[i]);
+            cmn = v3_make(fminf(cmn.x, c.x), fminf(cmn.y, c.y), fminf(cmn.z, c.z));
+            cmx = v3_make(fmaxf(cmx.x, c.x), fmaxf(cmx.y, c.y), fmaxf(cmx.z, c.z));
+        }
+        ext = v3_sub(cmx, cmn);
+        axis = ext.x >= ext.y && ext.x >= ext.z ? 0 : ext.y >= ext.z ? 1 : 2;
+        /* nth-element by simple sort of the range (build-time only) */
+        {
+            int a, bb;
+            for (a = start + 1; a < start + count; a++) {
+                int tri = s->light_tris[a]; float pw = b->power[a];
+                float key = axis == 0 ? light_centroid(s, tri).x : axis == 1 ? light_centroid(s, tri).y : light_centroid(s, tri).z;
+                bb = a - 1;
+                while (bb >= start) {
+                    v3 c = light_centroid(s, s->light_tris[bb]);
+                    float ck = axis == 0 ? c.x : axis == 1 ? c.y : c.z;
+                    if (ck <= key) break;
+                    s->light_tris[bb + 1] = s->light_tris[bb];
+                    b->power[bb + 1] = b->power[bb];
+                    bb--;
+                }
+                s->light_tris[bb + 1] = tri;
+                b->power[bb + 1] = pw;
+            }
+        }
+        mid = start + count / 2;
+        (void)pivot; (void)lo; (void)hi;
+        nd = &s->light_nodes[idx];   /* array may not move, but be safe */
+        nd->left = light_build_rec(b, start, mid - start);
+        nd->right = light_build_rec(b, mid, start + count - mid);
+        if (nd->left < 0 || nd->right < 0) return -1;
+    }
+    return idx;
+}
+
+/* Importance of a light cluster from point p: power, orientation cone and
+ * inverse-square distance to the cluster bounds (Conty & Kulla 2018). */
+static float light_node_importance(const nora_light_node *nd, v3 p) {
+    v3 c = v3_scale(v3_add(nd->bmin, nd->bmax), 0.5f);
+    v3 ext = v3_scale(v3_sub(nd->bmax, nd->bmin), 0.5f);
+    v3 d = v3_sub(p, c);
+    float dist = v3_len(d);
+    float radius = v3_len(ext);
+    float dmin = fmaxf(dist - radius, 1e-3f);
+    float orient = 1.0f;
+    if (dist > 1e-6f && nd->cone_cos > -0.999f) {
+        float cos_axis = v3_dot(nd->axis, v3_scale(d, 1.0f / dist));
+        float sin_cone = sqrtf(fmaxf(0.0f, 1.0f - nd->cone_cos * nd->cone_cos));
+        /* upper bound of cos to any emitter normal in the cone */
+        orient = cos_axis * nd->cone_cos + sqrtf(fmaxf(0.0f, 1.0f - cos_axis * cos_axis)) * sin_cone;
+        orient = fmaxf(orient, 0.0f);
+    }
+    return nd->power * (0.02f + orient) / (dmin * dmin + 0.01f * radius * radius + 1e-6f);
+}
+
+int nora_scene_sample_light(const nora_scene *s, v3 p, float u, float *pdf) {
+    int node = 0;
+    float prob = 1.0f;
+    if (!s || s->nlights <= 0 || s->nlight_nodes <= 0) { if (pdf) *pdf = 0.0f; return -1; }
+    if (u < 0.0f) u = 0.0f;
+    if (u >= 1.0f) u = 0.999999f;
+    while (s->light_nodes[node].left >= 0) {
+        const nora_light_node *nd = &s->light_nodes[node];
+        float il = light_node_importance(&s->light_nodes[nd->left], p);
+        float ir = light_node_importance(&s->light_nodes[nd->right], p);
+        float pl = il / fmaxf(il + ir, 1e-30f);
+        if (u < pl) { prob *= pl; u /= fmaxf(pl, 1e-30f); node = nd->left; }
+        else { prob *= 1.0f - pl; u = (u - pl) / fmaxf(1.0f - pl, 1e-30f); node = nd->right; }
+    }
+    if (pdf) *pdf = prob;
+    return s->light_nodes[node].start;
+}
+
+float nora_scene_light_pdf(const nora_scene *s, v3 p, int tri) {
+    int li, node = 0;
+    float prob = 1.0f;
+    if (!s || !s->tri_light_idx || tri < 0 || tri >= s->ntris) return 0.0f;
+    li = s->tri_light_idx[tri];
+    if (li < 0 || s->nlight_nodes <= 0) return 0.0f;
+    while (s->light_nodes[node].left >= 0) {
+        const nora_light_node *nd = &s->light_nodes[node];
+        float il = light_node_importance(&s->light_nodes[nd->left], p);
+        float ir = light_node_importance(&s->light_nodes[nd->right], p);
+        float pl = il / fmaxf(il + ir, 1e-30f);
+        if (li < s->light_nodes[nd->right].start) { prob *= pl; node = nd->left; }
+        else { prob *= 1.0f - pl; node = nd->right; }
+    }
+    return prob;
+}
+
 static int build_lights(nora_scene *s) {
     int i, n = 0;
     double total = 0.0;
     float *w;
     s->tri_light_prob = (float *)calloc((size_t)(s->ntris > 0 ? s->ntris : 1), sizeof(float));
+    s->tri_light_idx = (int *)malloc(sizeof(int) * (size_t)(s->ntris > 0 ? s->ntris : 1));
+    { int k; for (k = 0; k < s->ntris; k++) s->tri_light_idx[k] = -1; }
     for (i = 0; i < s->ntris; i++) if (tri_live(s, i) && tri_is_emitter(s, &s->tris[i])) n++;
     s->nlights = n;
     s->light_tris = (int *)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
     s->light_cdf = (float *)malloc(sizeof(float) * (size_t)(n + 1));
     w = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
-    if (!s->tri_light_prob || !s->light_tris || !s->light_cdf || !w) { free(w); return -1; }
+    if (!s->tri_light_prob || !s->tri_light_idx || !s->light_tris || !s->light_cdf || !w) { free(w); return -1; }
     n = 0;
     for (i = 0; i < s->ntris; i++) {
         const nora_tri *t = &s->tris[i];
@@ -829,6 +985,15 @@ static int build_lights(nora_scene *s) {
         } else {
             s->env_prob = 1.0f;
         }
+    }
+    if (n > 0) {
+        light_build b;
+        s->light_nodes = (nora_light_node *)calloc((size_t)(2 * n), sizeof(nora_light_node));
+        if (!s->light_nodes) { free(w); return -1; }
+        b.s = s; b.power = w; b.cap = 2 * n;
+        s->nlight_nodes = 0;
+        if (light_build_rec(&b, 0, n) < 0) { free(w); return -1; }
+        for (i = 0; i < n; i++) s->tri_light_idx[s->light_tris[i]] = i;
     }
     s->light_cdf[0] = 0.0f;
     for (i = 0; i < n; i++) s->light_cdf[i + 1] = s->light_cdf[i] + (float)(w[i] / (total > 0 ? total : 1.0));
