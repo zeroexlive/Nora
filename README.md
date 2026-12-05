@@ -72,6 +72,8 @@ file carries the render settings).
 - First-hit AOVs (`--aov PREFIX`): albedo, normal, depth, position, uv and Cryptomatte-lite
   hashed object/material ID PFMs plus a `PREFIX-crypto.txt` manifest mapping ID colours to names.
 - Light-path passes (`--lpe PREFIX`): direct (depth<=1) and indirect (beauty-direct) PFMs.
+- Intel Open Image Denoise (`--oidn`, optional `NORA_WITH_OIDN` when OpenImageDenoise is
+  found): OIDN RT filter guided by albedo/normal AOVs, HDR mode (Cornell 128x128 at 4 spp RMSE 0.092 -> 0.086).
 - Guided denoiser (`--denoise [STRENGTH]`): edge-avoiding a-trous wavelet filter (Dammertz et al.
   2010) with joint-bilateral weights from the albedo/normal/depth AOVs. Cornell 32x32 at 4 spp:
   RMSE vs 512-spp reference 0.139 -> 0.109. Biased, like all denoisers; meant for low-spp previews.

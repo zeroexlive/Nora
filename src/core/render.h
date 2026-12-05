@@ -117,6 +117,11 @@ int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float
  * 5 iterations of 5x5 B3-spline wavelet filtering with joint-bilateral
  * weights from albedo/normal/depth AOVs (any may be NULL). strength scales
  * the guide sigmas (1 = default). Biased like all denoisers; use at low spp. */
+/* Intel Open Image Denoise (OIDN) RT filter in place, guided by albedo and
+ * normal AOVs (normal in Nora's [0,1] encoding; either may be NULL).
+ * Returns 0 on success, -1 when OIDN is not compiled in or fails. */
+int nora_oidn_available(void);
+int nora_denoise_oidn(float *img, const float *albedo, const float *normal, int w, int h);
 int nora_denoise_guided(float *img, const float *albedo, const float *normal,
                         const float *depth, int w, int h, float strength);
 

@@ -503,6 +503,31 @@ void test_render(void) {
                sqrt(e_noisy / (3 * W * H)), sqrt(e_den / (3 * W * H)));
         CHECK(e_den < e_noisy);
         CHECK(!has_nan(b, W * H));
+        /* OIDN at 128x128 (the 32x32 image is below its useful size) */
+        if (nora_oidn_available()) {
+            int OW = 128, OH = 128, k2;
+            float *oref = (float *)malloc(sizeof(float) * 3 * OW * OH);
+            float *onoisy = (float *)malloc(sizeof(float) * 3 * OW * OH);
+            float *oalb = (float *)malloc(sizeof(float) * 3 * OW * OH);
+            float *onrm = (float *)malloc(sizeof(float) * 3 * OW * OH);
+            double e_n = 0.0, e_o = 0.0;
+            st.width = OW; st.height = OH; st.spp = 512;
+            CHECK(nora_render_blocking(ds, &st, oref, NULL) == 0);
+            st.spp = 4;
+            CHECK(nora_render_blocking(ds, &st, onoisy, NULL) == 0);
+            CHECK(nora_render_aovs(ds, &st, oalb, onrm, NULL) == 0);
+            for (k2 = 0; k2 < 3 * OW * OH; k2++) e_n += (onoisy[k2] - oref[k2]) * (onoisy[k2] - oref[k2]);
+            CHECK(nora_denoise_oidn(onoisy, oalb, onrm, OW, OH) == 0);
+            for (k2 = 0; k2 < 3 * OW * OH; k2++) e_o += (onoisy[k2] - oref[k2]) * (onoisy[k2] - oref[k2]);
+            printf("  oidn rmse 128x128: noisy %.4f oidn %.4f\n",
+                   sqrt(e_n / (3 * OW * OH)), sqrt(e_o / (3 * OW * OH)));
+            CHECK(e_o < e_n);
+            CHECK(!has_nan(onoisy, OW * OH));
+            free(oref); free(onoisy); free(oalb); free(onrm);
+            st.width = W; st.height = H;
+        } else {
+            CHECK(nora_denoise_oidn(b, alb, nrm, W, H) == -1);
+        }
         free(alb); free(nrm); free(dep);
         nora_scene_destroy(ds);
         st.sobol = 0;

@@ -3214,6 +3214,61 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
  * the reconstruction half of gradient-domain rendering; offset-path gradient
  * estimation is not yet implemented, so gradients come from the image. */
 
+#ifdef NORA_WITH_OIDN
+#include <stdbool.h>
+#include <OpenImageDenoise/oidn.h>
+#endif
+int nora_oidn_available(void) {
+#ifdef NORA_WITH_OIDN
+    return 1;
+#else
+    return 0;
+#endif
+}
+int nora_denoise_oidn(float *img, const float *albedo, const float *normal, int w, int h) {
+#ifdef NORA_WITH_OIDN
+    OIDNDevice dev;
+    OIDNFilter filter;
+    float *out = NULL, *nrm = NULL;
+    const char *msg = NULL;
+    size_t np = (size_t)w * (size_t)h, i;
+    if (!img || w <= 0 || h <= 0) return -1;
+    dev = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
+    if (!dev) return -1;
+    oidnCommitDevice(dev);
+    filter = oidnNewFilter(dev, "RT");
+    out = (float *)malloc(sizeof(float) * 3 * np);
+    if (!filter || !out) { free(out); if (filter) oidnReleaseFilter(filter); oidnReleaseDevice(dev); return -1; }
+    oidnSetSharedFilterImage(filter, "color", img, OIDN_FORMAT_FLOAT3, (size_t)w, (size_t)h, 0, 0, 0);
+    if (albedo)
+        oidnSetSharedFilterImage(filter, "albedo", (void *)albedo, OIDN_FORMAT_FLOAT3, (size_t)w, (size_t)h, 0, 0, 0);
+    if (normal) {
+        nrm = (float *)malloc(sizeof(float) * 3 * np);
+        if (nrm) {
+            for (i = 0; i < 3 * np; i++) nrm[i] = normal[i] * 2.0f - 1.0f;
+            oidnSetSharedFilterImage(filter, "normal", nrm, OIDN_FORMAT_FLOAT3, (size_t)w, (size_t)h, 0, 0, 0);
+        }
+    }
+    oidnSetSharedFilterImage(filter, "output", out, OIDN_FORMAT_FLOAT3, (size_t)w, (size_t)h, 0, 0, 0);
+    oidnSetFilterBool(filter, "hdr", true);
+    oidnSetFilterBool(filter, "cleanAux", true);
+    oidnCommitFilter(filter);
+    oidnExecuteFilter(filter);
+    if (oidnGetDeviceError(dev, &msg) != OIDN_ERROR_NONE) {
+        free(out); free(nrm); oidnReleaseFilter(filter); oidnReleaseDevice(dev);
+        return -1;
+    }
+    memcpy(img, out, sizeof(float) * 3 * np);
+    free(out); free(nrm);
+    oidnReleaseFilter(filter);
+    oidnReleaseDevice(dev);
+    return 0;
+#else
+    (void)img; (void)albedo; (void)normal; (void)w; (void)h;
+    return -1;
+#endif
+}
+
 int nora_denoise_guided(float *img, const float *albedo, const float *normal,
                         const float *depth, int w, int h, float strength) {
     static const float kern[5] = { 1.0f/16, 1.0f/4, 3.0f/8, 1.0f/4, 1.0f/16 };
