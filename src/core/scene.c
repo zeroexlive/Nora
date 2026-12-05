@@ -751,9 +751,18 @@ static int build_bvh(nora_scene *s) {
     b.prims = (bprim *)malloc(sizeof(bprim) * (size_t)s->ntris);
     b.idx = (int *)malloc(sizeof(int) * (size_t)s->ntris);
     if (!b.prims || !b.idx) { free(b.prims); free(b.idx); return -1; }
+    s->has_motion = 0;
+    for (i = 0; i < s->nmeshes; i++)
+        if (v3_len(s->meshes[i].velocity) > 0.0f) s->has_motion = 1;
     for (i = 0; i < s->ntris; i++) {
         v3 p0 = s->pos[s->tris[i].v[0]], p1 = s->pos[s->tris[i].v[1]], p2 = s->pos[s->tris[i].v[2]];
         v3 mn = v3_min(p0, v3_min(p1, p2)), mx = v3_max(p0, v3_max(p1, p2));
+        int mm = s->tris[i].mesh;
+        if (mm >= 0 && mm < s->nmeshes) {
+            v3 vel = s->meshes[mm].velocity;
+            mn = v3_min(mn, v3_add(mn, vel));
+            mx = v3_max(mx, v3_add(mx, vel));
+        }
         b.prims[i].bmin[0] = mn.x; b.prims[i].bmin[1] = mn.y; b.prims[i].bmin[2] = mn.z;
         b.prims[i].bmax[0] = mx.x; b.prims[i].bmax[1] = mx.y; b.prims[i].bmax[2] = mx.z;
         b.prims[i].c[0] = 0.5f * (mn.x + mx.x); b.prims[i].c[1] = 0.5f * (mn.y + mx.y); b.prims[i].c[2] = 0.5f * (mn.z + mx.z);
@@ -1139,7 +1148,23 @@ static int traverse(const nora_scene *s, const ray3 *r, nora_hit *hit, int any) 
             int i;
             for (i = n->left_or_first; i < n->left_or_first + n->count; i++) {
                 float t, b1, b2;
-                if (tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2)) {
+                int hit_ok;
+                if (s->has_motion) {
+                    /* intersect the triangle displaced by mesh velocity*time */
+                    int tri = s->prim_idx[i];
+                    const nora_tri *tt2 = &s->tris[tri];
+                    v3 vel = (tt2->mesh >= 0 && tt2->mesh < s->nmeshes)
+                                 ? s->meshes[tt2->mesh].velocity : v3_make(0, 0, 0);
+                    float tm = r->time;
+                    ray3 rr = *r;
+                    if (!(tm >= 0.0f)) tm = 0.0f;
+                    if (tm > 1.0f) tm = 1.0f;
+                    rr.o = v3_sub(r->o, v3_scale(vel, tm));
+                    hit_ok = tri_hit(&s->accel, i, &rr, tmax, &t, &b1, &b2);
+                } else {
+                    hit_ok = tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2);
+                }
+                if (hit_ok) {
                     found = 1;
                     if (any) return 1;
                     tmax = t;

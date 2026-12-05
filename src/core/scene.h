@@ -102,6 +102,7 @@ typedef struct nora_mesh {
     char name[64];
     int first_tri, tri_count;
     v3 translate, scale, euler_deg;
+    v3 velocity;               /* motion blur: displacement over the shutter */
     quat rot;
     v3 pivot;
     int first_pos, npos, first_nrm, nnrm;   /* owned vertex ranges (after nora_scene_own_vertices) */
@@ -181,6 +182,7 @@ typedef struct nora_scene {
     float *env_pdf;                      /* env_dw * env_dh uv-space pdfs */
     float env_power;                     /* integral of environment luminance over the sphere */
     int built;
+    int has_motion;            /* any mesh velocity nonzero (swept BVH) */
 } nora_scene;
 
 nora_scene *nora_scene_create(void);

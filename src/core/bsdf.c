@@ -384,6 +384,12 @@ void nora_isect_fill(const nora_scene *s, const ray3 *r, const nora_hit *h, nora
     it->tri = h->tri;
     it->mat = t->mat;
     it->p = v3_add(v3_add(v3_scale(p0, b0), v3_scale(p1, h->b1)), v3_scale(p2, h->b2));
+    if (s->has_motion && t->mesh >= 0 && t->mesh < s->nmeshes) {
+        float tm = r->time;
+        if (!(tm >= 0.0f)) tm = 0.0f;
+        if (tm > 1.0f) tm = 1.0f;
+        it->p = v3_add(it->p, v3_scale(s->meshes[t->mesh].velocity, tm));
+    }
     it->ng = v3_norm(v3_cross(e1, e2));
     if (t->n[0] >= 0 && t->n[1] >= 0 && t->n[2] >= 0) {
         v3 n = v3_add(v3_add(v3_scale(s->nrm[t->n[0]], b0), v3_scale(s->nrm[t->n[1]], h->b1)), v3_scale(s->nrm[t->n[2]], h->b2));

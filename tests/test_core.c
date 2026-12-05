@@ -545,6 +545,29 @@ void test_render(void) {
         CHECK(mean_lum(b, W * H) > 0.01);
         nora_scene_destroy(hs);
     }
+    /* motion blur: swept BVH + shutter time sampling */
+    {
+        nora_scene *ms = nora_scene_cornell(0);
+        int i2;
+        double m0, m1;
+        CHECK(ms != NULL);
+        for (i2 = 0; i2 < ms->nmeshes; i2++)
+            if (!strcmp(ms->meshes[i2].name, "Tall block"))
+                ms->meshes[i2].velocity = v3_make(180.0f, 0, 0);
+        CHECK(nora_scene_build(ms) == 0);
+        CHECK(ms->has_motion);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32;
+        st.shutter = 0.0f;
+        CHECK(nora_render_blocking(ms, &st, a, NULL) == 0);
+        st.shutter = 1.0f;
+        CHECK(nora_render_blocking(ms, &st, b, NULL) == 0);
+        st.shutter = 0.0f;
+        CHECK(!has_nan(b, W * H));
+        m0 = mean_lum(a, W * H); m1 = mean_lum(b, W * H);
+        printf("  motion blur mean: still %.4f blurred %.4f\n", m0, m1);
+        CHECK(m1 > 0.01 && fabs(m1 - m0) / m0 > 0.005);
+        nora_scene_destroy(ms);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

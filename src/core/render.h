@@ -29,6 +29,7 @@ typedef struct nora_settings {
     int sobol;                 /* Sobol low-discrepancy sampler (PT/BDPT) */
     int adaptive;              /* variance-guided adaptive sampling (PT) */
     int restir;                /* ReSTIR/RIS direct-light resampling preview (PT) */
+    float shutter;             /* motion blur shutter fraction 0..1 (0 = off) */
 } nora_settings;
 
 void nora_settings_default(nora_settings *s);
