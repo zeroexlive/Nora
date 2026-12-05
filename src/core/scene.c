@@ -128,6 +128,7 @@ int nora_scene_add_mesh(nora_scene *s, const char *name, int first_tri, int tri_
     s->meshes[s->nmeshes].rot = quat_identity();
     s->meshes[s->nmeshes].source = -1;
     s->meshes[s->nmeshes].source_mesh = -1;
+    s->meshes[s->nmeshes].instance_src = -1;
     return s->nmeshes++;
 }
 int nora_scene_find_material(const nora_scene *s, const char *name) {
@@ -2246,8 +2247,16 @@ int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
     }
     free(vmap); free(nmap);
     s->meshes[mesh].tri_count = s->ntris - first_tri;
+    s->meshes[mesh].instance_src = src_mesh;
     s->built = 0;
     return mesh;
+}
+void nora_scene_instance_stats(const nora_scene *s, int *instances, int *instance_tris) {
+    int i, n = 0, tris = 0;
+    if (s) for (i = 0; i < s->nmeshes; i++)
+        if (s->meshes[i].instance_src >= 0) { n++; tris += s->meshes[i].tri_count; }
+    if (instances) *instances = n;
+    if (instance_tris) *instance_tris = tris;
 }
 
 int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,
