@@ -2872,6 +2872,54 @@ int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
     return 0;
 }
 
+v3 nora_id_color(const char *name) {
+    uint32_t h = 2166136261u;
+    const unsigned char *p = (const unsigned char *)(name ? name : "");
+    while (*p) { h ^= *p++; h *= 16777619u; }
+    /* split hash into three decorrelated channels */
+    {
+        uint32_t a = h, b = h * 2654435761u, c = h ^ (h >> 13) * 2246822519u;
+        return v3_make((a & 0xffff) / 65535.0f, (b & 0xffff) / 65535.0f, (c & 0xffff) / 65535.0f);
+    }
+}
+
+int nora_render_aovs_ex(const nora_scene *scene, const nora_settings *st, nora_aov_set *aovs) {
+    int x, y;
+    if (!scene || !st || !aovs || st->width <= 0 || st->height <= 0) return -1;
+    if (nora_render_aovs(scene, st, aovs->albedo, aovs->normal, aovs->depth) != 0) return -1;
+    for (y = 0; y < st->height; y++) {
+        for (x = 0; x < st->width; x++) {
+            int idx = (y * st->width + x) * 3;
+            ray3 ray = nora_camera_ray(&scene->cam, st->width, st->height,
+                                       (float)x + 0.5f, (float)y + 0.5f, 0.5f, 0.5f);
+            nora_hit hit;
+            if (aovs->position) aovs->position[idx] = aovs->position[idx+1] = aovs->position[idx+2] = 0.0f;
+            if (aovs->uv) aovs->uv[idx] = aovs->uv[idx+1] = aovs->uv[idx+2] = 0.0f;
+            if (aovs->object_id) aovs->object_id[idx] = aovs->object_id[idx+1] = aovs->object_id[idx+2] = 0.0f;
+            if (aovs->material_id) aovs->material_id[idx] = aovs->material_id[idx+1] = aovs->material_id[idx+2] = 0.0f;
+            if (nora_intersect(scene, &ray, &hit)) {
+                nora_isect it;
+                const nora_tri *t = &scene->tris[hit.tri];
+                nora_isect_fill(scene, &ray, &hit, &it);
+                if (aovs->position) {
+                    aovs->position[idx] = it.p.x; aovs->position[idx+1] = it.p.y; aovs->position[idx+2] = it.p.z;
+                }
+                if (aovs->uv) { aovs->uv[idx] = it.u; aovs->uv[idx+1] = it.v; aovs->uv[idx+2] = 0.0f; }
+                if (aovs->object_id && t->mesh >= 0 && t->mesh < scene->nmeshes) {
+                    v3 c = nora_id_color(scene->meshes[t->mesh].name);
+                    aovs->object_id[idx] = c.x; aovs->object_id[idx+1] = c.y; aovs->object_id[idx+2] = c.z;
+                }
+                if (aovs->material_id && t->mat >= 0 && t->mat < scene->nmats) {
+                    v3 c = nora_id_color(scene->mats[t->mat].name);
+                    aovs->material_id[idx] = c.x; aovs->material_id[idx+1] = c.y; aovs->material_id[idx+2] = c.z;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats) {
     nora_render *r = nora_render_create(scene, st);
     if (!r) return -1;

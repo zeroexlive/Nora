@@ -100,6 +100,15 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
 int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
                      float *albedo, float *normal, float *depth);
 
+/* Expanded AOV set: first-hit albedo/normal/depth/position/uv plus
+ * Cryptomatte-style hashed object/material ID colours. Any may be NULL. */
+typedef struct nora_aov_set {
+    float *albedo, *normal, *depth, *position, *uv, *object_id, *material_id;
+} nora_aov_set;
+int nora_render_aovs_ex(const nora_scene *scene, const nora_settings *st, nora_aov_set *aovs);
+/* Stable hash colour for an ID name (Cryptomatte-lite manifest key). */
+v3 nora_id_color(const char *name);
+
 /* Convenience: render synchronously into rgb (w*h*3). */
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats);
 
