@@ -2372,3 +2372,69 @@ int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,
     s->built = 0;
     return mesh;
 }
+
+int nora_scene_scatter(nora_scene *s, int src_mesh, int count, v3 center, float radius,
+                       float scale_min, float scale_max, uint32_t seed) {
+    int i, placed = 0;
+    uint32_t st = seed ? seed : 1;
+    if (!s || src_mesh < 0 || src_mesh >= s->nmeshes || count <= 0) return -1;
+    for (i = 0; i < count; i++) {
+        float r1, r2, r3, r4, ang, rad, sc;
+        v3 pos, scl, eul;
+        st = st * 1664525u + 1013904223u; r1 = (st >> 8) / 16777216.0f;
+        st = st * 1664525u + 1013904223u; r2 = (st >> 8) / 16777216.0f;
+        st = st * 1664525u + 1013904223u; r3 = (st >> 8) / 16777216.0f;
+        st = st * 1664525u + 1013904223u; r4 = (st >> 8) / 16777216.0f;
+        ang = 6.2831853f * r1; rad = radius * sqrtf(r2);
+        sc = scale_min + (scale_max - scale_min) * r3;
+        pos = v3_make(center.x + rad * cosf(ang), center.y, center.z + rad * sinf(ang));
+        scl = v3_make(sc, sc, sc);
+        eul = v3_make(0, r4 * 360.0f, 0);
+        if (nora_scene_add_instance(s, src_mesh, pos, scl, eul, -1, "scatter") >= 0) placed++;
+    }
+    return placed;
+}
+int nora_scene_add_decal(nora_scene *s, v3 center, v3 normal, float width, float height, int tex) {
+    nora_material m;
+    int mi, mesh, v0, u0;
+    v3 n = v3_norm(normal);
+    v3 tang = fabsf(n.y) < 0.9f ? v3_norm(v3_cross(v3_make(0,1,0), n))
+                                : v3_norm(v3_cross(v3_make(1,0,0), n));
+    v3 bit = v3_cross(n, tang);
+    v3 c = v3_add(center, v3_scale(n, 0.001f));
+    v3 corners[4];
+    int i;
+    nora_material_default(&m, "decal");
+    m.type = NORA_MAT_DISNEY; m.roughness = 0.9f; m.color_tex = tex;
+    mi = nora_scene_add_material(s, &m);
+    mesh = nora_scene_add_mesh(s, "decal", s->ntris, 2);
+    corners[0] = v3_add(c, v3_add(v3_scale(tang, -width/2), v3_scale(bit, -height/2)));
+    corners[1] = v3_add(c, v3_add(v3_scale(tang,  width/2), v3_scale(bit, -height/2)));
+    corners[2] = v3_add(c, v3_add(v3_scale(tang,  width/2), v3_scale(bit,  height/2)));
+    corners[3] = v3_add(c, v3_add(v3_scale(tang, -width/2), v3_scale(bit,  height/2)));
+    v0 = s->npos; u0 = s->nuv;
+    for (i = 0; i < 4; i++) nora_scene_add_pos(s, corners[i]);
+    nora_scene_add_uv(s, 0, 0); nora_scene_add_uv(s, 1, 0);
+    nora_scene_add_uv(s, 1, 1); nora_scene_add_uv(s, 0, 1);
+    {
+        nora_tri t;
+        memset(&t, 0, sizeof t); t.mesh = mesh; t.mat = mi;
+        t.v[0] = v0; t.v[1] = v0+1; t.v[2] = v0+2; t.t[0] = u0; t.t[1] = u0+1; t.t[2] = u0+2;
+        t.n[0] = t.n[1] = t.n[2] = -1;
+        nora_scene_add_tri(s, &t);
+        t.v[0] = v0; t.v[1] = v0+2; t.v[2] = v0+3; t.t[0] = u0; t.t[1] = u0+2; t.t[2] = u0+3;
+        nora_scene_add_tri(s, &t);
+    }
+    return mesh;
+}
+int nora_scene_add_proxy(nora_scene *s, const char *path, v3 translate, float scale,
+                         char *err, size_t errcap) {
+    int before = s->nmeshes, count = 0, i;
+    if (nora_scene_import_mesh(s, path, &count, err, errcap) != 0) return -1;
+    for (i = before; i < s->nmeshes; i++) {
+        int j;
+        for (j = s->meshes[i].first_pos; j < s->meshes[i].first_pos + s->meshes[i].npos; j++)
+            s->pos[j] = v3_add(v3_scale(s->pos[j], scale), translate);
+    }
+    return count;
+}
