@@ -27,7 +27,8 @@ nora_mesh_format nora_mesh_format_for_path(const char *path) {
     if (ext_is(path, ".off")) return NORA_MESH_OFF;
     if (ext_is(path, ".gltf")) return NORA_MESH_GLTF;
     if (ext_is(path, ".glb")) return NORA_MESH_GLB;
-    if (ext_is(path, ".usda") || ext_is(path, ".usd")) return NORA_MESH_USD;
+    if (ext_is(path, ".usda") || ext_is(path, ".usd") || ext_is(path, ".usdc")) return NORA_MESH_USD;
+    if (ext_is(path, ".abc")) return NORA_MESH_ABC;
     return NORA_MESH_UNKNOWN;
 }
 const char *nora_mesh_format_name(nora_mesh_format f) {
@@ -39,10 +40,11 @@ const char *nora_mesh_format_name(nora_mesh_format f) {
     case NORA_MESH_GLTF: return "gltf";
     case NORA_MESH_GLB: return "glb";
     case NORA_MESH_USD: return "usda";
+    case NORA_MESH_ABC: return "abc";
     default: return "unknown";
     }
 }
-const char *nora_mesh_format_extensions(void) { return "obj;stl;ply;off;gltf;glb;usda;usd"; }
+const char *nora_mesh_format_extensions(void) { return "obj;stl;ply;off;gltf;glb;usda;usd;usdc;abc"; }
 
 static int finite3(v3 v) {
     return v.x == v.x && v.y == v.y && v.z == v.z &&
@@ -1569,6 +1571,7 @@ nora_scene *nora_scene_load_mesh(const char *path, char *err, size_t errcap) {
     case NORA_MESH_GLTF: return load_gltf(path, 0, err, errcap);
     case NORA_MESH_GLB: return load_gltf(path, 1, err, errcap);
     case NORA_MESH_USD: return nora_scene_load_usd(path, err, errcap);
+    case NORA_MESH_ABC: return nora_scene_load_alembic(path, err, errcap);
     default:
         if (err && errcap)
             snprintf(err, errcap, "unsupported 3D format '%s' (use OBJ, STL, PLY, OFF, glTF or GLB)",
