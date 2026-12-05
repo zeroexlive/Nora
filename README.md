@@ -100,7 +100,8 @@ file carries the render settings).
     wavelength, which gives real dispersion.
 
 **Geometry and materials**
-- Binned SAH BVH over triangles, Moller-Trumbore intersection.
+- Two-level instancing BVH: per-mesh BLAS (binned SAH) under a TLAS over mesh bounds when the
+  scene has multiple meshes, flat SAH BVH otherwise. Moller-Trumbore intersection.
 - Materials:
   - Lambertian diffuse.
   - Conductor (smooth or rough GGX). Colours use Gulbrandsen's artist-friendly complex Fresnel

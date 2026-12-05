@@ -183,6 +183,7 @@ typedef struct nora_scene {
 
     /* built by nora_scene_build */
     nora_bvh_node *nodes; int nnodes;
+    int *blas_roots; int tlas_root;      /* two-level instancing BVH (-1 = flat) */
     int *prim_idx;                       /* triangle order in leaves */
     nora_tri_accel accel;                /* SoA per-triangle in leaf order */
     v3 bmin, bmax;

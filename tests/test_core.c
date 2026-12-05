@@ -672,6 +672,18 @@ void test_render(void) {
         CHECK(!has_nan(b, W * H) && mean_lum(b, W * H) > 0.01);
         nora_scene_destroy(os);
     }
+    /* two-level instancing BVH active on multi-mesh scenes */
+    {
+        nora_scene *ts = nora_scene_cornell(0);
+        CHECK(ts && nora_scene_build(ts) == 0);
+        printf("  tlas root %d, nodes %d, meshes %d\n", ts->tlas_root, ts->nnodes, ts->nmeshes);
+        CHECK(ts->tlas_root >= 0 && ts->blas_roots != NULL);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32; st.shutter = 0;
+        CHECK(nora_render_blocking(ts, &st, b, NULL) == 0);
+        CHECK(!has_nan(b, W * H));
+        CHECK_NEAR(mean_lum(b, W * H), 0.138, 0.02);
+        nora_scene_destroy(ts);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);
