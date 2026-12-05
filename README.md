@@ -114,6 +114,9 @@ file carries the render settings).
     Gaussian highlight plus diffuse fibre scattering.
 - GGX with visible normal sampling (Heitz 2018).
 - Thin lens camera (aperture and focus distance).
+- Loop subdivision + displacement (per-object `subdivision` levels and `displacement` in scene
+  files, or `nora_scene_subdivide_mesh`): smooth Loop rules with boundary handling, displaced
+  along smooth normals by colour-texture height or a procedural pattern.
 - Motion blur (`--shutter F`, per-object `velocity` in scene files): each path samples a shutter
   time, the BVH is built over swept bounds, and triangles are intersected displaced by
   velocity x time (translation motion; shadow rays inherit the path time).

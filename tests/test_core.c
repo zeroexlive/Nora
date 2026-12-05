@@ -568,6 +568,29 @@ void test_render(void) {
         CHECK(m1 > 0.01 && fabs(m1 - m0) / m0 > 0.005);
         nora_scene_destroy(ms);
     }
+    /* Loop subdivision + displacement */
+    {
+        nora_scene *ds2 = nora_scene_cornell(0);
+        int i2, before = 0, after = 0;
+        v3 mn0, mx0, mn1, mx1;
+        CHECK(ds2 != NULL);
+        for (i2 = 0; i2 < ds2->nmeshes; i2++)
+            if (!strcmp(ds2->meshes[i2].name, "Tall block")) {
+                before = ds2->meshes[i2].tri_count;
+                nora_mesh_world_bounds(ds2, i2, &mn0, &mx0);
+                CHECK(nora_scene_subdivide_mesh(ds2, i2, 2, 6.0f) == 0);
+                after = ds2->meshes[i2].tri_count;
+                nora_mesh_world_bounds(ds2, i2, &mn1, &mx1);
+            }
+        printf("  subdiv tris %d -> %d, bounds y %.1f..%.1f -> %.1f..%.1f\n",
+               before, after, mn0.y, mx0.y, mn1.y, mx1.y);
+        CHECK(after == before * 16);
+        CHECK(nora_scene_build(ds2) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 16; st.shutter = 0;
+        CHECK(nora_render_blocking(ds2, &st, b, NULL) == 0);
+        CHECK(!has_nan(b, W * H) && mean_lum(b, W * H) > 0.01);
+        nora_scene_destroy(ds2);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

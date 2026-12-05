@@ -380,6 +380,11 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         me->source_mesh = mi;
         me->translate = rv3(js_get(ov, "translation"), v3_make(0, 0, 0));
         me->velocity = rv3(js_get(ov, "velocity"), v3_make(0, 0, 0));
+        {
+            int subdiv = (int)js_num(js_get(ov, "subdivision"), 0);
+            float disp = rf(ov, "displacement", 0.0f);
+            if (subdiv > 0) nora_scene_subdivide_mesh(s, nm, subdiv, disp);
+        }
         me->scale = rv3(js_get(ov, "scale"), v3_make(1, 1, 1));
         nora_mesh_set_euler(me, rv3(js_get(ov, "rotation"), v3_make(0, 0, 0)));
     }
