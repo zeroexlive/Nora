@@ -73,6 +73,7 @@ file carries the render settings).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
 - Nested dielectrics (material `priority`, medium stack with relative IOR),
   visibility masks per mesh (camera/shadow/diffuse/specular), texture cache stats.
+- Standard Cryptomatte name hashing; broader LPE grammar (RD/RS/TD/TS events).
 - Animation sequences (`--frames START,END`, `%04d` output) with temporal
   accumulation (`--temporal ALPHA`) against flicker.
 - Scatter, decals, and proxies (placed mesh imports) for archviz dressing.

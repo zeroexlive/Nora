@@ -344,18 +344,36 @@ int nora_ocio_apply(const char *config_path, float *rgb, int npix) {
     return 0;
 }
 nora_lpe_kind nora_lpe_parse(const char *expr) {
-    /* Subset: C.*L / beauty, C<RD>L and C<RS>L (direct, one bounce),
-     * C<RD>.*L / C.*<RD>.*L style indirect (two or more bounces). */
+    /* LPE grammar subset: C <event>* L where events are <RD> <RS> <TD> <TS>
+     * <R> <T> .* and named passes beauty/direct/indirect/diffuse/specular/
+     * transmission. Classification: no event or .* only = beauty; exactly
+     * one reflection/transmission event = direct; .* with an event, or two
+     * or more events = indirect. */
+    const char *p;
+    int events = 0, star = 0;
     if (!expr || !*expr) return NORA_LPE_INVALID;
-    if (!strcmp(expr, "beauty") || !strcmp(expr, "C.*L") || !strcmp(expr, "C<.*>L"))
-        return NORA_LPE_BEAUTY;
-    if (strstr(expr, ".*") && strstr(expr, "<R"))
-        return NORA_LPE_INDIRECT;
-    if (!strcmp(expr, "direct") || strstr(expr, "<RD>L") || strstr(expr, "<RS>L") ||
-        strstr(expr, "<R>L"))
+    if (!strcmp(expr, "beauty")) return NORA_LPE_BEAUTY;
+    if (!strcmp(expr, "direct") || !strcmp(expr, "diffuse") ||
+        !strcmp(expr, "specular") || !strcmp(expr, "transmission"))
         return NORA_LPE_DIRECT;
     if (!strcmp(expr, "indirect")) return NORA_LPE_INDIRECT;
-    return NORA_LPE_INVALID;
+    p = expr;
+    if (*p != 'C') return NORA_LPE_INVALID;
+    p++;
+    while (*p && *p != 'L') {
+        if (p[0] == '.' && p[1] == '*') { star = 1; p += 2; }
+        else if (p[0] == '<') {
+            const char *e = strchr(p, '>');
+            if (!e) return NORA_LPE_INVALID;
+            if (e - p == 2 && p[1] == '.' && p[2] == '*') star = 1;
+            else events++;
+            p = e + 1;
+        } else return NORA_LPE_INVALID;
+    }
+    if (*p != 'L' || p[1] != 0) return NORA_LPE_INVALID;
+    if (events == 0) return NORA_LPE_BEAUTY;
+    if (events == 1 && !star) return NORA_LPE_DIRECT;
+    return NORA_LPE_INDIRECT;
 }
 int nora_display_filter(float *rgb, int w, int h, const char *kind, float amount) {
     int x, y;

@@ -659,19 +659,21 @@ int main(int argc, char **argv) {
              * via nearest manifest colour is skipped: id from depth-free
              * hash of pixel object colour. */
             for (px = 0; px < np; px++) {
-                char key[64];
-                snprintf(key, sizeof key, "%.4f,%.4f,%.4f",
-                         bufs[5][3 * px], bufs[5][3 * px + 1], bufs[5][3 * px + 2]);
-                crypto[px] = nora_crypto_id(key);
+                /* standard Cryptomatte: id = MurmurHash3(mesh name) */
+                int best = -1, k;
+                float bestd = 1e30f;
+                for (k = 0; k < s->nmeshes; k++) {
+                    v3 c = nora_id_color(s->meshes[k].name);
+                    float dx = bufs[5][3*px] - c.x, dy = bufs[5][3*px+1] - c.y, dz = bufs[5][3*px+2] - c.z;
+                    float d = dx*dx + dy*dy + dz*dz;
+                    if (d < bestd) { bestd = d; best = k; }
+                }
+                crypto[px] = best >= 0 && bestd < 0.01f ? nora_crypto_id(s->meshes[best].name) : 0.0f;
             }
             mo += (size_t)snprintf(manifest + mo, sizeof manifest - mo, "{");
             for (mi = 0; mi < s->nmeshes && mo < sizeof manifest - 128; mi++) {
-                v3 c = nora_id_color(s->meshes[mi].name);
-                char key[64];
                 uint32_t bits;
-                float id;
-                snprintf(key, sizeof key, "%.4f,%.4f,%.4f", c.x, c.y, c.z);
-                id = nora_crypto_id(key);
+                float id = nora_crypto_id(s->meshes[mi].name);
                 memcpy(&bits, &id, 4);
                 mo += (size_t)snprintf(manifest + mo, sizeof manifest - mo,
                                        "%s\"%s\":\"%08x\"", mi ? "," : "", s->meshes[mi].name, bits);
