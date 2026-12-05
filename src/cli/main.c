@@ -61,6 +61,7 @@ static void usage(void) {
         "  --dump-osl            print the OSL generated from --graph and exit\n"
         "  --camera-pos X,Y,Z    override camera position\n"
         "  --camera-type perspective|ortho|spherical|fisheye\n"
+        "  --materialx FILE.mtlx import MaterialX materials (assign by name in scene)\n"
         "  --camera-target X,Y,Z override camera target\n"
         "  --camera-up X,Y,Z     override camera up vector\n"
         "  --fov DEG             override the vertical field of view\n"
@@ -132,7 +133,7 @@ int main(int argc, char **argv) {
     uint64_t hash;
     const char *scene_arg = "cornell", *outputs[8], *shader = NULL, *graph = NULL, *material = NULL;
     int nout = 0, i, quiet = 0, dump_osl = 0;
-    const char *cam_type = NULL;
+    const char *cam_type = NULL, *materialx = NULL;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
     float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
     int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0, have_hetero = 0;
@@ -212,6 +213,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--camera-up")) { const char *e = NEXT(); have_cam_up = sscanf(e, "%f,%f,%f", &cam_up.x, &cam_up.y, &cam_up.z) == 3; if (!have_cam_up) { fprintf(stderr, "nora-cli: --camera-up needs X,Y,Z\n"); return 2; } }
         else if (!strcmp(a, "--fov")) fov = (float)atof(NEXT());
         else if (!strcmp(a, "--camera-type")) cam_type = NEXT();
+        else if (!strcmp(a, "--materialx")) materialx = NEXT();
         else if (!strcmp(a, "--aperture")) aperture = (float)atof(NEXT());
         else if (!strcmp(a, "--focus")) focus = (float)atof(NEXT());
         else if (!strcmp(a, "--env")) { const char *e = NEXT(); have_env = 1; if (sscanf(e, "%f,%f,%f", &env.x, &env.y, &env.z) == 1) env.y = env.z = env.x; }
@@ -291,6 +293,12 @@ int main(int argc, char **argv) {
     if (have_cam_target) s->cam.target = cam_target;
     if (have_cam_up) s->cam.up = cam_up;
     if (fov > 0.0f) s->cam.vfov_deg = fov;
+    if (materialx) {
+        char err[512];
+        if (nora_scene_load_materialx(s, materialx, err, sizeof err) < 0) {
+            fprintf(stderr, "nora-cli: %s\n", err); return 1;
+        }
+    }
     if (cam_type) {
         if (!strcmp(cam_type, "ortho")) s->cam.type = NORA_CAM_ORTHO;
         else if (!strcmp(cam_type, "spherical")) s->cam.type = NORA_CAM_SPHERICAL;

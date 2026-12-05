@@ -71,6 +71,8 @@ file carries the render settings).
   with many emitters spend shadow rays on the lights that matter from each shading point.
 - Nishita-style analytic sky (`--sky ELEV,AZIM[,TURB]`) and thin-film interference (`film_thickness` nm on conductor/Disney).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
+- MaterialX import subset (`--materialx FILE.mtlx`): standard_surface/open_pbr_surface
+  constant inputs + image file references mapped to Disney/OpenPBR materials.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.
 - First-hit AOVs (`--aov PREFIX`): albedo, normal, depth, position, uv and Cryptomatte-lite
   hashed object/material ID PFMs plus a `PREFIX-crypto.txt` manifest mapping ID colours to names.

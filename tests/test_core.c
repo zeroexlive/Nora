@@ -693,6 +693,31 @@ void test_render(void) {
         CHECK(fabs(m2 - m0) / m0 < 0.08);
         nora_scene_destroy(ls2);
     }
+    /* MaterialX import */
+    {
+        FILE *f = fopen("nora_test.mtlx", "w");
+        nora_scene *xs = nora_scene_create();
+        char err[256];
+        int mi;
+        CHECK(f != NULL);
+        fputs("<?xml version=\"1.0\"?>\n<materialx version=\"1.38\">\n"
+              "<standard_surface name=\"Paint\" type=\"surfaceshader\">\n"
+              "<input name=\"base_color\" type=\"color3\" value=\"0.8, 0.1, 0.1\" />\n"
+              "<input name=\"metalness\" type=\"float\" value=\"0.9\" />\n"
+              "<input name=\"specular_roughness\" type=\"float\" value=\"0.25\" />\n"
+              "</standard_surface>\n"
+              "<open_pbr_surface name=\"Glass2\" type=\"surfaceshader\">\n"
+              "<input name=\"transmission\" type=\"float\" value=\"1.0\" />\n"
+              "</open_pbr_surface>\n</materialx>\n", f);
+        fclose(f);
+        CHECK(nora_scene_load_materialx(xs, "nora_test.mtlx", err, sizeof err) == 2);
+        mi = nora_scene_find_material(xs, "Paint");
+        CHECK(mi >= 0 && xs->mats[mi].type == NORA_MAT_DISNEY);
+        CHECK(mi >= 0 && fabsf(xs->mats[mi].color.x - 0.8f) < 1e-5f && fabsf(xs->mats[mi].metallic - 0.9f) < 1e-5f);
+        mi = nora_scene_find_material(xs, "Glass2");
+        CHECK(mi >= 0 && xs->mats[mi].type == NORA_MAT_OPENPBR && xs->mats[mi].transmission == 1.0f);
+        nora_scene_destroy(xs);
+    }
     /* camera types */
     {
         nora_camera cam;
