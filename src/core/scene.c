@@ -125,6 +125,9 @@ void nora_material_default(nora_material *m, const char *name) {
     m->metallic = 0.0f;
     m->specular = 0.5f;
     m->clearcoat = 0.0f;
+    m->sss_weight = 0.0f;
+    m->sss_radius = 1.0f;
+    m->sss_color = v3_make(0.9f, 0.6f, 0.5f);
     m->shader = -1;
 }
 

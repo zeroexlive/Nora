@@ -1343,6 +1343,77 @@ static int path_step(tctx *tc, path_state *ps) {
             if (st->sms) { su0 = smp_next(sm); su1 = smp_next(sm); su2 = smp_next(sm); }
             L = sp_add(L, mnee_contrib(tc, it.p, it.ng, wo, &b, beta, w, mul, mua, mub, su0, su1, su2));
         }
+        /* random-walk subsurface scattering: with probability sss_weight the
+         * path enters the material, walks inside the closed mesh with
+         * isotropic scattering and per-channel absorption
+         * exp(-sigma_t (1-albedo) dist), and exits at another surface point */
+        {
+            const nora_material *sm_mat = (hit.tri >= 0 && s->tris[hit.tri].mat >= 0 &&
+                                           s->tris[hit.tri].mat < s->nmats)
+                                              ? &s->mats[s->tris[hit.tri].mat] : NULL;
+            if (sm_mat && sm_mat->sss_weight > 0.0f && sm_mat->shader < 0 &&
+                v3_dot(wo, it.ng) > 0.0f && smp_next(sm) < fminf(sm_mat->sss_weight, 1.0f)) {
+                float radius = sm_mat->sss_radius > 0.0f ? sm_mat->sss_radius : 1.0f;
+                float sigma_t = 1.0f / radius;
+                v3 pos = v3_sub(it.p, v3_scale(it.ng, tc->eps * 2.0f));
+                frame3 fr = frame_from(v3_neg(it.ng));
+                float u1 = smp_next(sm), u2 = smp_next(sm);
+                float r_ = sqrtf(u1), phi_ = 2.0f * NORA_PI * u2;
+                v3 dir = frame_to_world(&fr, v3_make(r_ * cosf(phi_), r_ * sinf(phi_),
+                                                     sqrtf(fmaxf(0.0f, 1.0f - u1))));
+                float total_dist = 0.0f;
+                int step_i, exited = 0;
+                v3 exit_p = it.p, exit_n = it.ng;
+                for (step_i = 0; step_i < 128; step_i++) {
+                    float flight = -logf(1.0f - smp_next(sm) * 0.999999f) / sigma_t;
+                    ray3 wr;
+                    nora_hit wh;
+                    wr.o = pos; wr.d = dir; wr.tmin = tc->eps; wr.tmax = NORA_INFF;
+                    if (nora_intersect(s, &wr, &wh) && wh.t < flight) {
+                        nora_isect wit;
+                        nora_isect_fill(s, &wr, &wh, &wit);
+                        total_dist += wh.t;
+                        exit_p = wit.p;
+                        exit_n = v3_dot(wit.ng, dir) > 0.0f ? wit.ng : v3_neg(wit.ng);
+                        exited = 1;
+                        break;
+                    }
+                    total_dist += flight;
+                    pos = v3_add(pos, v3_scale(dir, flight));
+                    /* isotropic scatter */
+                    {
+                        float ct = 1.0f - 2.0f * smp_next(sm);
+                        float st_ = sqrtf(fmaxf(0.0f, 1.0f - ct * ct));
+                        float ph = 2.0f * NORA_PI * smp_next(sm);
+                        frame3 sfr = frame_from(dir);
+                        dir = frame_to_world(&sfr, v3_make(st_ * cosf(ph), st_ * sinf(ph), ct));
+                    }
+                    if (step_i > 16 && smp_next(sm) < 0.1f) break;   /* roulette */
+                }
+                if (!exited) { done = 1; break; }
+                {
+                    v3 alb = sm_mat->sss_color;
+                    v3 att = v3_make(expf(-sigma_t * (1.0f - nclampf(alb.x, 0.0f, 1.0f)) * total_dist),
+                                     expf(-sigma_t * (1.0f - nclampf(alb.y, 0.0f, 1.0f)) * total_dist),
+                                     expf(-sigma_t * (1.0f - nclampf(alb.z, 0.0f, 1.0f)) * total_dist));
+                    frame3 efr = frame_from(exit_n);
+                    float eu1 = smp_next(sm), eu2 = smp_next(sm);
+                    float er = sqrtf(eu1), ephi = 2.0f * NORA_PI * eu2;
+                    v3 edir = frame_to_world(&efr, v3_make(er * cosf(ephi), er * sinf(ephi),
+                                                           sqrtf(fmaxf(0.0f, 1.0f - eu1))));
+                    beta = sp_mul(beta, sp_from_rgb_unbounded(w, att));
+                    specular = 0;
+                    prev_pdf = 1.0f / NORA_PI;
+                    prev_p = exit_p;
+                    if (sp_is_black(beta) || sp_has_nan(beta)) { done = 1; break; }
+                    ray.o = offset_origin(exit_p, exit_n, edir, tc->eps);
+                    ray.d = edir;
+                    ray.tmin = 0.0f;
+                    ray.tmax = NORA_INFF;
+                }
+                break;   /* one bounce per step */
+            }
+        }
         /* continue the path */
         {
             float a0 = smp_next(sm), a1 = smp_next(sm), a2 = smp_next(sm), a3 = smp_next(sm);

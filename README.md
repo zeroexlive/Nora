@@ -105,6 +105,9 @@ file carries the render settings).
     (reflectance and edge tint), uplifted per wavelength in spectral mode.
   - Dielectric (smooth or rough GGX after Walter et al. 2007), with dispersion in spectral mode.
   - Plastic (diffuse under a GGX coat).
+  - Random-walk subsurface scattering (`sss_weight`, `sss_radius` mean free path, `sss_color`
+    albedo; scene file + Properties panel): the path enters the closed mesh, walks with isotropic
+    scattering and per-channel absorption, and exits at another surface point.
   - Emission on any material (one- or two-sided).
 - GGX with visible normal sampling (Heitz 2018).
 - Thin lens camera (aperture and focus distance).

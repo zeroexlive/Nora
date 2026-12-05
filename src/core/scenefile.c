@@ -93,6 +93,11 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
         jb_puts(&b, ", \"specular\": "); wf(&b, m->specular);
         jb_puts(&b, ", \"clearcoat\": "); wf(&b, m->clearcoat);
         jb_puts(&b, ", \"film_thickness\": "); wf(&b, m->film_thickness);
+        if (m->sss_weight > 0.0f) {
+            jb_puts(&b, ", \"sss_weight\": "); wf(&b, m->sss_weight);
+            jb_puts(&b, ", \"sss_radius\": "); wf(&b, m->sss_radius);
+            jb_puts(&b, ", \"sss_color\": "); wv3(&b, m->sss_color);
+        }
         jb_puts(&b, ",\n      \"emission\": "); wv3(&b, m->emission);
         jb_puts(&b, ", \"emission_strength\": "); wf(&b, m->emission_strength);
         jb_printf(&b, ", \"two_sided\": %s", m->two_sided ? "true" : "false");
@@ -267,6 +272,9 @@ static int parse_material(nora_scene *s, const js_value *mv, const char *dir, no
     m->specular = rf(mv, "specular", m->specular);
     m->clearcoat = rf(mv, "clearcoat", m->clearcoat);
     m->film_thickness = rf(mv, "film_thickness", m->film_thickness);
+    m->sss_weight = rf(mv, "sss_weight", m->sss_weight);
+    m->sss_radius = rf(mv, "sss_radius", m->sss_radius);
+    m->sss_color = rv3(js_get(mv, "sss_color"), m->sss_color);
     m->emission = rv3(js_get(mv, "emission"), m->emission);
     m->emission_strength = rf(mv, "emission_strength", m->emission_strength);
     m->two_sided = js_num(js_get(mv, "two_sided"), 0) != 0.0;
