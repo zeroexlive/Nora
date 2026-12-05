@@ -4,6 +4,7 @@ project(Nora VERSION 0.2.0 DESCRIPTION "Physically based renderer with Metropoli
 option(NORA_BUILD_GUI "Build the interactive GUI (CUI window layer: X11/OpenGL on Linux, Win32, Cocoa)" ON)
 option(NORA_BUILD_TESTS "Build the unit tests" ON)
 option(NORA_WITH_OPENVDB "Use OpenVDB for density volumes when available" ON)
+option(NORA_WITH_ALEMBIC "Use Alembic library when available" ON)
 option(NORA_WITH_OCIO "Use OpenColorIO when available" ON)
 option(NORA_WITH_OPENEXR "Use OpenEXR for multi-layer/deep/Cryptomatte EXR when available" ON)
 option(NORA_WITH_OIDN "Use Intel Open Image Denoise when available" ON)
@@ -82,6 +83,7 @@ add_library(nora_core STATIC
     src/core/mesh_io.c
     src/core/materialx.c
     src/core/usd.c
+    src/core/alembic.c
     src/core/nthread.c
     src/core/fsutil.c
     src/core/scenefile.c
@@ -107,6 +109,21 @@ if(NORA_WITH_OPENEXR)
         target_link_libraries(nora_core PUBLIC nora_exr)
     else()
         message(STATUS "Nora: OpenEXR not found, multi-layer/deep EXR unavailable")
+    endif()
+endif()
+
+if(NORA_WITH_ALEMBIC)
+    enable_language(CXX)
+    find_package(Alembic QUIET)
+    if(Alembic_FOUND)
+        message(STATUS "Nora: Alembic found, enabling .abc import")
+        set(CMAKE_CXX_STANDARD 17)
+        add_library(nora_alembic STATIC src/core/alembic_shim.cpp)
+        target_link_libraries(nora_alembic PUBLIC Alembic::Alembic)
+        target_compile_definitions(nora_core PUBLIC NORA_WITH_ALEMBIC=1)
+        target_link_libraries(nora_core PUBLIC nora_alembic)
+    else()
+        message(STATUS "Nora: Alembic not found, .abc import unavailable")
     endif()
 endif()
 

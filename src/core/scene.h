@@ -387,7 +387,7 @@ nora_scene *nora_scene_cornell(int variant);
  * format can represent; export bakes live object transforms into world space. */
 typedef enum nora_mesh_format {
     NORA_MESH_UNKNOWN = 0, NORA_MESH_OBJ, NORA_MESH_STL, NORA_MESH_PLY,
-    NORA_MESH_OFF, NORA_MESH_GLTF, NORA_MESH_GLB, NORA_MESH_USD
+    NORA_MESH_OFF, NORA_MESH_GLTF, NORA_MESH_GLB, NORA_MESH_USD, NORA_MESH_ABC
 } nora_mesh_format;
 nora_mesh_format nora_mesh_format_for_path(const char *path);
 const char *nora_mesh_format_name(nora_mesh_format format);   /* "obj", "stl", ... */
@@ -397,6 +397,8 @@ nora_scene *nora_scene_load_obj(const char *path, char *err, size_t errcap);
 nora_scene *nora_scene_load_mesh(const char *path, char *err, size_t errcap);
 /* USDA subset import (Mesh/Sphere/Cube prims). */
 nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap);
+int nora_alembic_available(void);
+nora_scene *nora_scene_load_alembic(const char *path, char *err, size_t errcap);
 /* Export of the live meshes with their transforms baked in. */
 int nora_scene_export_obj(nora_scene *s, const char *path, char *err, size_t errcap);
 int nora_scene_export_mesh(nora_scene *s, const char *path, char *err, size_t errcap);
