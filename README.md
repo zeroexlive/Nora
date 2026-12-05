@@ -70,6 +70,9 @@ file carries the render settings).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.
 - First-hit AOVs (`--aov PREFIX`): albedo, shading normal and depth PFMs for denoising.
+- Guided denoiser (`--denoise [STRENGTH]`): edge-avoiding a-trous wavelet filter (Dammertz et al.
+  2010) with joint-bilateral weights from the albedo/normal/depth AOVs. Cornell 32x32 at 4 spp:
+  RMSE vs 512-spp reference 0.139 -> 0.109. Biased, like all denoisers; meant for low-spp previews.
 - Homogeneous participating medium (`--medium SS,SA,G` or scene `medium`): analog free-flight
   sampling, Henyey-Greenstein phase sampling and volume next event estimation with transmittance,
   in PT/MLT. Grey (scalar) coefficients in spectral mode.

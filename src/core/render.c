@@ -3051,6 +3051,65 @@ nora_render *nora_render_load_checkpoint(const nora_scene *scene, uint64_t scene
  * conjugate gradient, where img_smooth is a 3x3 bilateral-ish blur. This is
  * the reconstruction half of gradient-domain rendering; offset-path gradient
  * estimation is not yet implemented, so gradients come from the image. */
+
+int nora_denoise_guided(float *img, const float *albedo, const float *normal,
+                        const float *depth, int w, int h, float strength) {
+    static const float kern[5] = { 1.0f/16, 1.0f/4, 3.0f/8, 1.0f/4, 1.0f/16 };
+    float *tmp;
+    int iter, x, y, dx, dy;
+    if (!img || w <= 0 || h <= 0) return -1;
+    if (!(strength > 0.0f)) strength = 1.0f;
+    tmp = (float *)malloc(sizeof(float) * 3 * (size_t)w * h);
+    if (!tmp) return -1;
+    for (iter = 0; iter < 5; iter++) {
+        int step = 1 << iter;
+        float sig_a = 0.10f * strength, sig_n = 0.10f * strength, sig_d = 0.10f * strength;
+        float sig_c = 0.60f * strength * (float)(1 << iter) * 0.5f;
+        memcpy(tmp, img, sizeof(float) * 3 * (size_t)w * h);
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+            size_t pi = ((size_t)y * w + x) * 3;
+            double acc[3] = {0,0,0}, wsum = 0.0;
+            for (dy = -2; dy <= 2; dy++) for (dx = -2; dx <= 2; dx++) {
+                int qx = x + dx * step, qy = y + dy * step;
+                size_t qi;
+                float kw, ew = 1.0f;
+                qx = qx < 0 ? 0 : qx >= w ? w - 1 : qx;
+                qy = qy < 0 ? 0 : qy >= h ? h - 1 : qy;
+                qi = ((size_t)qy * w + qx) * 3;
+                kw = kern[dx + 2] * kern[dy + 2];
+                if (albedo) {
+                    float d0 = albedo[qi] - albedo[pi], d1 = albedo[qi+1] - albedo[pi+1], d2 = albedo[qi+2] - albedo[pi+2];
+                    ew *= expf(-(d0*d0 + d1*d1 + d2*d2) / (2.0f * sig_a * sig_a));
+                }
+                if (normal) {
+                    float d0 = normal[qi] - normal[pi], d1 = normal[qi+1] - normal[pi+1], d2 = normal[qi+2] - normal[pi+2];
+                    ew *= expf(-(d0*d0 + d1*d1 + d2*d2) / (2.0f * sig_n * sig_n));
+                }
+                if (depth) {
+                    float dd = depth[qi] - depth[pi];
+                    float scale = sig_d * fmaxf(fabsf(depth[pi]), 1.0f);
+                    ew *= expf(-(dd * dd) / (2.0f * scale * scale));
+                }
+                {
+                    float d0 = tmp[qi] - tmp[pi], d1 = tmp[qi+1] - tmp[pi+1], d2 = tmp[qi+2] - tmp[pi+2];
+                    float lum = 0.2126f*d0*d0 + 0.7152f*d1*d1 + 0.0722f*d2*d2;
+                    ew *= expf(-lum / (2.0f * sig_c * sig_c));
+                }
+                kw *= ew;
+                acc[0] += kw * tmp[qi]; acc[1] += kw * tmp[qi+1]; acc[2] += kw * tmp[qi+2];
+                wsum += kw;
+            }
+            if (wsum > 0.0) {
+                img[pi] = (float)(acc[0] / wsum);
+                img[pi+1] = (float)(acc[1] / wsum);
+                img[pi+2] = (float)(acc[2] / wsum);
+            }
+        }
+    }
+    free(tmp);
+    return 0;
+}
+
 int nora_gradient_reconstruct(float *img, int w, int h, float lambda) {
     size_t npix = (size_t)w * h, i;
     float *smooth, *b, *x, *r, *p, *ap;
