@@ -255,6 +255,14 @@ int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float rad
 int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement);
 /* Shared-geometry instance: copies src mesh triangles with a new transform
  * and optional material override (-1 = keep). Returns new mesh index. */
+/* Scatter count instances of src_mesh in a disc (archviz vegetation/props). */
+int nora_scene_scatter(nora_scene *s, int src_mesh, int count, v3 center, float radius,
+                       float scale_min, float scale_max, uint32_t seed);
+/* Decal quad projected on a surface point with texture tex. */
+int nora_scene_add_decal(nora_scene *s, v3 center, v3 normal, float width, float height, int tex);
+/* Proxy: import a mesh file as placed geometry (translate + uniform scale). */
+int nora_scene_add_proxy(nora_scene *s, const char *path, v3 translate, float scale,
+                         char *err, size_t errcap);
 int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
                             v3 euler_deg, int mat_override, const char *name);
 /* Deformation motion blur: per-vertex velocity over the shutter. */
