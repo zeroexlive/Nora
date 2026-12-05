@@ -462,6 +462,36 @@ void test_render(void) {
         CHECK(near_hits > far_hits * 4);
         nora_scene_destroy(ls);
     }
+    /* guided denoiser: RMSE vs high-spp reference improves at low spp */
+    {
+        nora_scene *ds = nora_scene_cornell(0);
+        float *alb = (float *)malloc(sizeof(float) * 3 * W * H);
+        float *nrm = (float *)malloc(sizeof(float) * 3 * W * H);
+        float *dep = (float *)malloc(sizeof(float) * 3 * W * H);
+        double e_noisy = 0.0, e_den = 0.0;
+        int k;
+        CHECK(ds && nora_scene_build(ds) == 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.sobol = 1;
+        st.guiding = 0; st.adaptive = 0; st.restir = 0; st.sms = 0;
+        st.spp = 512;
+        CHECK(nora_render_blocking(ds, &st, d, NULL) == 0);   /* reference */
+        st.spp = 4;
+        CHECK(nora_render_blocking(ds, &st, a, NULL) == 0);
+        memcpy(b, a, sizeof(float) * 3 * W * H);
+        CHECK(nora_render_aovs(ds, &st, alb, nrm, dep) == 0);
+        CHECK(nora_denoise_guided(b, alb, nrm, dep, W, H, 1.0f) == 0);
+        for (k = 0; k < 3 * W * H; k++) {
+            e_noisy += (a[k] - d[k]) * (a[k] - d[k]);
+            e_den += (b[k] - d[k]) * (b[k] - d[k]);
+        }
+        printf("  denoise rmse: noisy %.4f denoised %.4f\n",
+               sqrt(e_noisy / (3 * W * H)), sqrt(e_den / (3 * W * H)));
+        CHECK(e_den < e_noisy);
+        CHECK(!has_nan(b, W * H));
+        free(alb); free(nrm); free(dep);
+        nora_scene_destroy(ds);
+        st.sobol = 0;
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);

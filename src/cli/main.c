@@ -45,6 +45,7 @@ static void usage(void) {
         "  --adaptive            variance-guided adaptive sampling (pt)\n"
         "  --restir              ReSTIR/RIS direct-light resampling preview (pt)\n"
         "  --gradient LAMBDA     gradient-domain screened-Poisson reconstruction\n"
+        "  --denoise [STRENGTH]  guided a-trous denoiser using albedo/normal/depth AOVs\n"
         "  --medium SS,SA,G      medium scattering, absorption, HG g\n"
         "  --medium-hetero SCALE heterogeneous density noise scale (delta tracking)\n"
         "  --aov PREFIX          write PREFIX-albedo.pfm, PREFIX-normal.pfm, PREFIX-depth.pfm\n"
@@ -119,7 +120,7 @@ static int save_ckpt(nora_render *r, uint64_t hash, const char *path, int quiet)
 int main(int argc, char **argv) {
     nora_settings st, cli;
     int have_spp = 0, have_time = 0, have_threads = 0, have_w = 0, have_h = 0, have_mode = 0, have_int = 0, have_depth = 0;
-    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_gradient = 0, no_render = 0, interrupted = 0;
+    int have_plarge = 0, have_sigma = 0, have_boot = 0, have_chains = 0, have_seed = 0, have_guiding = 0, have_sms = 0, have_sky = 0, have_sobol = 0, have_adaptive = 0, have_restir = 0, have_gradient = 0, have_denoise = 0, no_render = 0, interrupted = 0;
     const char *ckpt = NULL, *resume = NULL, *save_scene = NULL, *export_obj = NULL, *export_mesh = NULL, *env_map = NULL, *aov_prefix = NULL;
     double ckpt_interval = 0.0;
     nora_render *r;
@@ -127,7 +128,7 @@ int main(int argc, char **argv) {
     const char *scene_arg = "cornell", *outputs[8], *shader = NULL, *graph = NULL, *material = NULL;
     int nout = 0, i, quiet = 0, dump_osl = 0;
     float exposure = 0.0f, fov = 0.0f, aperture = -1.0f, focus = -1.0f;
-    float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f;
+    float env_intensity = 1.0f, env_rotation = 0.0f, gradient_lambda = 0.0f, denoise_strength = 1.0f;
     int have_env_intensity = 0, have_env_rotation = 0, have_medium = 0, have_hetero = 0;
     float medium_ss = 0, medium_sa = 0, medium_g = 0, medium_hetero = 0, sky_el = 45, sky_az = 0, sky_turb = 2;
     nora_tonemap tm = NORA_TONEMAP_CLAMP;
@@ -191,6 +192,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--adaptive")) have_adaptive = 1;
         else if (!strcmp(a, "--restir")) have_restir = 1;
         else if (!strcmp(a, "--gradient")) { gradient_lambda = (float)atof(NEXT()); have_gradient = 1; }
+        else if (!strcmp(a, "--denoise")) {
+            have_denoise = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') denoise_strength = (float)atof(NEXT());
+        }
         else if (!strcmp(a, "--sky")) { const char *e = NEXT(); have_sky = 1; sscanf(e, "%f,%f,%f", &sky_el, &sky_az, &sky_turb); }
         else if (!strcmp(a, "--dump-osl")) dump_osl = 1;
         else if (!strcmp(a, "--camera-pos")) { const char *e = NEXT(); have_cam_pos = sscanf(e, "%f,%f,%f", &cam_pos.x, &cam_pos.y, &cam_pos.z) == 3; if (!have_cam_pos) { fprintf(stderr, "nora-cli: --camera-pos needs X,Y,Z\n"); return 2; } }
@@ -354,6 +359,15 @@ int main(int argc, char **argv) {
     if (ckpt && save_ckpt(r, hash, ckpt, quiet) != 0) return 1;
     nora_render_resolve(r, img);
     if (have_gradient) nora_gradient_reconstruct(img, st.width, st.height, gradient_lambda);
+    if (have_denoise) {
+        size_t np = (size_t)st.width * st.height;
+        float *alb = (float *)malloc(sizeof(float) * 3 * np);
+        float *nrm = (float *)malloc(sizeof(float) * 3 * np);
+        float *dep = (float *)malloc(sizeof(float) * 3 * np);
+        if (alb && nrm && dep && nora_render_aovs(s, &st, alb, nrm, dep) == 0)
+            nora_denoise_guided(img, alb, nrm, dep, st.width, st.height, denoise_strength);
+        free(alb); free(nrm); free(dep);
+    }
     nora_render_get_stats(r, &stats);
     nora_render_destroy(r);
     if (!quiet) {

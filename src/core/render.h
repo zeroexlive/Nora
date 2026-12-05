@@ -102,6 +102,13 @@ int nora_render_aovs(const nora_scene *scene, const nora_settings *st,
 /* Convenience: render synchronously into rgb (w*h*3). */
 int nora_render_blocking(const nora_scene *scene, const nora_settings *st, float *rgb, nora_render_stats *stats);
 
+/* Guided edge-avoiding a-trous denoiser in place (Dammertz et al. 2010):
+ * 5 iterations of 5x5 B3-spline wavelet filtering with joint-bilateral
+ * weights from albedo/normal/depth AOVs (any may be NULL). strength scales
+ * the guide sigmas (1 = default). Biased like all denoisers; use at low spp. */
+int nora_denoise_guided(float *img, const float *albedo, const float *normal,
+                        const float *depth, int w, int h, float strength);
+
 /* Screened-Poisson gradient-domain reconstruction in place (rgb w*h*3). */
 int nora_gradient_reconstruct(float *img, int w, int h, float lambda);
 
