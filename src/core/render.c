@@ -3874,3 +3874,10 @@ void nora_lightmix_remix(const float *passes, int ngroups, const float *weights_
         for (i = 0; i < n; i++) out[i] += src[i] * weights_rgb[3 * gi + (i % 3)];
     }
 }
+
+void nora_temporal_blend(float *accum, const float *frame, int w, int h, float alpha) {
+    size_t i, n = (size_t)3 * w * h;
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    for (i = 0; i < n; i++) accum[i] = accum[i] * (1.0f - alpha) + frame[i] * alpha;
+}

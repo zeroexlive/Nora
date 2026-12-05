@@ -87,6 +87,8 @@ int nora_render_lightmix(nora_scene *scene, const nora_settings *st,
                          const int *groups, int ngroups, float *passes);
 void nora_lightmix_remix(const float *passes, int ngroups, const float *weights_rgb,
                          int w, int h, float *out);
+/* Temporal accumulation for animation: accum = mix(accum, frame, alpha). */
+void nora_temporal_blend(float *accum, const float *frame, int w, int h, float alpha);
 int nora_render_bake(const nora_scene *scene, const nora_settings *st, float *rgb);
 int nora_render_tiles(const nora_scene *scene, const nora_settings *st, int nx, int ny, float *rgb);
 int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1);
