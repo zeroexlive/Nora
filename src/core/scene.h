@@ -146,6 +146,9 @@ typedef struct nora_mesh {
     int source, source_mesh;                /* origin: index into scene sources and mesh in it, -1 = none */
     int hidden;                             /* deleted (kept so the deletion can be undone) */
     int instance_src;                       /* source mesh for instances, -1 = none */
+    v3 instance_translate, instance_scale;  /* add_instance transform (Embree sharing) */
+    quat instance_rot;
+    v3 instance_pivot;                      /* source pivot snapshot at add_instance */
 } nora_mesh;
 
 typedef enum nora_source_kind { NORA_SRC_OBJ = 0, NORA_SRC_CORNELL, NORA_SRC_CORNELL_GLASS, NORA_SRC_MESH } nora_source_kind;
@@ -234,7 +237,14 @@ typedef struct nora_scene {
     int has_motion;            /* any mesh velocity nonzero (swept BVH) */
     int has_visibility;        /* any mesh visibility mask set */
     void *embree_scene;        /* RTCScene when built with Embree, else NULL */
-    int *embree_prim_tri;      /* Embree primID -> triangle index */
+    int *embree_prim_tri;      /* legacy regular-geometry primID -> triangle index */
+    void *embree_geom_maps;    /* per-geometry primID -> triangle index maps */
+    int embree_ngeoms;
+    void **embree_child_scenes; /* retained instanced RTCScenes */
+    int embree_nchild_scenes;
+    int embree_shared_instances; /* instance meshes using RTC_GEOMETRY_TYPE_INSTANCE */
+    int embree_shared_sources;   /* distinct source geometries shared by instances */
+    int embree_shared_tris;      /* instance triangles represented by shared geometry */
     int use_embree;            /* runtime backend select (default 1 when available) */
 } nora_scene;
 
@@ -254,8 +264,11 @@ int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float rad
  * along smooth normals (height from the material colour texture, else a
  * procedural pattern). Replaces the mesh triangles in place. 0 on success. */
 int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement);
-/* Shared-geometry instance: copies src mesh triangles with a new transform
- * and optional material override (-1 = keep). Returns new mesh index. */
+/* Instance of src mesh with a new transform and optional material override
+ * (-1 = keep). Expanded triangles are retained for the built-in BVH, shading
+ * and editing; static Embree builds represent validated instances with
+ * RTC_GEOMETRY_TYPE_INSTANCE over one shared source geometry. Returns the
+ * new mesh index. */
 /* Scatter count instances of src_mesh in a disc (archviz vegetation/props). */
 int nora_scene_scatter(nora_scene *s, int src_mesh, int count, v3 center, float radius,
                        float scale_min, float scale_max, uint32_t seed);
@@ -266,6 +279,10 @@ int nora_scene_add_proxy(nora_scene *s, const char *path, v3 translate, float sc
                          char *err, size_t errcap);
 /* Instance statistics: meshes created by add_instance/scatter and their tris. */
 void nora_scene_instance_stats(const nora_scene *s, int *instances, int *instance_tris);
+/* Embree shared-geometry statistics from the last build. Any output may be
+ * NULL. shared_tris counts instance triangles only, not the source mesh. */
+void nora_scene_embree_instance_stats(const nora_scene *s, int *shared_instances,
+                                      int *shared_sources, int *shared_tris);
 int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
                             v3 euler_deg, int mat_override, const char *name);
 /* Deformation motion blur: per-vertex velocity over the shutter. */

@@ -129,6 +129,8 @@ int nora_scene_add_mesh(nora_scene *s, const char *name, int first_tri, int tri_
     s->meshes[s->nmeshes].source = -1;
     s->meshes[s->nmeshes].source_mesh = -1;
     s->meshes[s->nmeshes].instance_src = -1;
+    s->meshes[s->nmeshes].instance_scale = v3_make(1, 1, 1);
+    s->meshes[s->nmeshes].instance_rot = quat_identity();
     return s->nmeshes++;
 }
 int nora_scene_find_material(const nora_scene *s, const char *name) {
@@ -1694,82 +1696,347 @@ int nora_embree_available(void) {
 void nora_scene_set_embree(nora_scene *s, int on) { if (s) s->use_embree = on ? 1 : 0; }
 
 #ifdef NORA_WITH_EMBREE
+typedef struct embree_geom_map {
+    unsigned geom_id;
+    int *prim_tri;
+    int nprim;
+} embree_geom_map;
+
 static RTCDevice embree_device(void) {
     static RTCDevice dev = NULL;
     if (!dev) dev = rtcNewDevice(NULL);
     return dev;
 }
 static void free_embree(nora_scene *s) {
+    int i;
+    embree_geom_map *maps = (embree_geom_map *)s->embree_geom_maps;
     if (s->embree_scene) rtcReleaseScene((RTCScene)s->embree_scene);
     s->embree_scene = NULL;
-    free(s->embree_prim_tri); s->embree_prim_tri = NULL;
+    for (i = 0; i < s->embree_nchild_scenes; i++)
+        if (s->embree_child_scenes[i]) rtcReleaseScene((RTCScene)s->embree_child_scenes[i]);
+    free(s->embree_child_scenes); s->embree_child_scenes = NULL; s->embree_nchild_scenes = 0;
+    for (i = 0; i < s->embree_ngeoms; i++) free(maps[i].prim_tri);
+    free(maps); s->embree_geom_maps = NULL; s->embree_ngeoms = 0;
+    s->embree_prim_tri = NULL; /* alias owned by the regular geometry map */
+    s->embree_shared_instances = 0;
+    s->embree_shared_sources = 0;
+    s->embree_shared_tris = 0;
 }
-/* One triangle geometry over the live triangles; two time steps when the
- * scene has motion (vertex velocity from the owning mesh), so Embree
- * interpolates exactly like the swept BVH displaced-triangle test. */
+static int embree_map_add(nora_scene *s, unsigned geom_id, int *prim_tri, int nprim) {
+    embree_geom_map *maps = (embree_geom_map *)realloc(
+        s->embree_geom_maps, sizeof(embree_geom_map) * (size_t)(s->embree_ngeoms + 1));
+    if (!maps) return -1;
+    s->embree_geom_maps = maps;
+    maps[s->embree_ngeoms].geom_id = geom_id;
+    maps[s->embree_ngeoms].prim_tri = prim_tri;
+    maps[s->embree_ngeoms].nprim = nprim;
+    s->embree_ngeoms++;
+    return 0;
+}
+static int embree_hit_tri(const nora_scene *s, unsigned geom_id, unsigned prim_id) {
+    const embree_geom_map *maps = (const embree_geom_map *)s->embree_geom_maps;
+    int i;
+    for (i = 0; i < s->embree_ngeoms; i++)
+        if (maps[i].geom_id == geom_id && prim_id < (unsigned)maps[i].nprim)
+            return maps[i].prim_tri[prim_id];
+    return -1;
+}
+static int finite_v3(v3 v) {
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}
+static v3 instance_xform_point(const nora_mesh *m, v3 p) {
+    v3 q = v3_sub(p, m->instance_pivot);
+    q = v3_make(q.x * m->instance_scale.x, q.y * m->instance_scale.y,
+                q.z * m->instance_scale.z);
+    q = quat_rotate(m->instance_rot, q);
+    return v3_add(q, v3_add(m->instance_pivot, m->instance_translate));
+}
+/* A static instance can share its source geometry in Embree only while the
+ * stored add_instance transform still maps every current source vertex to
+ * the corresponding expanded instance vertex. Editing either mesh after
+ * creation therefore falls back to expanded Embree geometry, preserving the
+ * exact built-in BVH result. Nested instances use the same fallback. */
+static int instance_can_share(const nora_scene *s, int mesh) {
+    const nora_mesh *m, *src;
+    int i, k;
+    if (s->has_motion || mesh < 0 || mesh >= s->nmeshes) return 0;
+    m = &s->meshes[mesh];
+    if (m->hidden || m->instance_src < 0 || m->instance_src >= s->nmeshes ||
+        m->instance_src == mesh)
+        return 0;
+    src = &s->meshes[m->instance_src];
+    if (src->instance_src >= 0 || m->tri_count <= 0 ||
+        m->tri_count != src->tri_count)
+        return 0;
+    if (src->first_tri < 0 || m->first_tri < 0 ||
+        src->first_tri + src->tri_count > s->ntris ||
+        m->first_tri + m->tri_count > s->ntris)
+        return 0;
+    if (!finite_v3(m->instance_translate) || !finite_v3(m->instance_scale) ||
+        !finite_v3(m->instance_pivot) ||
+        fabsf(m->instance_scale.x) < 1e-12f ||
+        fabsf(m->instance_scale.y) < 1e-12f ||
+        fabsf(m->instance_scale.z) < 1e-12f)
+        return 0;
+    for (i = 0; i < m->tri_count; i++) {
+        const nora_tri *st = &s->tris[src->first_tri + i];
+        const nora_tri *it = &s->tris[m->first_tri + i];
+        if (st->mesh != m->instance_src || it->mesh != mesh) return 0;
+        for (k = 0; k < 3; k++) {
+            v3 expected, actual;
+            float tol;
+            if (st->v[k] < 0 || st->v[k] >= s->npos ||
+                it->v[k] < 0 || it->v[k] >= s->npos)
+                return 0;
+            expected = instance_xform_point(m, s->pos[st->v[k]]);
+            actual = s->pos[it->v[k]];
+            if (!finite_v3(expected) || !finite_v3(actual)) return 0;
+            tol = 1e-4f + 1e-5f * v3_len(actual);
+            if (v3_len(v3_sub(expected, actual)) > tol) return 0;
+        }
+    }
+    return 1;
+}
+static void instance_matrix(const nora_mesh *m, float xfm[16]) {
+    v3 c0 = quat_rotate(m->instance_rot, v3_make(m->instance_scale.x, 0, 0));
+    v3 c1 = quat_rotate(m->instance_rot, v3_make(0, m->instance_scale.y, 0));
+    v3 c2 = quat_rotate(m->instance_rot, v3_make(0, 0, m->instance_scale.z));
+    v3 ap = v3_add(v3_add(v3_scale(c0, m->instance_pivot.x),
+                          v3_scale(c1, m->instance_pivot.y)),
+                   v3_scale(c2, m->instance_pivot.z));
+    v3 b = v3_sub(v3_add(m->instance_pivot, m->instance_translate), ap);
+    xfm[0] = c0.x; xfm[1] = c0.y; xfm[2] = c0.z; xfm[3] = 0.0f;
+    xfm[4] = c1.x; xfm[5] = c1.y; xfm[6] = c1.z; xfm[7] = 0.0f;
+    xfm[8] = c2.x; xfm[9] = c2.y; xfm[10] = c2.z; xfm[11] = 0.0f;
+    xfm[12] = b.x; xfm[13] = b.y; xfm[14] = b.z; xfm[15] = 1.0f;
+}
+static int attach_instance_geometry(nora_scene *s, RTCDevice dev, RTCScene scene,
+                                    RTCScene child, const float xfm[16],
+                                    int first_tri, int tri_count) {
+    RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_INSTANCE);
+    int *prim_tri, i;
+    unsigned geom_id;
+    if (!geom) return -1;
+    prim_tri = (int *)malloc(sizeof(int) * (size_t)tri_count);
+    if (!prim_tri) { rtcReleaseGeometry(geom); return -1; }
+    for (i = 0; i < tri_count; i++) prim_tri[i] = first_tri + i;
+    rtcSetGeometryInstancedScene(geom, child);
+    rtcSetGeometryTransform(geom, 0, RTC_FORMAT_FLOAT4X4_COLUMN_MAJOR, xfm);
+    rtcCommitGeometry(geom);
+    geom_id = rtcAttachGeometry(scene, geom);
+    rtcReleaseGeometry(geom);
+    if (geom_id == RTC_INVALID_GEOMETRY_ID ||
+        embree_map_add(s, geom_id, prim_tri, tri_count) != 0) {
+        free(prim_tri);
+        return -1;
+    }
+    return 0;
+}
+/* Regular live triangles use one triangle geometry (two time steps when the
+ * scene has motion). Validated static instances instead attach
+ * RTC_GEOMETRY_TYPE_INSTANCE geometries over one shared source RTCScene;
+ * the live source mesh itself is an identity instance of that same scene.
+ * Any allocation/Embree failure abandons the Embree scene entirely so ray
+ * queries fall back to the built-in BVH rather than a partial scene. */
 static void build_embree(nora_scene *s) {
     RTCDevice dev;
-    RTCScene scene;
-    RTCGeometry geom;
-    float *verts;
-    unsigned *idx;
-    int i, nlive = 0, steps;
+    RTCScene scene = NULL, child = NULL;
+    RTCGeometry geom = NULL;
+    char *shared_instance = NULL, *shared_source = NULL;
+    int *vertex_map = NULL, *used = NULL;
+    int i, nlive = 0, nregular = 0, nshared_sources = 0, steps;
     free_embree(s);
     for (i = 0; i < s->ntris; i++) if (tri_live(s, i)) nlive++;
     if (nlive == 0 || s->npos == 0) return;
     dev = embree_device();
     if (!dev) return;
-    scene = rtcNewScene(dev);
-    geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
-    steps = s->has_motion ? 2 : 1;
-    rtcSetGeometryTimeStepCount(geom, (unsigned)steps);
-    verts = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
-                                             3 * sizeof(float), (size_t)s->npos);
-    if (!verts) { rtcReleaseGeometry(geom); rtcReleaseScene(scene); return; }
-    for (i = 0; i < s->npos; i++) {
-        verts[3 * i] = s->pos[i].x; verts[3 * i + 1] = s->pos[i].y; verts[3 * i + 2] = s->pos[i].z;
-    }
-    if (steps == 2) {
-        float *v1 = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 1, RTC_FORMAT_FLOAT3,
-                                                     3 * sizeof(float), (size_t)s->npos);
-        v3 *vel = (v3 *)calloc((size_t)s->npos, sizeof(v3));
-        if (!v1 || !vel) { free(vel); rtcReleaseGeometry(geom); rtcReleaseScene(scene); return; }
-        for (i = 0; i < s->ntris; i++) {
-            const nora_tri *t = &s->tris[i];
-            v3 vv;
-            int k;
-            if (!tri_live(s, i) || t->mesh < 0 || t->mesh >= s->nmeshes) continue;
-            vv = s->meshes[t->mesh].velocity;
-            for (k = 0; k < 3; k++) vel[t->v[k]] = vv;
+    if (s->nmeshes > 0) {
+        shared_instance = (char *)calloc((size_t)s->nmeshes, 1);
+        shared_source = (char *)calloc((size_t)s->nmeshes, 1);
+        if (!shared_instance || !shared_source) goto fail;
+        for (i = 0; i < s->nmeshes; i++) {
+            if (instance_can_share(s, i)) {
+                shared_instance[i] = 1;
+                if (!shared_source[s->meshes[i].instance_src]) {
+                    shared_source[s->meshes[i].instance_src] = 1;
+                    nshared_sources++;
+                }
+            }
         }
-        if (s->vel) for (i = 0; i < s->npos; i++) vel[i] = v3_add(vel[i], s->vel[i]);
-        for (i = 0; i < s->npos; i++) {
-            v1[3 * i] = s->pos[i].x + vel[i].x;
-            v1[3 * i + 1] = s->pos[i].y + vel[i].y;
-            v1[3 * i + 2] = s->pos[i].z + vel[i].z;
-        }
-        free(vel);
     }
-    idx = (unsigned *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
-                                              3 * sizeof(unsigned), (size_t)nlive);
-    s->embree_prim_tri = (int *)malloc(sizeof(int) * (size_t)nlive);
-    if (!idx || !s->embree_prim_tri) {
-        free(s->embree_prim_tri); s->embree_prim_tri = NULL;
-        rtcReleaseGeometry(geom); rtcReleaseScene(scene); return;
-    }
-    nlive = 0;
     for (i = 0; i < s->ntris; i++) {
+        int mesh;
         if (!tri_live(s, i)) continue;
-        idx[3 * nlive] = (unsigned)s->tris[i].v[0];
-        idx[3 * nlive + 1] = (unsigned)s->tris[i].v[1];
-        idx[3 * nlive + 2] = (unsigned)s->tris[i].v[2];
-        s->embree_prim_tri[nlive++] = i;
+        mesh = s->tris[i].mesh;
+        if (mesh >= 0 && mesh < s->nmeshes &&
+            (shared_instance[mesh] || shared_source[mesh]))
+            continue;
+        nregular++;
     }
-    rtcCommitGeometry(geom);
-    rtcAttachGeometry(scene, geom);
-    rtcReleaseGeometry(geom);
-    rtcCommitScene(scene);
+    scene = rtcNewScene(dev);
+    if (!scene) goto fail;
     s->embree_scene = scene;
+    if (nregular > 0) {
+        float *verts;
+        unsigned *idx;
+        int *prim_tri, n = 0;
+        unsigned geom_id;
+        geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+        if (!geom) goto fail;
+        steps = s->has_motion ? 2 : 1;
+        rtcSetGeometryTimeStepCount(geom, (unsigned)steps);
+        verts = (float *)rtcSetNewGeometryBuffer(
+            geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
+            3 * sizeof(float), (size_t)s->npos);
+        if (!verts) goto fail;
+        for (i = 0; i < s->npos; i++) {
+            verts[3 * i] = s->pos[i].x;
+            verts[3 * i + 1] = s->pos[i].y;
+            verts[3 * i + 2] = s->pos[i].z;
+        }
+        if (steps == 2) {
+            float *v1 = (float *)rtcSetNewGeometryBuffer(
+                geom, RTC_BUFFER_TYPE_VERTEX, 1, RTC_FORMAT_FLOAT3,
+                3 * sizeof(float), (size_t)s->npos);
+            v3 *vel = (v3 *)calloc((size_t)s->npos, sizeof(v3));
+            if (!v1 || !vel) { free(vel); goto fail; }
+            for (i = 0; i < s->ntris; i++) {
+                const nora_tri *t = &s->tris[i];
+                v3 vv;
+                int k;
+                if (!tri_live(s, i) || t->mesh < 0 || t->mesh >= s->nmeshes) continue;
+                vv = s->meshes[t->mesh].velocity;
+                for (k = 0; k < 3; k++) vel[t->v[k]] = vv;
+            }
+            if (s->vel) for (i = 0; i < s->npos; i++) vel[i] = v3_add(vel[i], s->vel[i]);
+            for (i = 0; i < s->npos; i++) {
+                v1[3 * i] = s->pos[i].x + vel[i].x;
+                v1[3 * i + 1] = s->pos[i].y + vel[i].y;
+                v1[3 * i + 2] = s->pos[i].z + vel[i].z;
+            }
+            free(vel);
+        }
+        idx = (unsigned *)rtcSetNewGeometryBuffer(
+            geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
+            3 * sizeof(unsigned), (size_t)nregular);
+        prim_tri = (int *)malloc(sizeof(int) * (size_t)nregular);
+        if (!idx || !prim_tri) { free(prim_tri); goto fail; }
+        for (i = 0; i < s->ntris; i++) {
+            int mesh;
+            if (!tri_live(s, i)) continue;
+            mesh = s->tris[i].mesh;
+            if (mesh >= 0 && mesh < s->nmeshes &&
+                (shared_instance[mesh] || shared_source[mesh]))
+                continue;
+            idx[3 * n] = (unsigned)s->tris[i].v[0];
+            idx[3 * n + 1] = (unsigned)s->tris[i].v[1];
+            idx[3 * n + 2] = (unsigned)s->tris[i].v[2];
+            prim_tri[n++] = i;
+        }
+        rtcCommitGeometry(geom);
+        geom_id = rtcAttachGeometry(scene, geom);
+        rtcReleaseGeometry(geom); geom = NULL;
+        if (geom_id == RTC_INVALID_GEOMETRY_ID ||
+            embree_map_add(s, geom_id, prim_tri, nregular) != 0) {
+            free(prim_tri);
+            goto fail;
+        }
+        s->embree_prim_tri = prim_tri;
+    }
+    if (nshared_sources > 0) {
+        s->embree_child_scenes = (void **)calloc((size_t)nshared_sources, sizeof(void *));
+        vertex_map = (int *)malloc(sizeof(int) * (size_t)s->npos);
+        if (!s->embree_child_scenes || !vertex_map) goto fail;
+        for (i = 0; i < s->npos; i++) vertex_map[i] = -1;
+        for (i = 0; i < s->nmeshes; i++) {
+            const nora_mesh *src;
+            float *verts;
+            unsigned *idx;
+            int j, k, nused = 0;
+            if (!shared_source[i]) continue;
+            src = &s->meshes[i];
+            used = (int *)malloc(sizeof(int) * (size_t)(src->tri_count * 3));
+            if (!used) goto fail;
+            for (j = 0; j < src->tri_count; j++) {
+                const nora_tri *t = &s->tris[src->first_tri + j];
+                for (k = 0; k < 3; k++) {
+                    if (vertex_map[t->v[k]] < 0) {
+                        vertex_map[t->v[k]] = nused;
+                        used[nused++] = t->v[k];
+                    }
+                }
+            }
+            child = rtcNewScene(dev);
+            geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+            if (!child || !geom) goto fail;
+            verts = (float *)rtcSetNewGeometryBuffer(
+                geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
+                3 * sizeof(float), (size_t)nused);
+            idx = (unsigned *)rtcSetNewGeometryBuffer(
+                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
+                3 * sizeof(unsigned), (size_t)src->tri_count);
+            if (!verts || !idx) goto fail;
+            for (j = 0; j < nused; j++) {
+                verts[3 * j] = s->pos[used[j]].x;
+                verts[3 * j + 1] = s->pos[used[j]].y;
+                verts[3 * j + 2] = s->pos[used[j]].z;
+            }
+            for (j = 0; j < src->tri_count; j++) {
+                const nora_tri *t = &s->tris[src->first_tri + j];
+                idx[3 * j] = (unsigned)vertex_map[t->v[0]];
+                idx[3 * j + 1] = (unsigned)vertex_map[t->v[1]];
+                idx[3 * j + 2] = (unsigned)vertex_map[t->v[2]];
+            }
+            rtcCommitGeometry(geom);
+            if (rtcAttachGeometry(child, geom) == RTC_INVALID_GEOMETRY_ID) goto fail;
+            rtcReleaseGeometry(geom); geom = NULL;
+            rtcCommitScene(child);
+            s->embree_child_scenes[s->embree_nchild_scenes++] = child;
+            s->embree_shared_sources++;
+            if (!src->hidden) {
+                static const float identity[16] = {
+                    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+                };
+                if (attach_instance_geometry(s, dev, scene, child, identity,
+                                             src->first_tri, src->tri_count) != 0)
+                    goto fail;
+            }
+            for (j = 0; j < s->nmeshes; j++) {
+                float xfm[16];
+                if (!shared_instance[j] || s->meshes[j].instance_src != i) continue;
+                instance_matrix(&s->meshes[j], xfm);
+                if (attach_instance_geometry(s, dev, scene, child, xfm,
+                                             s->meshes[j].first_tri,
+                                             s->meshes[j].tri_count) != 0)
+                    goto fail;
+                s->embree_shared_instances++;
+                s->embree_shared_tris += s->meshes[j].tri_count;
+            }
+            child = NULL; /* retained in embree_child_scenes */
+            for (j = 0; j < nused; j++) vertex_map[used[j]] = -1;
+            free(used); used = NULL;
+        }
+    }
+    rtcCommitScene(scene);
+    free(shared_instance);
+    free(shared_source);
+    free(vertex_map);
+    free(used);
+    return;
+fail:
+    if (geom) rtcReleaseGeometry(geom);
+    if (child && s->embree_nchild_scenes == 0) rtcReleaseScene(child);
+    else if (child) {
+        int stored = 0;
+        for (i = 0; i < s->embree_nchild_scenes; i++)
+            if (s->embree_child_scenes[i] == (void *)child) stored = 1;
+        if (!stored) rtcReleaseScene(child);
+    }
+    free(shared_instance);
+    free(shared_source);
+    free(vertex_map);
+    free(used);
+    free_embree(s);
 }
 static float ray_time_clamped(const ray3 *r) {
     float t = r->time;
@@ -1778,10 +2045,13 @@ static float ray_time_clamped(const ray3 *r) {
     return t;
 }
 #else
-static void free_embree(nora_scene *s) { (void)s; }
-static void build_embree(nora_scene *s) { (void)s; }
+static void free_embree(nora_scene *s) {
+    s->embree_shared_instances = 0;
+    s->embree_shared_sources = 0;
+    s->embree_shared_tris = 0;
+}
+static void build_embree(nora_scene *s) { free_embree(s); }
 #endif
-
 int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
 #ifdef NORA_WITH_EMBREE
     if (s->use_embree && s->embree_scene && (r->vis == 0 || !s->has_visibility)) {
@@ -1796,11 +2066,18 @@ int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
         rh.ray.id = 0; rh.ray.flags = 0;
         rh.hit.geomID = RTC_INVALID_GEOMETRY_ID;
         rh.hit.primID = RTC_INVALID_GEOMETRY_ID;
+        rh.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
         rtcIntersect1((RTCScene)s->embree_scene, &rh, &args);
         if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID) return 0;
         hit->t = rh.ray.tfar;
         hit->b1 = rh.hit.u; hit->b2 = rh.hit.v;
-        hit->tri = s->embree_prim_tri[rh.hit.primID];
+        /* For instanced geometry geomID names the child geometry; instID[0]
+         * names the top-level instance geometry whose map gives the
+         * corresponding expanded instance triangle. */
+        hit->tri = embree_hit_tri(s, rh.hit.instID[0] != RTC_INVALID_GEOMETRY_ID
+                                         ? rh.hit.instID[0] : rh.hit.geomID,
+                                  rh.hit.primID);
+        if (hit->tri < 0) return traverse_g(s, r, hit, 0, 0);
         return 1;
     }
 #endif
@@ -2248,6 +2525,10 @@ int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
     free(vmap); free(nmap);
     s->meshes[mesh].tri_count = s->ntris - first_tri;
     s->meshes[mesh].instance_src = src_mesh;
+    s->meshes[mesh].instance_translate = translate;
+    s->meshes[mesh].instance_scale = scale;
+    s->meshes[mesh].instance_rot = q;
+    s->meshes[mesh].instance_pivot = s->meshes[src_mesh].pivot;
     s->built = 0;
     return mesh;
 }
@@ -2257,6 +2538,12 @@ void nora_scene_instance_stats(const nora_scene *s, int *instances, int *instanc
         if (s->meshes[i].instance_src >= 0) { n++; tris += s->meshes[i].tri_count; }
     if (instances) *instances = n;
     if (instance_tris) *instance_tris = tris;
+}
+void nora_scene_embree_instance_stats(const nora_scene *s, int *shared_instances,
+                                      int *shared_sources, int *shared_tris) {
+    if (shared_instances) *shared_instances = s ? s->embree_shared_instances : 0;
+    if (shared_sources) *shared_sources = s ? s->embree_shared_sources : 0;
+    if (shared_tris) *shared_tris = s ? s->embree_shared_tris : 0;
 }
 
 int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,

@@ -84,17 +84,27 @@ file carries the render settings).
 - Bake camera (`--bake`): lighting baked into UV space.
 - Tile rendering (`--tiles NX,NY`, `--tile X,Y,W,H` for distributed workers),
   display filters (`--display-filter vignette|grain|sharpen[:amount]`), `--profile`.
-- Shared-geometry instancing API (transform + material override), per-vertex
-  deformation motion blur, Catmull-Clark quad subdivision with vector displacement.
-- Multi-layer EXR with Cryptomatte channels + manifest (`--aov-exr`) and deep scanline
-  EXR (`--deep-exr`, one sample/pixel) via optional OpenEXR; LPE subset passes
-  (`--lpe-pass 'C<RD>L=out.pfm'`); OCIO subset gamma/matrix (`--ocio`).
+- Instancing API (transform + material override): static Embree builds use
+  shared `RTC_GEOMETRY_TYPE_INSTANCE` source geometry; expanded triangles are
+  retained for the built-in BVH and as fallback for motion, nested instances,
+  or instances whose source/instance geometry was edited after creation.
+  Per-vertex deformation motion blur and Catmull-Clark quad subdivision with
+  vector displacement are also supported.
+- Multi-layer EXR with Cryptomatte channels + manifest (`--aov-exr`), deep
+  scanline EXR (`--deep-exr`), and a multi-sample deep EXR writer API via
+  optional OpenEXR; LPE passes (`--lpe-pass 'C<RD>L=out.pfm'`); OCIO via the
+  OpenColorIO library when available (`--ocio`), with a gamma/matrix subset
+  fallback.
 - OpenVDB density volumes (`--volume FILE.vdb`, optional `NORA_WITH_OPENVDB`):
   density grid drives delta-tracking heterogeneous media.
 - USD import subset: USDA Mesh/Sphere/Cube prims (points, indices, normals, UVs,
-  translate, preview-surface colour). Binary USDC/Alembic/Hydra remain open. glTF embedded (bufferView/data-URI) images and sparse accessors supported.
-- MaterialX import subset (`--materialx FILE.mtlx`): standard_surface/open_pbr_surface
-  constant inputs + image file references mapped to Disney/OpenPBR materials.
+  translate, preview-surface colour). Alembic `.abc` poly-mesh import is
+  available when built against the Alembic library. Binary USDC and a full
+  Hydra delegate remain open. glTF embedded (bufferView/data-URI) images and
+  sparse accessors supported.
+- MaterialX import (`--materialx FILE.mtlx`): standard_surface/open_pbr_surface
+  mapped to Disney/OpenPBR materials, with base-colour node-graph evaluation
+  for constant/image/mix/multiply/add/subtract/invert/clamp/gamma nodes.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.
 - First-hit AOVs (`--aov PREFIX`): albedo, normal, depth, position, uv and Cryptomatte-lite
   hashed object/material ID PFMs plus a `PREFIX-crypto.txt` manifest mapping ID colours to names.

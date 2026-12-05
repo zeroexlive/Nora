@@ -28,10 +28,11 @@ automatically when installed.
 - Volumes: homogeneous/heterogeneous media, OpenVDB density, equiangular
   sampling toward analytic lights, overlapping media.
 - Hair curves + BSDF, random-walk SSS, nested dielectrics, visibility masks.
-- Output: multi-layer/deep EXR, Cryptomatte, LPE passes, OCIO subset,
+- Output: multi-layer/deep EXR (including a multi-sample deep writer API),
+  Cryptomatte, LPE passes, OCIO via OpenColorIO when available,
   AOVs (albedo/normal/depth/position/UV/IDs).
-- USD (USDA) and MaterialX import subsets; glTF with embedded images and
-  sparse accessors.
+- USD (USDA), Alembic (when built against Alembic), and MaterialX import;
+  glTF with embedded images and sparse accessors.
 
 ## Animation
 
@@ -51,10 +52,13 @@ automatically when installed.
 ## Known limits (honest list)
 
 - No GPU backend yet.
-- Binary USDC, Alembic, and Hydra delegate need the USD/Alembic libraries,
-  which are not bundled; USDA import is supported.
-- MaterialX is an import subset (standard_surface/open_pbr_surface), not
-  full node-graph evaluation.
-- OCIO is a gamma/matrix subset; deep EXR is one sample per pixel;
-  LPE covers RD/RS/TD/TS event classification.
-- Instancing expands geometry at build time.
+- Binary USDC and a full Hydra delegate remain open; USDA import is
+  supported, and Alembic import requires building against Alembic.
+- MaterialX covers standard_surface/open_pbr_surface plus the documented
+  base-colour node graph, not the full MaterialX specification.
+- OCIO uses OpenColorIO when available and otherwise falls back to a
+  gamma/matrix subset; LPE covers RD/RS/TD/TS event classification.
+- Static Embree traversal shares instance source geometry. Expanded
+  instance triangles are retained for the built-in BVH/shading/editing and
+  used by Embree as fallback for motion, nested instances, or edited
+  instance relationships.
