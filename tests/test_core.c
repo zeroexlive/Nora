@@ -382,6 +382,34 @@ void test_render(void) {
         CHECK(nora_render_resolve(r, a) == 0);
         nora_render_destroy(r);
     }
+    /* dirty-region re-render: only the rect is cleared and re-rendered */
+    {
+        nora_render *r;
+        int k, outside_diff = 0;
+        st.integrator = NORA_INT_PT; st.spp = 16; st.mode = NORA_MODE_RGB;
+        st.guiding = 0; st.adaptive = 0; st.sobol = 0; st.restir = 0; st.sms = 0;
+        r = nora_render_create(s, &st);
+        CHECK(r != NULL);
+        CHECK(nora_render_start(r) == 0);
+        nora_render_wait(r);
+        CHECK(nora_render_resolve(r, a) == 0);
+        /* change a material colour, invalidate the left half only */
+        s->mats[0].color = v3_make(0.05f, 0.05f, 0.9f);
+        CHECK(nora_render_invalidate_region(r, 0, 0, W / 2, H) == 0);
+        CHECK(nora_render_resolve(r, b) == 0);
+        CHECK(b[0] == 0.0f && b[1] == 0.0f && b[2] == 0.0f);   /* rect cleared */
+        CHECK(nora_render_resume(r) == 0);
+        nora_render_wait(r);
+        CHECK(nora_render_resolve(r, b) == 0);
+        for (k = 0; k < W * H; k++) {
+            int x = k % W;
+            if (x >= W / 2 && memcmp(&a[k * 3], &b[k * 3], 3 * sizeof(float))) outside_diff++;
+        }
+        CHECK(outside_diff == 0);            /* untouched half is bit-identical */
+        CHECK(mean_lum(b, W * H) > 0.01);    /* rect re-rendered, not black */
+        CHECK(!has_nan(b, W * H));
+        nora_render_destroy(r);
+    }
     nora_scene_destroy(s);
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);

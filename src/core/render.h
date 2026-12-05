@@ -64,6 +64,14 @@ int nora_render_is_paused(nora_render *r);
 int nora_render_can_resume(nora_render *r);
 /* Only while not running: total samples (PT) or mutations (MLT) per pixel, time limit per run. */
 int nora_render_set_spp(nora_render *r, int spp);
+/* Dirty-region re-render (PT only, no guiding/adaptive): pauses the render,
+ * clears film/count inside the rect (x1/y1 exclusive, clamped), and arms a
+ * resume that re-renders only that rect for the full spp while the rest of
+ * the image keeps its accumulated samples. Returns 0 on success, -1 when
+ * the render cannot do region updates (caller falls back to a full restart).
+ * The caller must have applied the scene edit; indirect light from the edit
+ * outside the rect is not updated, so pass a conservative rect. */
+int nora_render_invalidate_region(nora_render *r, int x0, int y0, int x1, int y1);
 void nora_render_set_time_limit(nora_render *r, float seconds);
 void nora_render_wait(nora_render *r);
 int nora_render_is_running(nora_render *r);

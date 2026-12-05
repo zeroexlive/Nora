@@ -319,6 +319,19 @@ int main(int argc, char **argv) {
     frames(g, 4, 0);
     if (nora_gui_progress(g) < 0.99f) { printf("FAIL: render did not finish (%.2f)\n", nora_gui_progress(g)); fails++; }
     if (nora_gui_command(g, "save gui_headless_render.png") != 0) { printf("FAIL: save\n"); fails++; }
+    /* dirty-region hot reload: PT render, then a material colour edit
+     * re-renders only the affected region and completes */
+    nora_gui_command(g, "mode rgb");
+    nora_gui_command(g, "integrator pt");
+    if (nora_gui_command(g, "render") != 0) { printf("FAIL: pt render\n"); fails++; }
+    t0 = ntime_now();
+    while (nora_gui_is_rendering(g) && ntime_now() - t0 < 60.0) frames(g, 1, 50);
+    if (nora_gui_command(g, "select Glass") != 0) { printf("FAIL: select Glass\n"); fails++; }
+    if (nora_gui_command(g, "matcolor 0.2 0.4 0.9") != 0) { printf("FAIL: matcolor\n"); fails++; }
+    t0 = ntime_now();
+    while (nora_gui_is_rendering(g) && ntime_now() - t0 < 60.0) frames(g, 1, 50);
+    frames(g, 4, 0);
+    if (nora_gui_progress(g) < 0.99f) { printf("FAIL: dirty-region render did not finish (%.2f)\n", nora_gui_progress(g)); fails++; }
     nora_gui_command(g, "select Glass");
     frames(g, 6, 0);
     {
