@@ -12,7 +12,8 @@ typedef enum nora_lobe_type {
     LOBE_DIFFUSE = 0,
     LOBE_CONDUCTOR,      /* smooth when alpha == 0, else GGX */
     LOBE_DIELECTRIC,     /* smooth when alpha == 0, else GGX (Walter et al. 2007) */
-    LOBE_TRANSPARENT     /* straight pass-through */
+    LOBE_TRANSPARENT,    /* straight pass-through */
+    LOBE_HAIR            /* fibre: T = tangent in lobe frame, alpha = longitudinal roughness */
 } nora_lobe_type;
 
 enum { DIEL_BOTH = 0, DIEL_REFLECT = 1, DIEL_TRANSMIT = 2 };
@@ -28,6 +29,7 @@ typedef struct nora_lobe {
     sp4 cond_n, cond_k;  /* conductor complex IOR per channel / wavelength */
     float film_nm;       /* thin-film thickness, nm; 0 = none */
     float film_lambda[4];/* wavelength per channel for film phase */
+    v3 T;                /* hair tangent (lobe frame) */
 } nora_lobe;
 
 #define NORA_MAX_LOBES 8

@@ -13,6 +13,7 @@ typedef enum nora_mat_type {
     NORA_MAT_DIELECTRIC,
     NORA_MAT_PLASTIC,          /* diffuse base under a GGX dielectric coat */
     NORA_MAT_DISNEY,           /* principled: diffuse + GGX specular + clearcoat */
+    NORA_MAT_HAIR,             /* Marschner/Kajiya-Kay hair fibre */
     NORA_MAT_TYPE_COUNT
 } nora_mat_type;
 
@@ -88,6 +89,7 @@ typedef struct nora_tri {
     int t[3];                  /* uv indices or -1 */
     int mat;
     int mesh;
+    v3 tangent;                /* hair fibre direction (0 for ordinary tris) */
 } nora_tri;
 
 /* A mesh is one object (an instance) of the scene. Its rest geometry is kept in
@@ -190,6 +192,9 @@ int nora_scene_add_tri(nora_scene *s, const nora_tri *t);
 int nora_scene_add_material(nora_scene *s, const nora_material *m);
 int nora_scene_add_mesh(nora_scene *s, const char *name, int first_tri, int tri_count);
 int nora_scene_find_material(const nora_scene *s, const char *name);
+/* Hair curve: tessellates a polyline into 6-sided tube triangles with the
+ * fibre tangent stored per triangle. Returns triangles added or -1. */
+int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float radius, int mat, int mesh);
 int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path, -1 on failure */
 void nora_material_default(nora_material *m, const char *name);
 

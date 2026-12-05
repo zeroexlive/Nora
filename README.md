@@ -109,6 +109,9 @@ file carries the render settings).
     albedo; scene file + Properties panel): the path enters the closed mesh, walks with isotropic
     scattering and per-channel absorption, and exits at another surface point.
   - Emission on any material (one- or two-sided).
+  - Hair (`hair` material + `nora_scene_add_curve`): polyline curves tessellated into 6-sided
+    tubes with per-triangle fibre tangents, shaded with a Kajiya-Kay/Marschner-R longitudinal
+    Gaussian highlight plus diffuse fibre scattering.
 - GGX with visible normal sampling (Heitz 2018).
 - Thin lens camera (aperture and focus distance).
 - Output: PNG (stb_image_write from CUI's `third_party`), OpenEXR (uncompressed, 32-bit float) and PFM.

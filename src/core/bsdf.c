@@ -190,6 +190,20 @@ static sp4 lobe_eval(const nora_lobe *l, v3 wo, v3 wi, float *pdf) {
             return sp_scale(l->w, ft);
         }
     }
+    case LOBE_HAIR: {
+        /* Kajiya-Kay / Marschner R-lobe approximation: diffuse fibre
+         * scattering plus a longitudinal Gaussian highlight around the
+         * half-vector perpendicular to the tangent. Returns f*|cos|. */
+        float beta = fmaxf(l->alpha, 0.02f);
+        v3 hv;
+        float spec, f;
+        if (wo.z <= 0.0f || wi.z <= 0.0f) return sp_const(0);
+        hv = v3_norm(v3_add(wo, wi));
+        spec = expf(-powf(v3_dot(hv, l->T) / beta, 2.0f)) / (NORA_PI * beta);
+        f = 0.35f * NORA_INV_PI + 0.65f * spec * 0.25f;
+        *pdf = wi.z * NORA_INV_PI;
+        return sp_scale(l->w, f * wi.z);
+    }
     default:
         return sp_const(0);
     }
@@ -205,6 +219,12 @@ static int lobe_sample(const nora_lobe *l, v3 wo, float u1, float u2, float u3, 
         *pdf = wi->z * NORA_INV_PI;
         *fcos = sp_scale(l->w, wi->z * NORA_INV_PI);
         return 1;
+    case LOBE_HAIR:
+        if (wo.z <= 0.0f) return 0;
+        *wi = sample_cosine(u1, u2);
+        if (wi->z <= 0.0f) return 0;
+        *fcos = lobe_eval(l, wo, *wi, pdf);
+        return *pdf > 0.0f;
     case LOBE_CONDUCTOR:
         if (wo.z <= 0.0f) return 0;
         if (l->alpha < 1e-4f) {
@@ -542,6 +562,16 @@ void nora_shade(const nora_scene *s, struct osl_exec *ex, const nora_isect *it, 
         l.type = LOBE_DIFFUSE; l.two_sided = 1; l.w = sp_from_rgb(w, base);
         push_lobe(out, &l);
         break;
+    case NORA_MAT_HAIR: {
+        frame3 fr = frame_from(l.N);
+        v3 tang = s->tris[it->tri].tangent;
+        l.type = LOBE_HAIR; l.two_sided = 1;
+        l.w = sp_from_rgb(w, base);
+        l.alpha = fmaxf(m->roughness, 0.05f);
+        l.T = v3_len(tang) > 0.5f ? frame_to_local(&fr, v3_norm(tang)) : v3_make(1, 0, 0);
+        push_lobe(out, &l);
+        break;
+    }
     case NORA_MAT_CONDUCTOR: {
         int i;
         l.type = LOBE_CONDUCTOR; l.two_sided = 1;
