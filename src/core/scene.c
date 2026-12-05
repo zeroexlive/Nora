@@ -230,6 +230,23 @@ int nora_scene_load_texture(nora_scene *s, const char *path) {
     return s->ntexs++;
 }
 
+int nora_scene_add_texture_memory(nora_scene *s, const char *name,
+                                  const unsigned char *data, size_t len) {
+    int i, w = 0, h = 0;
+    float *d;
+    for (i = 0; i < s->ntexs; i++) if (strcmp(s->texs[i].path, name) == 0) return i;
+    d = nora_load_image_memory(data, len, &w, &h);
+    if (!d) return -1;
+    GROW(s->texs, s->ntexs, s->cap_texs, nora_texture);
+    memset(&s->texs[s->ntexs], 0, sizeof(nora_texture));
+    strncpy(s->texs[s->ntexs].path, name, sizeof s->texs[0].path - 1);
+    s->texs[s->ntexs].w = w;
+    s->texs[s->ntexs].h = h;
+    s->texs[s->ntexs].rgb = d;
+    nora_texture_build_mips(&s->texs[s->ntexs]);
+    return s->ntexs++;
+}
+
 void nora_texture_build_mips(nora_texture *t) {
     int lvl;
     if (!t || !t->rgb || t->w <= 0 || t->h <= 0) return;

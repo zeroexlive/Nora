@@ -83,7 +83,7 @@ file carries the render settings).
 - OpenVDB density volumes (`--volume FILE.vdb`, optional `NORA_WITH_OPENVDB`):
   density grid drives delta-tracking heterogeneous media.
 - USD import subset: USDA Mesh/Sphere/Cube prims (points, indices, normals, UVs,
-  translate, preview-surface colour). Binary USDC/Alembic/Hydra remain open.
+  translate, preview-surface colour). Binary USDC/Alembic/Hydra remain open. glTF embedded (bufferView/data-URI) images and sparse accessors supported.
 - MaterialX import subset (`--materialx FILE.mtlx`): standard_surface/open_pbr_surface
   constant inputs + image file references mapped to Disney/OpenPBR materials.
 - Disney principled material (`disney`): metallic/specular/clearcoat over diffuse + GGX.

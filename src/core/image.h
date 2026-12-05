@@ -3,6 +3,7 @@
 #define NORA_IMAGE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 typedef enum nora_tonemap { NORA_TONEMAP_CLAMP = 0, NORA_TONEMAP_REINHARD, NORA_TONEMAP_ACES } nora_tonemap;
 
@@ -17,6 +18,7 @@ int nora_write_image(const char *path, const float *rgb, int w, int h, float exp
 
 /* Loads PNG/JPEG/HDR via stb_image into linear RGB floats (8-bit files are sRGB decoded). */
 float *nora_load_image_linear(const char *path, int *w, int *h);
+float *nora_load_image_memory(const unsigned char *data, size_t len, int *w, int *h);
 
 /* Multi-layer / deep / Cryptomatte EXR (OpenEXR builds; -1 otherwise). */
 typedef struct nora_exr_layer { const char *name; const float *rgb; } nora_exr_layer;

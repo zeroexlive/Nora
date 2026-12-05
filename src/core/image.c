@@ -216,6 +216,19 @@ float *nora_load_image_linear(const char *path, int *w, int *h) {
     }
 }
 
+float *nora_load_image_memory(const unsigned char *data, size_t len, int *w, int *h) {
+    int n = 0;
+    unsigned char *d = stbi_load_from_memory(data, (int)len, w, h, &n, 3);
+    float *out;
+    long i, cnt;
+    if (!d) return NULL;
+    cnt = (long)(*w) * (*h) * 3;
+    out = (float *)malloc(sizeof(float) * (size_t)cnt);
+    if (out) for (i = 0; i < cnt; i++) out[i] = nora_srgb_to_linear((float)d[i] / 255.0f);
+    stbi_image_free(d);
+    return out;
+}
+
 /* --- multi-layer/deep/Cryptomatte EXR, OCIO subset, LPE subset --- */
 #ifdef NORA_WITH_OPENEXR
 #include "exr_shim.h"

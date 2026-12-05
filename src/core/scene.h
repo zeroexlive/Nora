@@ -268,6 +268,8 @@ int nora_scene_add_portal(nora_scene *s, const nora_portal *p);
 /* Occlusion ignoring meshes whose shadow_group equals ignore_group (0 = none). */
 int nora_occluded_ex(const nora_scene *s, const ray3 *r, int ignore_group);
 int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path, -1 on failure */
+int nora_scene_add_texture_memory(nora_scene *s, const char *name,
+                                  const unsigned char *data, size_t len);
 /* MaterialX subset import: standard_surface/open_pbr_surface nodes become
  * Disney/OpenPBR materials. Returns materials added or -1. */
 /* OpenVDB density volume import (NORA_WITH_OPENVDB builds). 0 on success. */
