@@ -154,6 +154,8 @@ file carries the render settings).
   same bytes.
 - Import any supported model into an open scene as new objects; export the scene in any supported
   format with the transforms baked in.
+- Analytic rect/disk/cylinder area lights, light portals guiding environment sampling,
+  barn-door + cookie spot filters, shadow linking (light `shadow_group` vs mesh `shadow_group`).
 - Analytic lights (scene-file `lights`): point, spot (cone + penumbra) and distant, with an
   angular gobo stripe filter and light linking (`group` on the light, `light_group` on objects).
   Sampled in surface NEE alongside mesh/environment lights.

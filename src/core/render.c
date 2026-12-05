@@ -1286,13 +1286,13 @@ static int path_step(tctx *tc, path_state *ps) {
             sp4 sel_Le = sp_const(0), sel_f = sp_const(0);
             float sel_bpdf = 0.0f;
             v3 sel_lp = v3_make(0, 0, 0), sel_ln = v3_make(0, 1, 0);
-            int sel_gmode = 0;
+            int sel_gmode = 0, sel_shadow = 0;
             for (cand = 0; cand < ncand; cand++) {
             float uls = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
             if (nora_bsdf_has_nondelta(&b) && (s->nlights > 0 || s->env_prob > 0.0f || s->nalights > 0)) {
                 v3 wi = v3_make(0, 0, 1);
                 v3 cand_lp = it.p, cand_ln = v3_make(0, 1, 0);
-                int cand_gmode = 0;
+                int cand_gmode = 0, cand_shadow = 0;
                 float dist = NORA_INFF, pdf_l = 0.0f;
                 sp4 Le = sp_const(0);
                 if (s->analytic_prob > 0.0f && uls < s->analytic_prob) {
@@ -1332,16 +1332,96 @@ static int path_step(tctx *tc, path_state *ps) {
                             float stripe = 0.5f + 0.5f * sinf(ang * 24.0f);
                             atten *= 1.0f - nclampf(al->gobo, 0.0f, 1.0f) * stripe;
                         }
+                        if (al->barn_deg > 0.0f && al->type == NORA_LIGHT_SPOT) {
+                            frame3 lf = frame_from(al->direction);
+                            v3 ld = frame_to_local(&lf, v3_neg(wi));
+                            float lim = tanf(al->barn_deg * NORA_PI / 180.0f);
+                            if (ld.z <= 0.0f || fabsf(ld.x / ld.z) > lim || fabsf(ld.y / ld.z) > lim)
+                                atten = 0.0f;
+                        }
+                        if (al->cookie > 0.0f && al->type == NORA_LIGHT_SPOT) {
+                            frame3 lf = frame_from(al->direction);
+                            v3 ld = frame_to_local(&lf, v3_neg(wi));
+                            if (ld.z > 0.0f) {
+                                int cx = (int)floorf(ld.x / ld.z * 8.0f);
+                                int cy = (int)floorf(ld.y / ld.z * 8.0f);
+                                if ((cx + cy) & 1) atten *= 1.0f - 0.8f * nclampf(al->cookie, 0.0f, 1.0f);
+                            }
+                        }
+                        cand_shadow = al->shadow_group;
+                        if (al->type == NORA_LIGHT_RECT || al->type == NORA_LIGHT_DISK ||
+                            al->type == NORA_LIGHT_CYLINDER) {
+                            /* analytic area light: sample a point on the shape */
+                            float fu = ua * (float)s->nalights - (float)ai;
+                            float fv = ub, area = 0.0f, cl;
+                            frame3 lf = frame_from(al->direction);
+                            v3 lp = al->position, ln = al->direction;
+                            if (al->type == NORA_LIGHT_RECT) {
+                                lp = v3_add(lp, v3_add(v3_scale(lf.t, (fu - 0.5f) * al->width),
+                                                       v3_scale(lf.b, (fv - 0.5f) * al->height)));
+                                area = al->width * al->height;
+                            } else if (al->type == NORA_LIGHT_DISK) {
+                                float rr = al->width * sqrtf(fu), th = 2.0f * NORA_PI * fv;
+                                lp = v3_add(lp, v3_add(v3_scale(lf.t, rr * cosf(th)),
+                                                       v3_scale(lf.b, rr * sinf(th))));
+                                area = NORA_PI * al->width * al->width;
+                            } else {
+                                float th = 2.0f * NORA_PI * fu;
+                                ln = v3_add(v3_scale(lf.t, cosf(th)), v3_scale(lf.b, sinf(th)));
+                                lp = v3_add(lp, v3_add(v3_scale(al->direction, (fv - 0.5f) * al->height),
+                                                       v3_scale(ln, al->width)));
+                                area = 2.0f * NORA_PI * al->width * al->height;
+                            }
+                            {
+                                v3 d = v3_sub(lp, it.p);
+                                dist = v3_len(d);
+                                wi = dist > 0.0f ? v3_scale(d, 1.0f / dist) : v3_make(0, 1, 0);
+                                cl = v3_dot(ln, v3_neg(wi));
+                                atten = (cl > 0.0f && area > 0.0f && (al->group == 0 || al->group == mesh_group))
+                                            ? al->intensity : 0.0f;
+                                pdf_l = (cl > 0.0f && area > 0.0f)
+                                            ? (s->analytic_prob / (float)s->nalights) * dist * dist / (area * cl)
+                                            : 0.0f;
+                                cand_lp = lp; cand_ln = ln; cand_gmode = 0;
+                            }
+                        } else {
+                            cand_lp = al->type == NORA_LIGHT_DISTANT
+                                          ? v3_add(it.p, v3_scale(wi, 1000.0f)) : al->position;
+                            cand_gmode = al->type == NORA_LIGHT_DISTANT ? 2 : 1;
+                        }
                         if (atten > 0.0f)
                             Le = sp_scale(sp_from_rgb_illum(w, al->color), atten);
-                        cand_lp = al->type == NORA_LIGHT_DISTANT
-                                      ? v3_add(it.p, v3_scale(wi, 1000.0f)) : al->position;
-                        cand_gmode = al->type == NORA_LIGHT_DISTANT ? 2 : 1;
                     }
                 } else if (s->env_prob > 0.0f && (uls = (uls - s->analytic_prob) / fmaxf(1.0f - s->analytic_prob, 1e-6f)) < s->env_prob) {
                     float pdf_env = 0.0f;
-                    if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
-                        pdf_l = (1.0f - s->analytic_prob) * s->env_prob * pdf_env;
+                    if (s->nportals > 0 && smp_next(sm) < 0.5f) {
+                        /* light portal: sample a point on a portal quad and
+                         * take the environment radiance through it */
+                        int pi = (int)(ua * (float)s->nportals);
+                        const nora_portal *po;
+                        frame3 pf;
+                        v3 lp, d;
+                        float fu, area, cl, pdf_portal;
+                        if (pi >= s->nportals) pi = s->nportals - 1;
+                        po = &s->portals[pi];
+                        fu = ua * (float)s->nportals - (float)pi;
+                        pf = frame_from(po->normal);
+                        lp = v3_add(po->center, v3_add(v3_scale(pf.t, (fu - 0.5f) * po->width),
+                                                       v3_scale(pf.b, (ub - 0.5f) * po->height)));
+                        d = v3_sub(lp, it.p);
+                        dist = v3_len(d);
+                        wi = dist > 0.0f ? v3_scale(d, 1.0f / dist) : v3_make(0, 1, 0);
+                        area = po->width * po->height;
+                        cl = fabsf(v3_dot(po->normal, wi));
+                        pdf_portal = (cl > 0.0f && area > 0.0f)
+                                         ? 0.5f * (1.0f / (float)s->nportals) * dist * dist / (area * cl) : 0.0f;
+                        pdf_l = (1.0f - s->analytic_prob) * s->env_prob *
+                                (pdf_portal + 0.5f * nora_scene_env_pdf(s, wi));
+                        Le = env_radiance(s, wi, w);
+                        cand_lp = lp; cand_ln = po->normal; cand_gmode = 0;
+                    } else if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
+                        float mix = s->nportals > 0 ? 0.5f : 1.0f;
+                        pdf_l = (1.0f - s->analytic_prob) * s->env_prob * mix * pdf_env;
                         Le = env_radiance(s, wi, w);
                         cand_lp = v3_add(it.p, v3_scale(wi, 1000.0f));
                         cand_gmode = 2;
@@ -1391,6 +1471,7 @@ static int path_step(tctx *tc, path_state *ps) {
                             sel_wi = wi; sel_dist = dist; sel_pdf = pdf_l;
                             sel_Le = Le; sel_f = f; sel_bpdf = bpdf; sel_phat = phat;
                             sel_lp = cand_lp; sel_ln = cand_ln; sel_gmode = cand_gmode;
+                            sel_shadow = cand_shadow;
                         }
                     }
                 }
@@ -1477,7 +1558,7 @@ static int path_step(tctx *tc, path_state *ps) {
                 sr.d = sel_wi;
                 sr.tmin = 0.0f;
                 sr.tmax = sel_dist < NORA_INFF ? sel_dist * (1.0f - 1e-4f) - tc->eps : NORA_INFF;
-                if (!nora_occluded(s, &sr)) {
+                if (!nora_occluded_ex(s, &sr, sel_shadow)) {
                     float med_tr = med_transmittance(s, it.p, sel_wi, sel_dist);
                     float mix_pdf = tc->guide && nora_bsdf_has_nondelta(&b)
                         ? (1.0f - GUIDE_MIX) * sel_bpdf + GUIDE_MIX * guide_pdf(tc->guide, it.p, sel_wi, it.ns)

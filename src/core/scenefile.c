@@ -383,6 +383,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         me->translate = rv3(js_get(ov, "translation"), v3_make(0, 0, 0));
         me->velocity = rv3(js_get(ov, "velocity"), v3_make(0, 0, 0));
         me->light_group = (int)js_num(js_get(ov, "light_group"), 0);
+        me->shadow_group = (int)js_num(js_get(ov, "shadow_group"), 0);
         {
             int subdiv = (int)js_num(js_get(ov, "subdivision"), 0);
             float disp = rf(ov, "displacement", 0.0f);
@@ -401,7 +402,10 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
                 nora_light l;
                 memset(&l, 0, sizeof l);
                 l.type = !strcmp(type, "spot") ? NORA_LIGHT_SPOT
-                         : !strcmp(type, "distant") ? NORA_LIGHT_DISTANT : NORA_LIGHT_POINT;
+                         : !strcmp(type, "distant") ? NORA_LIGHT_DISTANT
+                         : !strcmp(type, "rect") ? NORA_LIGHT_RECT
+                         : !strcmp(type, "disk") ? NORA_LIGHT_DISK
+                         : !strcmp(type, "cylinder") ? NORA_LIGHT_CYLINDER : NORA_LIGHT_POINT;
                 l.position = rv3(js_get(lv, "position"), v3_make(0, 0, 0));
                 l.direction = rv3(js_get(lv, "direction"), v3_make(0, -1, 0));
                 l.color = rv3(js_get(lv, "color"), v3_make(1, 1, 1));
@@ -410,7 +414,28 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
                 l.penumbra = rf(lv, "penumbra", 0.5f);
                 l.gobo = rf(lv, "gobo", 0.0f);
                 l.group = (int)js_num(js_get(lv, "group"), 0);
+                l.width = rf(lv, "width", 1.0f);
+                l.height = rf(lv, "height", 1.0f);
+                l.barn_deg = rf(lv, "barn_deg", 0.0f);
+                l.cookie = rf(lv, "cookie", 0.0f);
+                l.shadow_group = (int)js_num(js_get(lv, "shadow_group"), 0);
                 nora_scene_add_light(s, &l);
+            }
+        }
+    }
+    {
+        const js_value *portals = js_get(root, "portals");
+        if (portals && portals->kind == JS_ARR) {
+            int pi;
+            for (pi = 0; pi < js_len(portals); pi++) {
+                const js_value *pv = js_at(portals, pi);
+                nora_portal po;
+                memset(&po, 0, sizeof po);
+                po.center = rv3(js_get(pv, "center"), v3_make(0, 0, 0));
+                po.normal = rv3(js_get(pv, "normal"), v3_make(0, 1, 0));
+                po.width = rf(pv, "width", 1.0f);
+                po.height = rf(pv, "height", 1.0f);
+                nora_scene_add_portal(s, &po);
             }
         }
     }
