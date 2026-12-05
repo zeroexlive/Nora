@@ -1125,6 +1125,10 @@ typedef struct path_state {
     v3 prev_p;
     struct grec_rec { v3 pos, wi; float beta_lum, lum_before; } grec[24];
     int ngrec;
+    /* nested dielectrics: stack of (material, priority, ior) */
+    int med_mat[8];
+    float med_ior[8];
+    int med_n;
 } path_state;
 
 static void path_init(tctx *tc, path_state *ps, const smp *sm_in) {
@@ -1144,6 +1148,7 @@ static void path_init(tctx *tc, path_state *ps, const smp *sm_in) {
     if (st->mode == NORA_MODE_SPECTRAL) swl_sample(&ps->w, ul);
     else swl_init_rgb(&ps->w);
     ps->ray = nora_camera_ray(&s->cam, st->width, st->height, ps->px, ps->py, lu, lv);
+    ps->ray.vis = 1;   /* camera ray */
     ps->ray.time = st->shutter > 0.0f ? fminf(st->shutter, 1.0f) * smp_next(sm) : 0.0f;
 }
 
@@ -1299,6 +1304,23 @@ static int path_step(tctx *tc, path_state *ps) {
         nora_isect_fill(s, &ray, &hit, &it);
         wo = v3_neg(ray.d);
         nora_shade(s, tc->osl, &it, wo, w, &b);
+        if (it.mat >= 0 && it.mat < s->nmats &&
+            (s->mats[it.mat].type == NORA_MAT_DIELECTRIC || s->mats[it.mat].transmission > 0.0f)) {
+            /* nested dielectrics: eta relative to current medium stack top */
+            float cur = ps->med_n > 0 ? ps->med_ior[ps->med_n - 1] : 1.0f;
+            float mat_ior = s->mats[it.mat].ior > 0.0f ? s->mats[it.mat].ior : 1.5f;
+            float eta_eff;
+            int li;
+            if (ps->med_n > 0 && ps->med_mat[ps->med_n - 1] == it.mat) {
+                float outer = ps->med_n > 1 ? ps->med_ior[ps->med_n - 2] : 1.0f;
+                eta_eff = mat_ior / outer;
+            } else {
+                eta_eff = mat_ior / cur;
+            }
+            for (li = 0; li < b.n; li++)
+                if (b.l[li].type == LOBE_DIELECTRIC && b.l[li].eta > 0.0f)
+                    b.l[li].eta = eta_eff;
+        }
         if (b.dispersive) swl_terminate_secondary(w, &beta);
         if (!sp_is_black(b.Le)) {
             float wgt = 1.0f;
@@ -1735,6 +1757,23 @@ static int path_step(tctx *tc, path_state *ps) {
             } else {
                 if (!nora_bsdf_sample_dir(&b, wo, a0, a1, a2, a3, &bs)) { done = 1; break; }
             }
+            if (it.mat >= 0 && it.mat < s->nmats &&
+                v3_dot(bs.wi, it.ng) * v3_dot(wo, it.ng) < 0.0f) {
+                /* transmitted: push/pop medium stack by priority */
+                if (ps->med_n > 0 && ps->med_mat[ps->med_n - 1] == it.mat) {
+                    ps->med_n--;
+                } else if (ps->med_n < 8) {
+                    int prio = s->mats[it.mat].priority, pos = ps->med_n;
+                    while (pos > 0 && s->mats[ps->med_mat[pos - 1]].priority > prio) {
+                        ps->med_mat[pos] = ps->med_mat[pos - 1];
+                        ps->med_ior[pos] = ps->med_ior[pos - 1];
+                        pos--;
+                    }
+                    ps->med_mat[pos] = it.mat;
+                    ps->med_ior[pos] = s->mats[it.mat].ior > 0.0f ? s->mats[it.mat].ior : 1.5f;
+                    ps->med_n++;
+                }
+            }
             beta = sp_mul(beta, bs.weight);
             specular = bs.delta;
             prev_pdf = bs.pdf;
@@ -1747,6 +1786,7 @@ static int path_step(tctx *tc, path_state *ps) {
             if (sp_is_black(beta) || sp_has_nan(beta)) { done = 1; break; }
             ray.o = offset_origin(it.p, it.ng, bs.wi, tc->eps);
             ray.d = bs.wi;
+            ray.vis = bs.delta ? 8 : 4;
             ray.tmin = 0.0f;
             ray.tmax = NORA_INFF;
         }

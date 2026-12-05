@@ -71,6 +71,8 @@ file carries the render settings).
   with many emitters spend shadow rays on the lights that matter from each shading point.
 - Nishita-style analytic sky (`--sky ELEV,AZIM[,TURB]`) and thin-film interference (`film_thickness` nm on conductor/Disney).
 - SMS caustic seed sampling (`--sms`, biased, off by default): random specular seed when the MNEE straight seed fails.
+- Nested dielectrics (material `priority`, medium stack with relative IOR),
+  visibility masks per mesh (camera/shadow/diffuse/specular), texture cache stats.
 - Tile rendering (`--tiles NX,NY`, `--tile X,Y,W,H` for distributed workers),
   display filters (`--display-filter vignette|grain|sharpen[:amount]`), `--profile`.
 - Shared-geometry instancing API (transform + material override), per-vertex

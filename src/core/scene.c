@@ -201,6 +201,14 @@ int nora_scene_load_vdb(nora_scene *s, const char *path, float scale, char *err,
 #endif
 }
 
+void nora_scene_texture_cache_stats(const nora_scene *s, int *entries, size_t *bytes) {
+    int i;
+    size_t b = 0;
+    if (entries) *entries = s ? s->ntexs : 0;
+    if (s) for (i = 0; i < s->ntexs; i++) b += sizeof(float) * 3 * (size_t)s->texs[i].w * s->texs[i].h;
+    if (bytes) *bytes = b;
+}
+
 int nora_scene_load_texture(nora_scene *s, const char *path) {
     int i, w = 0, h = 0;
     float *d;
@@ -870,6 +878,9 @@ static int build_bvh(nora_scene *s) {
     for (i = 0; i < s->nmeshes; i++)
         if (v3_len(s->meshes[i].velocity) > 0.0f) s->has_motion = 1;
     if (s->vel) s->has_motion = 1;
+    s->has_visibility = 0;
+    for (i = 0; i < s->nmeshes; i++)
+        if (s->meshes[i].visibility != 0) s->has_visibility = 1;
     for (i = 0; i < s->ntris; i++) {
         v3 p0 = s->pos[s->tris[i].v[0]], p1 = s->pos[s->tris[i].v[1]], p2 = s->pos[s->tris[i].v[2]];
         v3 mn = v3_min(p0, v3_min(p1, p2)), mx = v3_max(p0, v3_max(p1, p2));
@@ -1617,6 +1628,12 @@ static int traverse_g(const nora_scene *s, const ray3 *r, nora_hit *hit, int any
                 } else {
                     hit_ok = tri_hit(&s->accel, i, r, tmax, &t, &b1, &b2);
                 }
+                if (hit_ok && r->vis != 0) {
+                    int mm = s->tris[s->prim_idx[i]].mesh;
+                    if (mm >= 0 && mm < s->nmeshes && s->meshes[mm].visibility != 0 &&
+                        !(s->meshes[mm].visibility & r->vis))
+                        hit_ok = 0;
+                }
                 if (hit_ok && ignore_group != 0) {
                     int mm = s->tris[s->prim_idx[i]].mesh;
                     if (mm >= 0 && mm < s->nmeshes && s->meshes[mm].shadow_group == ignore_group)
@@ -1749,7 +1766,7 @@ static void build_embree(nora_scene *s) { (void)s; }
 
 int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
 #ifdef NORA_WITH_EMBREE
-    if (s->use_embree && s->embree_scene) {
+    if (s->use_embree && s->embree_scene && (r->vis == 0 || !s->has_visibility)) {
         struct RTCRayHit rh;
         struct RTCIntersectArguments args;
         rtcInitIntersectArguments(&args);
@@ -1773,7 +1790,7 @@ int nora_intersect(const nora_scene *s, const ray3 *r, nora_hit *hit) {
 }
 int nora_occluded(const nora_scene *s, const ray3 *r) {
 #ifdef NORA_WITH_EMBREE
-    if (s->use_embree && s->embree_scene) {
+    if (s->use_embree && s->embree_scene && (r->vis == 0 || !s->has_visibility)) {
         struct RTCRay ray;
         struct RTCOccludedArguments args;
         rtcInitOccludedArguments(&args);
@@ -1791,8 +1808,10 @@ int nora_occluded(const nora_scene *s, const ray3 *r) {
 }
 int nora_occluded_ex(const nora_scene *s, const ray3 *r, int ignore_group) {
     nora_hit h;
-    if (ignore_group == 0) return nora_occluded(s, r);
-    return traverse_g(s, r, &h, 1, ignore_group);
+    ray3 sr = *r;
+    if (sr.vis == 0) sr.vis = 2;   /* shadow ray */
+    if (ignore_group == 0) return nora_occluded(s, &sr);
+    return traverse_g(s, &sr, &h, 1, ignore_group);
 }
 
 /* ------------------------------------------------------------ instances */

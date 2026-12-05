@@ -271,6 +271,7 @@ static int parse_material(nora_scene *s, const js_value *mv, const char *dir, no
     m->edge_tint = rv3(js_get(mv, "edge_tint"), m->edge_tint);
     m->roughness = rf(mv, "roughness", m->roughness);
     m->ior = rf(mv, "ior", m->ior);
+    m->priority = (int)js_num(js_get(mv, "priority"), 0);
     m->abbe = rf(mv, "abbe", m->abbe);
     m->metallic = rf(mv, "metallic", m->metallic);
     m->specular = rf(mv, "specular", m->specular);
@@ -384,6 +385,7 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
         me->velocity = rv3(js_get(ov, "velocity"), v3_make(0, 0, 0));
         me->light_group = (int)js_num(js_get(ov, "light_group"), 0);
         me->shadow_group = (int)js_num(js_get(ov, "shadow_group"), 0);
+        me->visibility = (int)js_num(js_get(ov, "visibility"), 0);
         {
             int subdiv = (int)js_num(js_get(ov, "subdivision"), 0);
             float disp = rf(ov, "displacement", 0.0f);
