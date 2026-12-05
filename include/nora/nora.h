@@ -32,7 +32,8 @@ typedef enum nora_api_integrator {
 
 /* Version string, e.g. "0.3.0". Never NULL. */
 const char *nora_api_version(void);
-/* Feature query: "embree", "oidn", "openvdb", "openexr". Returns 1/0. */
+/* Feature query: "embree", "oidn", "openvdb", "openexr", "usd",
+ * "alembic". Returns 1/0. */
 int nora_api_has_feature(const char *name);
 
 nora_engine *nora_engine_create(void);
@@ -40,7 +41,7 @@ void nora_engine_destroy(nora_engine *e);
 /* Last error message for this engine ("" when none). */
 const char *nora_engine_error(const nora_engine *e);
 
-/* Load a scene: .nora, .obj, .stl, .ply, .off, .gltf, .glb, .usda/.usd,
+/* Load a scene: .nora, .obj, .stl, .ply, .off, .gltf, .glb, .usda/.usd/.usdc,
  * or the built-ins "cornell" / "cornell-glass". Returns 0 on success. */
 int nora_engine_load(nora_engine *e, const char *path);
 /* Import an additional mesh file into the loaded scene. 0 on success. */

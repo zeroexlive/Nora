@@ -1,7 +1,6 @@
-/* Nora - USD import subset: USDA (ASCII) Mesh prims with points,
- * faceVertexIndices/Counts, normals and primvars:st, Sphere/Cube prims,
- * UsdPreviewSurface diffuse colour, and xformOp:translate on the prim.
- * Binary USDC and composition arcs are not supported. MIT License. */
+/* Nora - USD import. With OpenUSD (NORA_WITH_USD) stages are opened through
+ * the USD library, so USDA/USDC/USD and composition arcs work. Without it, a
+ * USDA (ASCII) subset parser handles Mesh/Sphere/Cube prims. MIT License. */
 #include "scene.h"
 #include "fsutil.h"
 #include <ctype.h>
@@ -141,7 +140,7 @@ static void add_tri(nora_scene *s, int a, int b, int c, int na, int nb, int nc,
     nora_scene_add_tri(s, &t);
 }
 
-nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap) {
+static nora_scene *load_usd_ascii(const char *path, char *err, size_t errcap) {
     char *doc = nora_read_file(path, NULL);
     nora_scene *s;
     const char *docend, *p;
@@ -152,7 +151,7 @@ nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap) {
         return NULL;
     }
     if (strncmp(doc, "#usda", 5) != 0) {
-        if (err && errcap) snprintf(err, errcap, "%s is not USDA (binary USDC unsupported)", path);
+        if (err && errcap) snprintf(err, errcap, "%s is not USDA (build with OpenUSD for USDC)", path);
         free(doc);
         return NULL;
     }
@@ -276,4 +275,98 @@ nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap) {
     nora_scene_own_vertices(s);
     nora_scene_frame_camera(s);
     return s;
+}
+
+
+#ifdef NORA_WITH_USD
+#include "usd_shim.h"
+typedef struct usd_ctx { nora_scene *s; int meshes; } usd_ctx;
+static void usd_cb(void *user, const char *name,
+                   const float *points, int npoints,
+                   const float *normals, int nnormals,
+                   const float *uvs, int nuvs,
+                   const int *pos_indices, const int *nrm_indices,
+                   const int *uv_indices, int ntris,
+                   const float *diffuse_rgb, int has_diffuse) {
+    usd_ctx *ctx = (usd_ctx *)user;
+    nora_scene *s = ctx->s;
+    nora_material m;
+    int i, mesh, mat, base_pos, base_nrm, base_uv, first_tri = s->ntris;
+    nora_material_default(&m, name && name[0] ? name : "USD");
+    if (has_diffuse && diffuse_rgb)
+        m.color = v3_make(diffuse_rgb[0], diffuse_rgb[1], diffuse_rgb[2]);
+    mat = nora_scene_add_material(s, &m);
+    mesh = nora_scene_add_mesh(s, name && name[0] ? name : "Mesh", first_tri, 0);
+    base_pos = s->npos;
+    for (i = 0; i < npoints; i++)
+        nora_scene_add_pos(s, v3_make(points[3 * i], points[3 * i + 1], points[3 * i + 2]));
+    base_nrm = s->nnrm;
+    for (i = 0; i < nnormals; i++)
+        nora_scene_add_nrm(s, v3_make(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]));
+    base_uv = s->nuv;
+    for (i = 0; i < nuvs; i++)
+        nora_scene_add_uv(s, uvs[2 * i], uvs[2 * i + 1]);
+    for (i = 0; i < ntris; i++) {
+        int v[3], n[3], t[3], k, ok = 1;
+        for (k = 0; k < 3; k++) {
+            v[k] = pos_indices[3 * i + k];
+            n[k] = nrm_indices ? nrm_indices[3 * i + k] : -1;
+            t[k] = uv_indices ? uv_indices[3 * i + k] : -1;
+            if (v[k] < 0 || v[k] >= npoints) ok = 0;
+            if (n[k] < -1 || n[k] >= nnormals) n[k] = -1;
+            if (t[k] < -1 || t[k] >= nuvs) t[k] = -1;
+        }
+        if (!ok) continue;
+        add_tri(s, base_pos + v[0], base_pos + v[1], base_pos + v[2],
+                n[0] >= 0 ? base_nrm + n[0] : -1,
+                n[1] >= 0 ? base_nrm + n[1] : -1,
+                n[2] >= 0 ? base_nrm + n[2] : -1,
+                t[0] >= 0 ? base_uv + t[0] : -1,
+                t[1] >= 0 ? base_uv + t[1] : -1,
+                t[2] >= 0 ? base_uv + t[2] : -1, mat, mesh);
+    }
+    if (mesh >= 0) s->meshes[mesh].tri_count = s->ntris - first_tri;
+    if (s->ntris > first_tri) ctx->meshes++;
+}
+static nora_scene *load_usd_library(const char *path, char *err, size_t errcap) {
+    nora_scene *s = nora_scene_create();
+    usd_ctx ctx;
+    if (!s) return NULL;
+    ctx.s = s; ctx.meshes = 0;
+    if (nora_usd_read(path, usd_cb, &ctx) != 0 || ctx.meshes == 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot read USD stage %s", path);
+        nora_scene_destroy(s);
+        return NULL;
+    }
+    nora_scene_own_vertices(s);
+    nora_scene_frame_camera(s);
+    return s;
+}
+#endif
+
+int nora_usd_available(void) {
+#ifdef NORA_WITH_USD
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+nora_scene *nora_scene_load_usd(const char *path, char *err, size_t errcap) {
+#ifdef NORA_WITH_USD
+    char lib_err[256];
+    nora_scene *s;
+    lib_err[0] = '\0';
+    s = load_usd_library(path, lib_err, sizeof lib_err);
+    if (s) return s;
+    /* Fall through to the ASCII subset parser for USDA files OpenUSD
+     * rejected (or when plugin paths are not configured). */
+    s = load_usd_ascii(path, err, errcap);
+    if (!s && lib_err[0] && err && errcap)
+        snprintf(err, errcap, "%s", lib_err);
+    return s;
+#else
+    return load_usd_ascii(path, err, errcap);
+#endif
 }

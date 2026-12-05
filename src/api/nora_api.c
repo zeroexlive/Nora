@@ -21,6 +21,8 @@ int nora_api_has_feature(const char *name) {
     if (!strcmp(name, "oidn")) return nora_oidn_available();
     if (!strcmp(name, "openvdb")) return nora_vdb_available();
     if (!strcmp(name, "openexr")) return nora_exr_available();
+    if (!strcmp(name, "usd")) return nora_usd_available();
+    if (!strcmp(name, "alembic")) return nora_alembic_available();
     return 0;
 }
 nora_engine *nora_engine_create(void) {

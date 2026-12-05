@@ -47,13 +47,20 @@ automatically when installed.
 - Embed via the public C API (`libnora_api`, docs/API.md).
 - Drive `nora-cli` from render managers; exit codes are pipeline-friendly.
 - Blender add-on in `integrations/blender/`.
+- Hydra render delegate (HdNora, `integrations/hydra/`) for Houdini Solaris,
+  usdview, and other Hydra hosts, when built against OpenUSD imaging.
+- USD stages (USDA/USDC/USD, including composition) import through OpenUSD
+  when Nora is built against it; Alembic `.abc` through the Alembic library.
 - Any application can connect to a tile server over TCP.
 
 ## Known limits (honest list)
 
 - No GPU backend yet.
-- Binary USDC and a full Hydra delegate remain open; USDA import is
-  supported, and Alembic import requires building against Alembic.
+- USDC/USD composition and the HdNora Hydra delegate require building
+  against OpenUSD (imaging for Hydra); without it, USDA subset import is the
+  supported USD path. Alembic import requires building against Alembic.
+- HdNora translates mesh/camera/material/light prims and renders color/depth
+  AOVs; curves, volumes, and textured material networks are not yet mapped.
 - MaterialX covers standard_surface/open_pbr_surface plus the documented
   base-colour node graph, not the full MaterialX specification.
 - OCIO uses OpenColorIO when available and otherwise falls back to a
