@@ -1845,6 +1845,13 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
         cui_muted(ui, "Dispersion is visible in spectral mode.");
     }
     cui_separator(ui);
+    cui_label(ui, "Subsurface scattering");
+    changed |= cui_slider(ui, "SSS weight", &m->sss_weight, 0, 1, .show_value = true, .format = "%.2f");
+    if (m->sss_weight > 0.0f) {
+        changed |= cui_slider(ui, "SSS radius", &m->sss_radius, 0.01f, 100.0f, .show_value = true, .format = "%.2f");
+        changed |= color_edit(ui, "mat_sss", &m->sss_color);
+    }
+    cui_separator(ui);
     cui_label(ui, "Emission");
     {
         int emission_changed = 0;

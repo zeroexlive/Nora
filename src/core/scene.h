@@ -45,6 +45,9 @@ typedef struct nora_material {
     float specular;            /* Disney: dielectric F0 scale (0.5 = F0 0.04) */
     float clearcoat;           /* Disney: clearcoat lobe weight */
     float film_thickness;      /* thin-film interference thickness, nm; 0 = none */
+    float sss_weight;          /* random-walk subsurface scattering weight 0..1 */
+    float sss_radius;          /* SSS mean free path (scene units); <=0 = 1 */
+    v3 sss_color;              /* SSS single-scattering albedo colour */
     v3 emission;               /* emitted radiance colour */
     float emission_strength;
     int two_sided;             /* emission from both faces */

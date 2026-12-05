@@ -492,6 +492,26 @@ void test_render(void) {
         nora_scene_destroy(ds);
         st.sobol = 0;
     }
+    /* random-walk SSS: finite, tinted, differs from plain diffuse */
+    {
+        nora_scene *ss = nora_scene_cornell(0);
+        int wi = nora_scene_find_material(ss, "White");
+        double mr0, mr1;
+        CHECK(ss && wi >= 0);
+        st.integrator = NORA_INT_PT; st.mode = NORA_MODE_RGB; st.spp = 32;
+        st.sobol = 0; st.guiding = 0; st.adaptive = 0; st.restir = 0; st.sms = 0;
+        CHECK(nora_scene_build(ss) == 0);
+        CHECK(nora_render_blocking(ss, &st, a, NULL) == 0);
+        ss->mats[wi].sss_weight = 1.0f;
+        ss->mats[wi].sss_radius = 30.0f;
+        ss->mats[wi].sss_color = v3_make(0.95f, 0.35f, 0.25f);
+        CHECK(nora_render_blocking(ss, &st, b, NULL) == 0);
+        CHECK(!has_nan(b, W * H));
+        mr0 = mean_lum(a, W * H); mr1 = mean_lum(b, W * H);
+        printf("  sss mean luminance: diffuse %.4f sss %.4f\n", mr0, mr1);
+        CHECK(mr1 > 0.01 && fabs(mr1 - mr0) / mr0 > 0.02);
+        nora_scene_destroy(ss);
+    }
     /* dispersive glass in spectral mode */
     s = nora_scene_cornell(1);
     CHECK(s && nora_scene_build(s) == 0);
