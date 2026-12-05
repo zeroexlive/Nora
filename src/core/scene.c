@@ -53,6 +53,7 @@ static void free_built(nora_scene *s) {
     s->env_dw = s->env_dh = 0;
     s->env_prob = 0.0f;
     s->env_power = 0.0f;
+    s->analytic_prob = 0.0f;
     s->built = 0;
 }
 
@@ -60,7 +61,7 @@ void nora_scene_destroy(nora_scene *s) {
     int i;
     if (!s) return;
     free_built(s);
-    free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes);
+    free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
     for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }
     free(s->texs);
@@ -69,6 +70,14 @@ void nora_scene_destroy(nora_scene *s) {
     free(s);
 }
 
+int nora_scene_add_light(nora_scene *s, const nora_light *l) {
+    GROW(s->alights, s->nalights, s->cap_alights, nora_light);
+    s->alights[s->nalights] = *l;
+    if (v3_len(s->alights[s->nalights].direction) > 0.0f)
+        s->alights[s->nalights].direction = v3_norm(s->alights[s->nalights].direction);
+    s->built = 0;
+    return s->nalights++;
+}
 int nora_scene_add_pos(nora_scene *s, v3 p) { GROW(s->pos, s->npos, s->cap_pos, v3); s->pos[s->npos] = p; return s->npos++; }
 int nora_scene_add_nrm(nora_scene *s, v3 n) { GROW(s->nrm, s->nnrm, s->cap_nrm, v3); s->nrm[s->nnrm] = n; return s->nnrm++; }
 int nora_scene_add_uv(nora_scene *s, float u, float v) {
@@ -1012,6 +1021,7 @@ static int build_lights(nora_scene *s) {
     if (n > 0) s->light_cdf[n] = 1.0f;
     for (i = 0; i < n; i++)
         s->tri_light_prob[s->light_tris[i]] = (1.0f - s->env_prob) * (s->light_cdf[i + 1] - s->light_cdf[i]);
+    s->analytic_prob = s->nalights > 0 ? ((n > 0 || s->env_prob > 0.0f) ? 0.5f : 1.0f) : 0.0f;
     free(w);
     return 0;
 }

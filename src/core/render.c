@@ -1231,7 +1231,7 @@ static int path_step(tctx *tc, path_state *ps) {
                 sp4 Le = env_radiance(s, ray.d, w);
                 float wgt = 1.0f;
                 if (!specular && s->env_prob > 0.0f)
-                    wgt = power_heur(prev_pdf, s->env_prob * nora_scene_env_pdf(s, ray.d));
+                    wgt = power_heur(prev_pdf, (1.0f - s->analytic_prob) * s->env_prob * nora_scene_env_pdf(s, ray.d));
                 L = sp_add(L, sp_scale(sp_mul(beta, Le), wgt));
             }
             done = 1; break;
@@ -1244,7 +1244,7 @@ static int path_step(tctx *tc, path_state *ps) {
         if (!sp_is_black(b.Le)) {
             float wgt = 1.0f;
             if (!specular) {
-                float pl = (1.0f - s->env_prob) * nora_scene_light_pdf(s, prev_p, hit.tri);
+                float pl = (1.0f - s->analytic_prob) * (1.0f - s->env_prob) * nora_scene_light_pdf(s, prev_p, hit.tri);
                 if (pl > 0.0f) {
                     const nora_tri *t = &s->tris[hit.tri];
                     v3 e1 = v3_sub(s->pos[t->v[1]], s->pos[t->v[0]]), e2 = v3_sub(s->pos[t->v[2]], s->pos[t->v[0]]);
@@ -1270,14 +1270,54 @@ static int path_step(tctx *tc, path_state *ps) {
             float sel_bpdf = 0.0f;
             for (cand = 0; cand < ncand; cand++) {
             float uls = smp_next(sm), ua = smp_next(sm), ub = smp_next(sm);
-            if (nora_bsdf_has_nondelta(&b) && (s->nlights > 0 || s->env_prob > 0.0f)) {
+            if (nora_bsdf_has_nondelta(&b) && (s->nlights > 0 || s->env_prob > 0.0f || s->nalights > 0)) {
                 v3 wi = v3_make(0, 0, 1);
                 float dist = NORA_INFF, pdf_l = 0.0f;
                 sp4 Le = sp_const(0);
-                if (s->env_prob > 0.0f && uls < s->env_prob) {
+                if (s->analytic_prob > 0.0f && uls < s->analytic_prob) {
+                    /* analytic point/spot/distant light with cone+gobo filter
+                     * and light linking */
+                    int ai = (int)(ua * (float)s->nalights);
+                    const nora_light *al;
+                    if (ai >= s->nalights) ai = s->nalights - 1;
+                    al = &s->alights[ai];
+                    pdf_l = s->analytic_prob / (float)s->nalights;
+                    {
+                        int mesh_group = (hit.tri >= 0 && s->tris[hit.tri].mesh >= 0 &&
+                                          s->tris[hit.tri].mesh < s->nmeshes)
+                                             ? s->meshes[s->tris[hit.tri].mesh].light_group : 0;
+                        float atten = al->intensity;
+                        if (al->group != 0 && mesh_group != al->group) atten = 0.0f;
+                        if (al->type == NORA_LIGHT_DISTANT) {
+                            wi = v3_neg(al->direction);
+                            dist = NORA_INFF;
+                        } else {
+                            v3 d = v3_sub(al->position, it.p);
+                            dist = v3_len(d);
+                            wi = dist > 0.0f ? v3_scale(d, 1.0f / dist) : v3_make(0, 1, 0);
+                            atten /= fmaxf(dist * dist, 1e-6f);
+                            if (al->type == NORA_LIGHT_SPOT) {
+                                float cosang = v3_dot(v3_neg(wi), al->direction);
+                                float cos_outer = cosf(al->cone_deg * NORA_PI / 180.0f);
+                                float cos_inner = cosf(al->cone_deg * (1.0f - nclampf(al->penumbra, 0.0f, 1.0f)) * NORA_PI / 180.0f);
+                                float f = cos_inner > cos_outer
+                                              ? nclampf((cosang - cos_outer) / (cos_inner - cos_outer), 0.0f, 1.0f)
+                                              : (cosang >= cos_outer ? 1.0f : 0.0f);
+                                atten *= f * f * (3.0f - 2.0f * f);
+                            }
+                        }
+                        if (al->gobo > 0.0f) {
+                            float ang = atan2f(wi.x, wi.z);
+                            float stripe = 0.5f + 0.5f * sinf(ang * 24.0f);
+                            atten *= 1.0f - nclampf(al->gobo, 0.0f, 1.0f) * stripe;
+                        }
+                        if (atten > 0.0f)
+                            Le = sp_scale(sp_from_rgb_illum(w, al->color), atten);
+                    }
+                } else if (s->env_prob > 0.0f && (uls = (uls - s->analytic_prob) / fmaxf(1.0f - s->analytic_prob, 1e-6f)) < s->env_prob) {
                     float pdf_env = 0.0f;
                     if (nora_scene_sample_env(s, ua, ub, &wi, &pdf_env)) {
-                        pdf_l = s->env_prob * pdf_env;
+                        pdf_l = (1.0f - s->analytic_prob) * s->env_prob * pdf_env;
                         Le = env_radiance(s, wi, w);
                     }
                 } else if (s->nlights > 0) {
@@ -1302,7 +1342,7 @@ static int path_step(tctx *tc, path_state *ps) {
                         area = 0.5f * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
                         Le = light_emission(tc, tri, b1, b2, wi, w, &lit);
                         cl = fabsf(v3_dot(lit.ng, wi));
-                        pdf_l = (cl > 0.0f && area > 0.0f) ? (1.0f - s->env_prob) * sel_pdf * dist * dist / (area * cl) : 0.0f;
+                        pdf_l = (cl > 0.0f && area > 0.0f) ? (1.0f - s->analytic_prob) * (1.0f - s->env_prob) * sel_pdf * dist * dist / (area * cl) : 0.0f;
                     }
                 }
                 if (pdf_l > 0.0f && !sp_is_black(Le)) {

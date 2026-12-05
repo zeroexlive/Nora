@@ -143,6 +143,9 @@ file carries the render settings).
   same bytes.
 - Import any supported model into an open scene as new objects; export the scene in any supported
   format with the transforms baked in.
+- Analytic lights (scene-file `lights`): point, spot (cone + penumbra) and distant, with an
+  angular gobo stripe filter and light linking (`group` on the light, `light_group` on objects).
+  Sampled in surface NEE alongside mesh/environment lights.
 - Environment light: a constant colour and/or an equirectangular map (HDR, PNG or JPEG) with an intensity
   multiplier and a yaw rotation. The map is importance sampled in next event estimation from a
   luminance x sin(theta) weight map (capped at 1024 x 512, source texels box-averaged into it) with

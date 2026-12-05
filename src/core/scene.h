@@ -31,6 +31,21 @@ typedef struct nora_light_node {
     int start, count;   /* light range */
 } nora_light_node;
 
+typedef enum nora_light_type { NORA_LIGHT_POINT = 0, NORA_LIGHT_SPOT, NORA_LIGHT_DISTANT } nora_light_type;
+/* Analytic light with optional cone/gobo filter and light linking group
+ * (0 = affects everything; otherwise only meshes with the same light_group). */
+typedef struct nora_light {
+    nora_light_type type;
+    v3 position;
+    v3 direction;       /* spot/distant direction (normalized) */
+    v3 color;
+    float intensity;
+    float cone_deg;     /* spot outer cone half-angle */
+    float penumbra;     /* spot soft edge fraction 0..1 */
+    float gobo;         /* angular stripe filter strength 0..1 */
+    int group;          /* light linking group */
+} nora_light;
+
 typedef struct nora_material {
     char name[64];
     nora_mat_type type;
@@ -103,6 +118,7 @@ typedef struct nora_mesh {
     int first_tri, tri_count;
     v3 translate, scale, euler_deg;
     v3 velocity;               /* motion blur: displacement over the shutter */
+    int light_group;           /* light linking: 0 = all analytic lights */
     quat rot;
     v3 pivot;
     int first_pos, npos, first_nrm, nnrm;   /* owned vertex ranges (after nora_scene_own_vertices) */
@@ -142,6 +158,8 @@ typedef struct nora_scene {
     float *uv; int nuv, cap_uv;          /* 2 floats each */
     nora_tri *tris; int ntris, cap_tris;
     nora_material *mats; int nmats, cap_mats;
+    nora_light *alights; int nalights, cap_alights;
+    float analytic_prob;       /* NEE selection share for analytic lights */
     nora_texture *texs; int ntexs, cap_texs;
     nora_shader_slot *shaders; int nshaders, cap_shaders;
     nora_mesh *meshes; int nmeshes, cap_meshes;
@@ -201,6 +219,7 @@ int nora_scene_add_curve(nora_scene *s, const v3 *points, int npoints, float rad
  * along smooth normals (height from the material colour texture, else a
  * procedural pattern). Replaces the mesh triangles in place. 0 on success. */
 int nora_scene_subdivide_mesh(nora_scene *s, int mesh, int levels, float displacement);
+int nora_scene_add_light(nora_scene *s, const nora_light *l);
 int nora_scene_load_texture(nora_scene *s, const char *path);  /* cached by path, -1 on failure */
 void nora_material_default(nora_material *m, const char *name);
 
