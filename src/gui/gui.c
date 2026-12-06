@@ -153,7 +153,10 @@ struct nora_gui {
     cui_rect vp_rect;           /* the viewport canvas, last frame */
     gizmo_geo giz;
     int giz_hover;              /* axis under the mouse, -1 none */
-    int giz_drag;               /* axis being dragged, -1 none */
+    int giz_drag;
+    int modal;                  /* 0 none, 1 grab, 2 rotate, 3 scale (Blender G/R/S) */
+    cui_vec2 modal_press;
+    nora_xform modal_start;               /* axis being dragged, -1 none */
     nora_xform giz_start;
     cui_vec2 giz_press;
     int prev_left;
@@ -1297,6 +1300,64 @@ static int pick_at(nora_gui *g, cui_vec2 p) {
     }
 }
 
+/* Blender modal transform: G grab / R rotate / S scale, mouse moves,
+ * click or Enter confirms, Esc/right-click cancels. X/Y/Z constrain axis. */
+static int modal_axis;
+static void modal_begin(nora_gui *g, int mode, cui_vec2 p) {
+    if (g->sel_mesh < 0) return;
+    g->modal = mode;
+    modal_axis = -1;
+    g->modal_press = p;
+    g->gizmo_mode = mode - 1;
+    nora_xform_get(&g->scene->meshes[g->sel_mesh], &g->modal_start);
+}
+static void modal_update(nora_gui *g, cui_vec2 p) {
+    nora_mesh *m = &g->scene->meshes[g->sel_mesh];
+    nora_xform x = g->modal_start;
+    float dx = p.x - g->modal_press.x, dy = p.y - g->modal_press.y;
+    v3 f, r, u;
+    nora_camera_basis(&g->scene->cam, &f, &r, &u);
+    if (g->modal == 1) {
+        float k = g->dist * 0.0016f;
+        v3 d = v3_add(v3_scale(r, dx * k), v3_scale(u, -dy * k));
+        if (modal_axis == 0) d = v3_make(d.x, 0, 0);
+        else if (modal_axis == 1) d = v3_make(0, d.y, 0);
+        else if (modal_axis == 2) d = v3_make(0, 0, d.z);
+        x.translate = v3_add(g->modal_start.translate, d);
+    } else if (g->modal == 2) {
+        float ang = dx * 0.01f;
+        v3 axis = modal_axis == 0 ? v3_make(1,0,0) : modal_axis == 1 ? v3_make(0,1,0)
+                : modal_axis == 2 ? v3_make(0,0,1) : f;
+        x.rot = quat_normalize(quat_mul(quat_axis_angle(axis, ang), g->modal_start.rot));
+        x.euler_deg = quat_to_euler_deg(x.rot);
+    } else if (g->modal == 3) {
+        float s = fmaxf(0.01f, 1.0f + dx * 0.005f);
+        if (modal_axis == 0) x.scale.x *= s;
+        else if (modal_axis == 1) x.scale.y *= s;
+        else if (modal_axis == 2) x.scale.z *= s;
+        else x.scale = v3_scale(x.scale, s);
+    }
+    nora_xform_set(m, &x);
+    nora_scene_apply_transforms(g->scene);
+    g->field_mesh = -2;
+    g->ed_dirty = 1;
+}
+static void modal_end(nora_gui *g, int confirm) {
+    static const char *const labels[3] = { "Grab", "Rotate", "Scale" };
+    if (!g->modal) return;
+    if (confirm) {
+        nora_xform now;
+        nora_xform_get(&g->scene->meshes[g->sel_mesh], &now);
+        nora_history_push_transform(&g->hist, g->sel_mesh, &g->modal_start, &now, labels[g->modal - 1]);
+        scene_changed(g);
+    } else {
+        nora_xform_set(&g->scene->meshes[g->sel_mesh], &g->modal_start);
+        nora_scene_apply_transforms(g->scene);
+        g->ed_dirty = 1;
+    }
+    g->modal = 0;
+}
+
 static void update_raster(nora_gui *g, cui_ctx *ui) {
     int w = (int)(g->vp_rect.w * g->ed_scale), h = (int)(g->vp_rect.h * g->ed_scale);
     nora_raster_opts o;
@@ -1740,7 +1801,7 @@ static void paint_viewport(cui_ctx *ui, cui_rect r, void *user) {
 
 static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
     static const char *const modes[] = { "Edit", "Render" };
-    static const char *const gizmos[] = { "Move (W)", "Rotate (E)", "Scale (R)" };
+    static const char *const gizmos[] = { "Grab (G)", "Rotate (R)", "Scale (S)" };
     static const char *const shading[] = { "Wireframe", "Solid", "LookDev" };
     int mode = g->view_mode;
     cui_row(ui, .gap = 8, .pad = 4, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
@@ -1802,7 +1863,8 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         vp.giz = g->giz;
         vp.gizmo_mode = g->gizmo_mode;
         vp.hot = g->giz_drag >= 0 ? g->giz_drag : g->giz_hover;
-        snprintf(vp.overlay, sizeof vp.overlay, "edit  %d objects  %.1f ms%s%s%s",
+        snprintf(vp.overlay, sizeof vp.overlay, "%sedit  %d objects  %.1f ms%s%s%s",
+                 g->modal ? (g->modal == 1 ? "GRAB (X/Y/Z axis, click confirm, Esc cancel)  " : g->modal == 2 ? "ROTATE (X/Y/Z axis, click confirm, Esc cancel)  " : "SCALE (X/Y/Z axis, click confirm, Esc cancel)  ") : "",
                  nora_scene_live_mesh_count(g->scene), g->ed_ms,
                  g->ed_scale < 1.0f ? "  (adaptive res)" : "",
                  g->sel_mesh >= 0 ? "  selected: " : "", g->sel_mesh >= 0 ? g->scene->meshes[g->sel_mesh].name : "");
@@ -1854,7 +1916,7 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
     if (edit) g->giz_hover = g->giz_drag < 0 && cr.hovered ? gizmo_hit(g, m) : -1;
 
     /* left button: gizmo drag, pick (click) or orbit (drag) */
-    if (pressed && cr.hovered && !g->dragging && g->giz_drag < 0) {
+    if (pressed && cr.hovered && !g->dragging && g->giz_drag < 0 && !g->modal) {
         if (edit && g->giz_hover >= 0) gizmo_begin(g, g->giz_hover, m);
         else if (!(mods & (CUI_MOD_SHIFT | CUI_MOD_CTRL))) { g->click_pending = 1; g->press_pos = m; g->dragging = 1; g->drag_last = m; }
     }
@@ -1871,7 +1933,7 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         if (hit >= 0) logf_(g, "selected %s", g->scene->meshes[hit].name);
     }
     /* camera controls */
-    if (!g->dragging && g->giz_drag < 0 && cr.hovered) {
+    if (!g->dragging && g->giz_drag < 0 && cr.hovered && !g->modal) {
         if (pressed) g->dragging = (mods & CUI_MOD_SHIFT) ? 2 : ((mods & CUI_MOD_CTRL) ? 3 : 1);
         else if (cui_mouse_down(ui, CUI_MOUSE_MIDDLE))
             g->dragging = (mods & CUI_MOD_SHIFT) ? 2 : ((mods & CUI_MOD_CTRL) ? 3 : 1);  /* Blender MMB orbit */
@@ -1956,10 +2018,20 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
                             v3_scale(v3_add(bmn, bmx), 0.5f));
         }
         if (no_mods && cui_key_pressed(ui, CUI_KEY_TAB)) set_view_mode(g, edit ? VIEW_RENDER : VIEW_EDIT);
-        if (no_mods && !(mods & CUI_MOD_SHIFT)) {
+        if (g->modal) {
+            modal_update(g, m);
+            if (cui_key_pressed(ui, CUI_KEY_X)) modal_axis = modal_axis == 0 ? -1 : 0;
+            if (cui_key_pressed(ui, CUI_KEY_Y)) modal_axis = modal_axis == 1 ? -1 : 1;
+            if (cui_key_pressed(ui, CUI_KEY_Z)) modal_axis = modal_axis == 2 ? -1 : 2;
+            if (pressed || cui_key_pressed(ui, CUI_KEY_ENTER)) modal_end(g, 1);
+            else if (cui_key_pressed(ui, CUI_KEY_ESCAPE) || cui_mouse_down(ui, CUI_MOUSE_RIGHT)) modal_end(g, 0);
+        }
+        if (no_mods && !(mods & CUI_MOD_SHIFT) && !g->modal) {
             if (cui_key_pressed(ui, CUI_KEY_W)) g->gizmo_mode = GIZMO_MOVE;
             if (cui_key_pressed(ui, CUI_KEY_E)) g->gizmo_mode = GIZMO_ROTATE;
-            if (cui_key_pressed(ui, CUI_KEY_R)) g->gizmo_mode = GIZMO_SCALE;
+            if (cui_key_pressed(ui, CUI_KEY_G)) modal_begin(g, 1, m);
+            if (cui_key_pressed(ui, CUI_KEY_R)) modal_begin(g, 2, m);
+            if (cui_key_pressed(ui, CUI_KEY_S)) modal_begin(g, 3, m);
             if (cui_key_pressed(ui, CUI_KEY_DELETE) || cui_key_pressed(ui, CUI_KEY_X)) do_delete(g);
             if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) select_mesh(g, -1);
         }

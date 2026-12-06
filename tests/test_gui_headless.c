@@ -111,8 +111,8 @@ static int editing(nora_gui *g, const char *outdir) {
     mouse_to(g, x + 40, y + 30);
     mouse_button(g, 0);
     EXPECT(fabsf(s->meshes[tall].euler_deg.y) > 1.0f);
-    /* scale gizmo (R) along Y */
-    key(g, CUI_KEY_R, 0);
+    /* scale gizmo along Y (S is modal scale now) */
+    EXPECT(nora_gui_command(g, "gizmo scale") == 0);
     frames(g, 1, 0);
     EXPECT(nora_gui_gizmo_handle(g, 1, &x, &y) == 0);
     mouse_to(g, x, y);
