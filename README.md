@@ -286,6 +286,14 @@ block sets the defaults; options on the command line override them.
 
 ## GUI
 
+Blender-style viewport: MMB orbit (Shift+MMB pan, Ctrl+MMB zoom-to-cursor),
+orbit around selection, smooth view transitions (1 front / 3 right / 7 top,
+`.` frame selected, Home frame all), floor grid, Wireframe/Solid/Material
+shading modes, adaptive resolution while navigating, and workspace tabs in
+the header (switch/add-duplicate layouts, maximize viewport). Layouts panel:
+add/update/duplicate/rename/reorder/remove custom layouts; drag panel tabs to
+reposition and splitters to resize.
+
 ```sh
 nora                      # Cornell box with the glass sphere
 nora scenes/shaderball.obj

@@ -130,7 +130,18 @@ struct nora_gui {
 
     /* viewport mode and edit-mode raster */
     int view_mode;
+    int shading_mode;           /* 0 wireframe, 1 solid, 2 material preview */
     bool wireframe;
+    bool show_grid, orbit_selection;
+    float ed_scale;             /* adaptive viewport resolution while navigating */
+    double ed_ms;               /* last raster frame time */
+    int maximized;
+    bool saved_open[PANEL_COUNT];
+    /* smooth view transition (Blender-style) */
+    int view_anim;
+    double view_anim_t0;
+    float anim_yaw0, anim_pitch0, anim_dist0, anim_yaw1, anim_pitch1, anim_dist1;
+    v3 anim_target0, anim_target1;
     bool fx_shadow, fx_ao, fx_ssr, fx_bloom, fx_taa;
     nora_viewport *vp;          /* TAA history for the edit viewport */
     int gizmo_mode;
@@ -387,6 +398,41 @@ static int layout_remove(nora_gui *g, const char *name) {
     if (layouts_save(g) != 0) return -1;
     logf_(g, "layout removed: %s", name);
     return 0;
+}
+static int layout_duplicate(nora_gui *g) {
+    char name[64];
+    int n = 1;
+    if (g->active_layout < 0) return -1;
+    do {
+        snprintf(name, sizeof name, "%s.%03d", g->layouts[g->active_layout].name, n++);
+    } while (layout_find(g, name) >= 0 && n < 100);
+    return layout_add_current(g, name);
+}
+static int layout_rename(nora_gui *g, const char *name) {
+    int i = g->active_layout;
+    if (i < 0 || i >= g->nlayouts || g->layouts[i].builtin || !name || !name[0]) return -1;
+    if (layout_find(g, name) >= 0) return -1;
+    snprintf(g->layouts[i].name, sizeof g->layouts[i].name, "%s", name);
+    return layouts_save(g);
+}
+static int layout_move(nora_gui *g, int dir) {
+    int i = g->active_layout, j = i + dir;
+    gui_layout tmp;
+    if (i < 0 || j < 0 || j >= g->nlayouts) return -1;
+    tmp = g->layouts[i]; g->layouts[i] = g->layouts[j]; g->layouts[j] = tmp;
+    g->active_layout = j;
+    return layouts_save(g);
+}
+static void toggle_maximize(nora_gui *g) {
+    int i;
+    if (!g->maximized) {
+        for (i = 0; i < PANEL_COUNT; i++) { g->saved_open[i] = g->open[i]; g->open[i] = i == 0; }
+        g->maximized = 1;
+    } else {
+        for (i = 0; i < PANEL_COUNT; i++) g->open[i] = g->saved_open[i];
+        g->maximized = 0;
+    }
+    g->ed_dirty = 1;
 }
 static int panel_index(const char *name) {
     int i;
@@ -1252,7 +1298,7 @@ static int pick_at(nora_gui *g, cui_vec2 p) {
 }
 
 static void update_raster(nora_gui *g, cui_ctx *ui) {
-    int w = (int)g->vp_rect.w, h = (int)g->vp_rect.h;
+    int w = (int)(g->vp_rect.w * g->ed_scale), h = (int)(g->vp_rect.h * g->ed_scale);
     nora_raster_opts o;
     if (g->view_mode != VIEW_EDIT) return;
     if (w < 16) w = 16;
@@ -1273,14 +1319,20 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
      * ed_dirty == 2: TAA accumulation frame, keep going until converged. */
     if (g->ed_dirty == 1 && g->vp) nora_viewport_reset(g->vp);
     memset(&o, 0, sizeof o);
-    o.wireframe = g->wireframe;
+    o.wireframe = g->wireframe || g->shading_mode == 0;
     o.selected = g->sel_mesh;
-    o.effects = (g->fx_shadow ? NORA_FX_SHADOW : 0) | (g->fx_ao ? NORA_FX_AO : 0) |
-                (g->fx_ssr ? NORA_FX_SSR : 0) | (g->fx_bloom ? NORA_FX_BLOOM : 0) |
-                (g->fx_taa ? NORA_FX_TAA : 0);
+    o.effects = g->shading_mode == 2
+        ? (NORA_FX_SHADOW | NORA_FX_AO | NORA_FX_SSR | NORA_FX_BLOOM | NORA_FX_TAA)
+        : (g->fx_shadow ? NORA_FX_SHADOW : 0) | (g->fx_ao ? NORA_FX_AO : 0) |
+          (g->fx_ssr ? NORA_FX_SSR : 0) | (g->fx_bloom ? NORA_FX_BLOOM : 0) |
+          (g->fx_taa ? NORA_FX_TAA : 0);
     if (!o.effects) o.effects = NORA_FX_NONE;   /* 0 would mean "all" */
     if (!g->vp) g->vp = nora_viewport_create();
-    nora_viewport_render(g->vp, g->scene, &g->scene->cam, w, h, &o, g->ed_rgba, g->ed_depth, g->ed_ids);
+    {
+        double t0 = ntime_now();
+        nora_viewport_render(g->vp, g->scene, &g->scene->cam, w, h, &o, g->ed_rgba, g->ed_depth, g->ed_ids);
+        g->ed_ms = (ntime_now() - t0) * 1000.0;
+    }
     if (g->ed_tex) cui_image_destroy(ui, g->ed_tex);
     g->ed_tex = cui_image_create(ui, w, h, g->ed_rgba);
     g->ed_dirty = (g->fx_taa && g->vp && nora_viewport_frames(g->vp) < 16) ? 2 : 0;
@@ -1318,7 +1370,11 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->sel_light = -1;
     snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
     g->exposure = 0.0f;
-    g->view_mode = VIEW_EDIT;   /* solid editor by default; realtime/render is opt-in */
+    g->view_mode = VIEW_EDIT;
+    g->shading_mode = 1;
+    g->show_grid = true;
+    g->orbit_selection = true;
+    g->ed_scale = 1.0f;   /* solid editor by default; realtime/render is opt-in */
     g->gizmo_mode = GIZMO_MOVE;
     g->giz_drag = -1;
     g->giz_hover = -1;
@@ -1511,6 +1567,15 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (sscanf(cmd, "layout remove %511[^\n]", a) == 1) return layout_remove(g, a);
     if (!strcmp(cmd, "layout update")) return layout_update_current(g);
     if (!strcmp(cmd, "layout reset")) return layout_apply(g, "Default");
+    if (!strcmp(cmd, "layout duplicate")) return layout_duplicate(g);
+    if (sscanf(cmd, "layout rename %511[^\n]", a) == 1) return layout_rename(g, a);
+    if (!strcmp(cmd, "layout move left")) return layout_move(g, -1);
+    if (!strcmp(cmd, "layout move right")) return layout_move(g, 1);
+    if (!strcmp(cmd, "maximize")) { toggle_maximize(g); return 0; }
+    if (!strcmp(cmd, "shading wireframe")) { g->shading_mode = 0; g->ed_dirty = 1; return 0; }
+    if (!strcmp(cmd, "shading solid")) { g->shading_mode = 1; g->ed_dirty = 1; return 0; }
+    if (!strcmp(cmd, "shading material")) { g->shading_mode = 2; g->ed_dirty = 1; return 0; }
+    if (!strcmp(cmd, "grid on") || !strcmp(cmd, "grid off")) { g->show_grid = !strcmp(cmd, "grid on"); g->ed_dirty = 1; return 0; }
     if (sscanf(cmd, "panel %511[^\n]", a) == 1) {
         char *sp = strrchr(a, ' ');
         int pi;
@@ -1648,6 +1713,8 @@ typedef struct vp_paint {
     cui_texture tex;
     int w, h, fill;
     char overlay[160];
+    cui_vec2 grid[64][2];
+    int ngrid;
     gizmo_geo giz;
     int gizmo_mode, hot;
 } vp_paint;
@@ -1664,6 +1731,11 @@ static void paint_viewport(cui_ctx *ui, cui_rect r, void *user) {
             cui_rect img = { r.x + (r.w - p->w * s) * 0.5f, r.y + (r.h - p->h * s) * 0.5f, p->w * s, p->h * s };
             cui_draw_image(ui, p->tex, img, (cui_rect){ 0, 0, 1, 1 }, (cui_corners){ 0, 0, 0, 0 }, CUI_RGB(0xffffff));
         }
+    }
+    {
+        int gi;
+        for (gi = 0; gi < p->ngrid; gi++)
+            cui_draw_line(ui, p->grid[gi][0], p->grid[gi][1], 1.0f, CUI_RGBA(0xffffff22));
     }
     if (p->giz.valid) {
         int a;
@@ -1686,11 +1758,13 @@ static void paint_viewport(cui_ctx *ui, cui_rect r, void *user) {
 static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
     static const char *const modes[] = { "Edit", "Render" };
     static const char *const gizmos[] = { "Move (W)", "Rotate (E)", "Scale (R)" };
+    static const char *const shading[] = { "Wireframe", "Solid", "Material" };
     int mode = g->view_mode;
     cui_row(ui, .gap = 8, .pad = 4, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
         if (cui_segmented(ui, "viewmode", modes, 2, &mode)) set_view_mode(g, mode);
         if (g->view_mode == VIEW_EDIT) {
-            if (cui_switch(ui, "Wireframe", &g->wireframe)) g->ed_dirty = 1;
+            if (cui_segmented(ui, "shading", shading, 3, &g->shading_mode)) g->ed_dirty = 1;
+            if (cui_switch(ui, "Grid", &g->show_grid)) g->ed_dirty = 1;
             cui_segmented(ui, "gizmo", gizmos, 3, &g->gizmo_mode);
         } else if (g->render && g->render_kind == 2) {
             if (nora_render_is_running(g->render)) {
@@ -1700,6 +1774,33 @@ static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
             }
         }
     }
+}
+
+/* Blender-style smooth view transition to a yaw/pitch/dist/target. */
+static void view_animate_to(nora_gui *g, float yaw, float pitch, float dist, v3 target) {
+    g->view_anim = 1;
+    g->view_anim_t0 = ntime_now();
+    g->anim_yaw0 = g->yaw; g->anim_pitch0 = g->pitch; g->anim_dist0 = g->dist;
+    g->anim_target0 = g->target;
+    /* shortest yaw path */
+    while (yaw - g->yaw > 3.14159f) yaw -= 6.28318f;
+    while (yaw - g->yaw < -3.14159f) yaw += 6.28318f;
+    g->anim_yaw1 = yaw; g->anim_pitch1 = pitch; g->anim_dist1 = dist;
+    g->anim_target1 = target;
+}
+static void view_anim_step(nora_gui *g) {
+    double t;
+    float k;
+    if (!g->view_anim) return;
+    t = (ntime_now() - g->view_anim_t0) / 0.25;
+    if (t >= 1.0) { t = 1.0; g->view_anim = 0; }
+    k = (float)(t * t * (3.0 - 2.0 * t));   /* smoothstep */
+    g->yaw = g->anim_yaw0 + (g->anim_yaw1 - g->anim_yaw0) * k;
+    g->pitch = g->anim_pitch0 + (g->anim_pitch1 - g->anim_pitch0) * k;
+    g->dist = expf(logf(fmaxf(g->anim_dist0, 1e-4f)) +
+                   (logf(fmaxf(g->anim_dist1, 1e-4f)) - logf(fmaxf(g->anim_dist0, 1e-4f))) * k);
+    g->target = v3_lerp(g->anim_target0, g->anim_target1, k);
+    camera_changed(g);
 }
 
 static void viewport_panel(nora_gui *g, cui_ctx *ui) {
@@ -1718,8 +1819,41 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         vp.giz = g->giz;
         vp.gizmo_mode = g->gizmo_mode;
         vp.hot = g->giz_drag >= 0 ? g->giz_drag : g->giz_hover;
-        snprintf(vp.overlay, sizeof vp.overlay, "edit  %d objects%s%s", nora_scene_live_mesh_count(g->scene),
+        snprintf(vp.overlay, sizeof vp.overlay, "edit  %d objects  %.1f ms%s%s%s",
+                 nora_scene_live_mesh_count(g->scene), g->ed_ms,
+                 g->ed_scale < 1.0f ? "  (adaptive res)" : "",
                  g->sel_mesh >= 0 ? "  selected: " : "", g->sel_mesh >= 0 ? g->scene->meshes[g->sel_mesh].name : "");
+        if (g->show_grid && g->vp_rect.w > 10) {
+            /* Blender-style floor grid + axes, projected over the raster */
+            v3 bmn, bmx;
+            float ext, step;
+            int gi;
+            nora_scene_bounds(g->scene, &bmn, &bmx);
+            ext = fmaxf(bmx.x - bmn.x, bmx.z - bmn.z);
+            step = powf(10.0f, floorf(log10f(fmaxf(ext, 1e-3f)))) * 0.5f;
+            vp.ngrid = 0;
+            for (gi = -10; gi <= 10 && vp.ngrid < 62; gi++) {
+                float a = gi * step;
+                v3 p1 = v3_make(g->target.x + a, bmn.y, g->target.z - 10 * step);
+                v3 p2 = v3_make(g->target.x + a, bmn.y, g->target.z + 10 * step);
+                v3 p3 = v3_make(g->target.x - 10 * step, bmn.y, g->target.z + a);
+                v3 p4 = v3_make(g->target.x + 10 * step, bmn.y, g->target.z + a);
+                float x1, y1, x2, y2;
+                if (nora_project(&g->scene->cam, (int)g->vp_rect.w, (int)g->vp_rect.h, p1, &x1, &y1, NULL) &&
+                    nora_project(&g->scene->cam, (int)g->vp_rect.w, (int)g->vp_rect.h, p2, &x2, &y2, NULL)) {
+                    vp.grid[vp.ngrid][0] = (cui_vec2){ g->vp_rect.x + x1, g->vp_rect.y + y1 };
+                    vp.grid[vp.ngrid][1] = (cui_vec2){ g->vp_rect.x + x2, g->vp_rect.y + y2 };
+                    vp.ngrid++;
+                }
+                if (vp.ngrid < 62 &&
+                    nora_project(&g->scene->cam, (int)g->vp_rect.w, (int)g->vp_rect.h, p3, &x1, &y1, NULL) &&
+                    nora_project(&g->scene->cam, (int)g->vp_rect.w, (int)g->vp_rect.h, p4, &x2, &y2, NULL)) {
+                    vp.grid[vp.ngrid][0] = (cui_vec2){ g->vp_rect.x + x1, g->vp_rect.y + y1 };
+                    vp.grid[vp.ngrid][1] = (cui_vec2){ g->vp_rect.x + x2, g->vp_rect.y + y2 };
+                    vp.ngrid++;
+                }
+            }
+        }
     } else {
         vp.tex = g->tex; vp.w = g->tex_w; vp.h = g->tex_h;
         vp.hot = -1;
@@ -1756,14 +1890,33 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
     /* camera controls */
     if (!g->dragging && g->giz_drag < 0 && cr.hovered) {
         if (pressed) g->dragging = (mods & CUI_MOD_SHIFT) ? 2 : ((mods & CUI_MOD_CTRL) ? 3 : 1);
-        else if (cui_mouse_down(ui, CUI_MOUSE_MIDDLE)) g->dragging = 2;
+        else if (cui_mouse_down(ui, CUI_MOUSE_MIDDLE))
+            g->dragging = (mods & CUI_MOD_SHIFT) ? 2 : ((mods & CUI_MOD_CTRL) ? 3 : 1);  /* Blender MMB orbit */
         else if (cui_mouse_down(ui, CUI_MOUSE_RIGHT)) g->dragging = 3;
-        if (g->dragging) g->drag_last = m;
+        if (g->dragging) {
+            g->drag_last = m;
+            g->view_anim = 0;
+            if (g->dragging == 1 && g->orbit_selection && g->sel_mesh >= 0 &&
+                g->sel_mesh < g->scene->nmeshes) {
+                /* orbit around selection: retarget, keep camera position */
+                v3 c = nora_mesh_center(&g->scene->meshes[g->sel_mesh]);
+                g->dist = v3_len(v3_sub(g->scene->cam.pos, c));
+                g->target = c;
+                cam_from_scene(g);
+                g->target = c;
+            }
+        }
     }
     if (g->dragging) {
         int held = left || cui_mouse_down(ui, CUI_MOUSE_MIDDLE) || cui_mouse_down(ui, CUI_MOUSE_RIGHT);
         float dx = m.x - g->drag_last.x, dy = m.y - g->drag_last.y;
-        if (!held) g->dragging = 0;
+        if (!held) {
+            g->dragging = 0;
+            if (g->ed_scale < 1.0f) { g->ed_scale = 1.0f; g->ed_dirty = 1; }  /* full res on release */
+        } else if (edit && g->ed_scale == 1.0f && g->ed_ms > 24.0) {
+            g->ed_scale = 0.5f;   /* adaptive resolution while navigating */
+            g->ed_dirty = 1;
+        }
         else if (!g->click_pending && (dx != 0 || dy != 0)) {
             if (g->dragging == 1) {
                 g->yaw -= dx * 0.008f;
@@ -1775,7 +1928,20 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
                 float k = g->dist * 0.0015f;
                 g->target = v3_add(g->target, v3_add(v3_scale(rt, -dx * k), v3_scale(up, dy * k)));
             } else {
-                g->dist *= expf(dy * 0.01f);
+                /* zoom to cursor: move target toward the cursor ray point */
+                float f = expf(dy * 0.01f);
+                v3 fwd = v3_norm(v3_sub(g->scene->cam.target, g->scene->cam.pos));
+                v3 rt = v3_norm(v3_cross(fwd, v3_make(0, 1, 0)));
+                v3 up = v3_cross(rt, fwd);
+                float nx = g->vp_rect.w > 0 ? (2.0f * (m.x - g->vp_rect.x) / g->vp_rect.w - 1.0f) : 0.0f;
+                float ny = g->vp_rect.h > 0 ? (1.0f - 2.0f * (m.y - g->vp_rect.y) / g->vp_rect.h) : 0.0f;
+                float th = tanf(0.5f * g->scene->cam.vfov_deg * 3.14159f / 180.0f);
+                float aspect = g->vp_rect.h > 0 ? g->vp_rect.w / g->vp_rect.h : 1.0f;
+                v3 hit = v3_add(g->target, v3_add(v3_scale(rt, nx * th * aspect * g->dist),
+                                                  v3_scale(up, ny * th * g->dist)));
+                g->target = v3_lerp(hit, g->target, f);
+                g->dist *= f;
+                if (g->dist < 1e-3f) g->dist = 1e-3f;
             }
             g->drag_last = m;
             camera_changed(g);
@@ -1791,6 +1957,21 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         if (cui_key_pressed(ui, CUI_KEY_UP)) { g->pitch = nclampf(g->pitch + 0.08f, -1.5f, 1.5f); camera_changed(g); }
         if (cui_key_pressed(ui, CUI_KEY_DOWN)) { g->pitch = nclampf(g->pitch - 0.08f, -1.5f, 1.5f); camera_changed(g); }
         if (no_mods && cui_key_pressed(ui, CUI_KEY_F)) { nora_scene_frame_camera(g->scene); cam_from_scene(g); camera_changed(g); }
+        if (no_mods && cui_key_pressed(ui, CUI_KEY_1)) view_animate_to(g, 0.0f, 0.0f, g->dist, g->target);        /* front */
+        if (no_mods && cui_key_pressed(ui, CUI_KEY_3)) view_animate_to(g, 1.5708f, 0.0f, g->dist, g->target);   /* right */
+        if (no_mods && cui_key_pressed(ui, CUI_KEY_7)) view_animate_to(g, g->yaw, 1.45f, g->dist, g->target);    /* top */
+        if (no_mods && cui_key_pressed(ui, CUI_KEY_PERIOD) && g->sel_mesh >= 0) {
+            v3 c = nora_mesh_center(&g->scene->meshes[g->sel_mesh]);
+            v3 bmn, bmx;
+            nora_mesh_world_bounds(g->scene, g->sel_mesh, &bmn, &bmx);
+            view_animate_to(g, g->yaw, g->pitch, fmaxf(v3_len(v3_sub(bmx, bmn)) * 1.8f, 0.1f), c);
+        }
+        if (no_mods && cui_key_pressed(ui, CUI_KEY_HOME)) {
+            v3 bmn, bmx;
+            nora_scene_bounds(g->scene, &bmn, &bmx);
+            view_animate_to(g, g->yaw, g->pitch, fmaxf(v3_len(v3_sub(bmx, bmn)) * 1.2f, 0.1f),
+                            v3_scale(v3_add(bmn, bmx), 0.5f));
+        }
         if (no_mods && cui_key_pressed(ui, CUI_KEY_TAB)) set_view_mode(g, edit ? VIEW_RENDER : VIEW_EDIT);
         if (no_mods && !(mods & CUI_MOD_SHIFT)) {
             if (cui_key_pressed(ui, CUI_KEY_W)) g->gizmo_mode = GIZMO_MOVE;
@@ -2447,7 +2628,7 @@ static void layouts_panel(nora_gui *g, cui_ctx *ui) {
         cui_icon(ui, CUI_ICON_LAYOUT_DASHBOARD, 16, CUI_COLOR_ACCENT);
         cui_heading(ui, "Layouts", 4);
     }
-    cui_muted(ui, "Drag panel tabs and splitters to customize. Add saves the current arrangement; custom layouts persist between runs.");
+    cui_muted(ui, "Drag panel tabs to reposition, drag splitters between panels to resize. Add saves the current arrangement; custom layouts persist between runs.");
     cui_input(ui, "layout_name", g->layout_name, sizeof g->layout_name, .label = "New layout name");
     cui_row(ui, .gap = 6) {
         if (cui_button(ui, "Add layout", .icon = CUI_ICON_PLUS, .size = CUI_SIZE_SM))
@@ -2457,6 +2638,14 @@ static void layouts_panel(nora_gui *g, cui_ctx *ui) {
             layout_update_current(g);
         if (cui_button(ui, "Reset", .icon = CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM))
             layout_apply(g, "Default");
+    }
+    cui_row(ui, .gap = 6) {
+        if (cui_button(ui, "Duplicate active", .icon = CUI_ICON_COPY, .size = CUI_SIZE_SM)) layout_duplicate(g);
+        if (cui_button(ui, "Rename active", .size = CUI_SIZE_SM,
+                       .disabled = g->active_layout < 0 || g->layouts[g->active_layout].builtin))
+            layout_rename(g, g->layout_name);
+        if (cui_button(ui, "< Move", .size = CUI_SIZE_SM)) layout_move(g, -1);
+        if (cui_button(ui, "Move >", .size = CUI_SIZE_SM)) layout_move(g, 1);
     }
     cui_separator(ui);
     cui_label(ui, "Saved layouts");
@@ -2629,13 +2818,25 @@ void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
     if (nora_gui_is_rendering(g)) { cui_request_wakeup(ui, 0.25f); g->was_running = 1; }
     else if (g->was_running) { update_texture(g, ui, 1); g->was_running = 0; }   /* final state of a finished or paused render */
     if (g->hot_reload) cui_request_wakeup(ui, 0.5f);
-    if (g->dragging || g->giz_drag >= 0 || g->click_pending) cui_request_wakeup(ui, 0.03f);
+    view_anim_step(g);
+    if (g->dragging || g->giz_drag >= 0 || g->click_pending || g->view_anim) cui_request_wakeup(ui, 0.016f);
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
         menu_bar(g, ui);
         cui_row(ui, .gap = 10, .pad_x = 12, .pad_y = 6, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
             cui_icon(ui, CUI_ICON_SPARKLES, 18, CUI_COLOR_ACCENT);
             cui_text(ui, "Nora", .font = CUI_FONT_MEDIUM, .size = 15);
             cui_text(ui, g->scene_file[0] ? nora_path_base(g->scene_file) : g->scene->name, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+            /* Blender-style workspace tabs: switch / add / remove layouts */
+            for (i = 0; i < g->nlayouts; i++) {
+                cui_push_id_int(ui, 40000 + i);
+                if (cui_button(ui, g->layouts[i].name, .size = CUI_SIZE_SM,
+                               .variant = i == g->active_layout ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST))
+                    layout_apply(g, g->layouts[i].name);
+                cui_pop_id(ui);
+            }
+            if (cui_button(ui, "+", .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST)) layout_duplicate(g);
+            if (cui_button(ui, g->maximized ? "Restore" : "Maximize", .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST))
+                toggle_maximize(g);
             cui_spacer(ui);
             if (g->render) cui_progress(ui, nora_render_progress(g->render), .width = CUI_PX(160));
             if (cui_button(ui, "Render", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLAY, .size = CUI_SIZE_SM)) nora_gui_command(g, "render");

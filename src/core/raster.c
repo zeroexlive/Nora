@@ -11,6 +11,7 @@
  * a documented frame budget in docs/MLT-ROADMAP.md. MIT License. */
 #include "raster.h"
 #include "image.h"
+#include "nthread.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -59,6 +60,7 @@ enum { GB_ALB = 0, GB_NRM = 3, GB_WORLD = 6, GB_F0 = 9, GB_EMIS = 12,
 
 #define SHADOW_RES 512
 
+typedef struct raster_scratch { float *gbuf, *color, *ao; size_t cap; } raster_scratch;
 typedef struct rctx {
     const nora_scene *s;
     cam_xf c;
@@ -69,6 +71,7 @@ typedef struct rctx {
     float *gbuf;
     float *color;               /* linear HDR, 3 per pixel */
     float *ao;
+    float *ssr_base;
     float diag;                 /* scene bounds diagonal */
     /* shadow map: orthographic from the key light, depth = distance toward it */
     float *shadow;
@@ -77,6 +80,30 @@ typedef struct rctx {
 } rctx;
 
 static float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (by - ay) * (px - ax); }
+
+/* Row-band parallelism for the per-pixel passes (shade/SSR/finalize/AO).
+ * The triangle fill stays serial (depth races); everything after it is
+ * embarrassingly parallel by rows. */
+typedef void (*row_fn)(void *ctx, int y0, int y1);
+typedef struct row_job { row_fn fn; void *ctx; int y0, y1; } row_job;
+static void row_job_run(void *arg) { row_job *j = (row_job *)arg; j->fn(j->ctx, j->y0, j->y1); }
+static void parallel_rows(row_fn fn, void *ctx, int h) {
+    int nt = nthread_cpu_count(), i, chunk;
+    nthread th[7];
+    row_job jobs[8];
+    if (nt > 8) nt = 8;
+    if (nt <= 1 || h < 64) { fn(ctx, 0, h); return; }
+    chunk = (h + nt - 1) / nt;
+    for (i = 0; i < nt; i++) {
+        jobs[i].fn = fn; jobs[i].ctx = ctx;
+        jobs[i].y0 = i * chunk; jobs[i].y1 = jobs[i].y0 + chunk;
+        if (jobs[i].y1 > h) jobs[i].y1 = h;
+    }
+    for (i = 1; i < nt; i++)
+        if (nthread_start(&th[i - 1], row_job_run, &jobs[i]) != 0) { jobs[i].y0 = jobs[i].y1 = 0; fn(ctx, i * chunk, jobs[i].y1 > h ? h : i * chunk + chunk); }
+    fn(ctx, jobs[0].y0, jobs[0].y1);
+    for (i = 1; i < nt; i++) if (jobs[i].y1 > jobs[i].y0) nthread_join(&th[i - 1]);
+}
 
 static v3 ggx_spec(v3 n, v3 v, v3 l, v3 f0, float roughness) {
     float ndl = v3_dot(n, l), ndv = v3_dot(n, v);
@@ -337,9 +364,10 @@ static void compute_ao(rctx *r) {
 
 /* ------------------------------------------------------------ shading */
 
-static void shade_pass(rctx *r) {
+static void shade_rows(void *ctx, int y0, int y1) {
+    rctx *r = (rctx *)ctx;
     int x, y, has_env = nora_scene_has_env(r->s);
-    for (y = 0; y < r->h; y++)
+    for (y = y0; y < y1; y++)
         for (x = 0; x < r->w; x++) {
             size_t i = (size_t)y * r->w + x;
             float *g = r->gbuf + i * GB_STRIDE;
@@ -379,16 +407,15 @@ static void shade_pass(rctx *r) {
             r->color[i * 3] = col.x; r->color[i * 3 + 1] = col.y; r->color[i * 3 + 2] = col.z;
         }
 }
+static void shade_pass(rctx *r) { parallel_rows(shade_rows, r, r->h); }
 
 /* ------------------------------------------- screen-space reflections */
 
-static void ssr_pass(rctx *r) {
+static void ssr_rows(void *ctx, int y0, int y1) {
+    rctx *r = (rctx *)ctx;
+    float *base = r->ssr_base;
     int x, y;
-    size_t npix = (size_t)r->w * r->h;
-    float *base = (float *)malloc(sizeof(float) * npix * 3);
-    if (!base) return;
-    memcpy(base, r->color, sizeof(float) * npix * 3);
-    for (y = 0; y < r->h; y++)
+    for (y = y0; y < y1; y++)
         for (x = 0; x < r->w; x++) {
             size_t i = (size_t)y * r->w + x;
             const float *g = r->gbuf + i * GB_STRIDE;
@@ -457,7 +484,15 @@ static void ssr_pass(rctx *r) {
                 }
             }
         }
-    free(base);
+}
+static void ssr_pass(rctx *r) {
+    size_t npix = (size_t)r->w * r->h;
+    r->ssr_base = (float *)malloc(sizeof(float) * npix * 3);
+    if (!r->ssr_base) return;
+    memcpy(r->ssr_base, r->color, sizeof(float) * npix * 3);
+    parallel_rows(ssr_rows, r, r->h);
+    free(r->ssr_base);
+    r->ssr_base = NULL;
 }
 
 /* ------------------------------------------------------- finalisation */
@@ -466,7 +501,44 @@ static float aces(float c) {
     c = fmaxf(c, 0.0f) * 1.15f;
     return nclampf(c * (2.51f * c + 0.03f) / (c * (2.43f * c + 0.59f) + 0.14f), 0.0f, 1.0f);
 }
-static unsigned char to8(float c) { return (unsigned char)(nclampf(nora_linear_to_srgb(aces(c)), 0, 1) * 255.0f + 0.5f); }
+static unsigned char to8(float c) {
+    /* 4096-entry LUT over [0,4] for ACES+sRGB; powf per channel was a
+     * measurable slice of every viewport frame. */
+    static unsigned char lut[4096];
+    static int lut_ready = 0;
+    int i;
+    if (!lut_ready) {
+        for (i = 0; i < 4096; i++) {
+            float v = (float)i / 1024.0f;
+            lut[i] = (unsigned char)(nclampf(nora_linear_to_srgb(aces(v)), 0, 1) * 255.0f + 0.5f);
+        }
+        lut_ready = 1;
+    }
+    if (!(c > 0.0f)) return lut[0];
+    i = (int)(c * 1024.0f);
+    return lut[i > 4095 ? 4095 : i];
+}
+
+typedef struct fin_ctx { const float *color; const float *bloom; int w, bw, bh; unsigned char *rgba; } fin_ctx;
+static void finalize_rows(void *ctx, int y0, int y1) {
+    fin_ctx *fc = (fin_ctx *)ctx;
+    int x, y;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < fc->w; x++) {
+            size_t i = (size_t)y * fc->w + x;
+            float c[3] = { fc->color[i * 3], fc->color[i * 3 + 1], fc->color[i * 3 + 2] };
+            if (fc->bloom) {
+                int bx = x / 4, by = y / 4;
+                const float *b;
+                if (bx >= fc->bw) bx = fc->bw - 1;
+                if (by >= fc->bh) by = fc->bh - 1;
+                b = fc->bloom + ((size_t)by * fc->bw + bx) * 3;
+                c[0] += b[0] * 0.55f; c[1] += b[1] * 0.55f; c[2] += b[2] * 0.55f;
+            }
+            fc->rgba[i * 4] = to8(c[0]); fc->rgba[i * 4 + 1] = to8(c[1]);
+            fc->rgba[i * 4 + 2] = to8(c[2]); fc->rgba[i * 4 + 3] = 255;
+        }
+}
 
 /* bloom (bright-pass, quarter-res blur) + ACES + sRGB into rgba */
 static void finalize(const float *color, int w, int h, int effects, unsigned char *rgba) {
@@ -512,17 +584,12 @@ static void finalize(const float *color, int w, int h, int effects, unsigned cha
         }
         free(tmp);
     }
-    for (i = 0; i < npix; i++) {
-        float c[3] = { color[i * 3], color[i * 3 + 1], color[i * 3 + 2] };
-        if (bloom) {
-            int bx = (int)(i % (size_t)w) / 4, by = (int)(i / (size_t)w) / 4;
-            if (bx >= bw) bx = bw - 1;
-            if (by >= bh) by = bh - 1;
-            const float *b = bloom + ((size_t)by * bw + bx) * 3;
-            c[0] += b[0] * 0.55f; c[1] += b[1] * 0.55f; c[2] += b[2] * 0.55f;
-        }
-        rgba[i * 4] = to8(c[0]); rgba[i * 4 + 1] = to8(c[1]); rgba[i * 4 + 2] = to8(c[2]); rgba[i * 4 + 3] = 255;
+    {
+        fin_ctx fc;
+        fc.color = color; fc.bloom = bloom; fc.w = w; fc.bw = bw; fc.bh = bh; fc.rgba = rgba;
+        parallel_rows(finalize_rows, &fc, h);
     }
+    (void)npix; (void)i;
     free(bloom);
 }
 
@@ -547,7 +614,7 @@ static void draw_line(const rctx *r, unsigned char *rgba, float ax, float ay, fl
 /* Renders one linear HDR frame; caller frees *out_color. */
 static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int h,
                          const nora_raster_opts *o, float jx, float jy,
-                         float *depth, int *ids, float **out_color) {
+                         float *depth, int *ids, float **out_color, raster_scratch *scratch) {
     rctx r;
     int t, k, drawn = 0, sel = o ? o->selected : -1;
     float nearz;
@@ -557,10 +624,24 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     memset(&r, 0, sizeof r);
     r.s = s; r.w = w; r.h = h; r.depth = depth; r.ids = ids;
     r.effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
-    r.gbuf = (float *)calloc(npix * GB_STRIDE, sizeof(float));
-    r.color = (float *)calloc(npix * 3, sizeof(float));
-    r.ao = (float *)malloc(sizeof(float) * npix);
-    if (!r.gbuf || !r.color || !r.ao) { free(r.gbuf); free(r.color); free(r.ao); return 0; }
+    if (scratch) {
+        if (scratch->cap < npix) {
+            free(scratch->gbuf); free(scratch->color); free(scratch->ao);
+            scratch->gbuf = (float *)malloc(sizeof(float) * npix * GB_STRIDE);
+            scratch->color = (float *)malloc(sizeof(float) * npix * 3);
+            scratch->ao = (float *)malloc(sizeof(float) * npix);
+            scratch->cap = (scratch->gbuf && scratch->color && scratch->ao) ? npix : 0;
+        }
+        r.gbuf = scratch->gbuf; r.color = scratch->color; r.ao = scratch->ao;
+    } else {
+        r.gbuf = (float *)malloc(sizeof(float) * npix * GB_STRIDE); /* depth-gated reads */
+        r.color = (float *)malloc(sizeof(float) * npix * 3); /* background fills all */
+        r.ao = (float *)malloc(sizeof(float) * npix);
+    }
+    if (!r.gbuf || !r.color || !r.ao) {
+        if (!scratch) { free(r.gbuf); free(r.color); free(r.ao); }
+        return 0;
+    }
     cam_setup(&r.c, cam, w, h);
     r.c.jx = jx; r.c.jy = jy;
     r.key = v3_norm(v3_add(v3_add(v3_scale(r.c.f, -0.55f), v3_scale(r.c.u, 0.75f)), v3_scale(r.c.r, -0.35f)));
@@ -627,7 +708,8 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     if (r.effects & NORA_FX_SSR) ssr_pass(&r);
     /* wireframe / selection edges are drawn by the caller over the
      * finalised image, using this depth buffer */
-    free(r.gbuf); free(r.ao); free(r.shadow);
+    if (!scratch) { free(r.gbuf); free(r.ao); }
+    free(r.shadow);
     *out_color = r.color;
     (void)nearz;
     return drawn;
@@ -676,7 +758,7 @@ int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const
         depth = own_depth;
         if (!depth) return 0;
     }
-    drawn = render_linear(s, cam, w, h, o, 0.0f, 0.0f, depth, ids, &color);
+    drawn = render_linear(s, cam, w, h, o, 0.0f, 0.0f, depth, ids, &color, NULL);
     if (color) {
         finalize(color, w, h, effects, rgba);
         draw_edges(s, cam, w, h, o, rgba, depth);
@@ -691,6 +773,7 @@ int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const
 #define TAA_MAX_FRAMES 16
 
 struct nora_viewport {
+    raster_scratch scratch;
     float *history;             /* linear HDR average, 3 per pixel */
     int w, h, frames;
     /* signature of the last frame; any change resets accumulation */
@@ -706,6 +789,7 @@ nora_viewport *nora_viewport_create(void) { return (nora_viewport *)calloc(1, si
 void nora_viewport_destroy(nora_viewport *vp) {
     if (!vp) return;
     free(vp->history);
+    free(vp->scratch.gbuf); free(vp->scratch.color); free(vp->scratch.ao);
     free(vp);
 }
 
@@ -754,7 +838,7 @@ int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_came
         jx = halton(vp->frames + 1, 2) - 0.5f;
         jy = halton(vp->frames + 1, 3) - 0.5f;
     }
-    drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color);
+    drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color, &vp->scratch);
     if (color) {
         npix = (size_t)w * h;
         if ((effects & NORA_FX_TAA) && vp->history) {
@@ -773,7 +857,7 @@ int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_came
             finalize(color, w, h, effects, rgba);
         }
         draw_edges(s, cam, w, h, o, rgba, depth);
-        free(color);
+        /* color is vp->scratch.color, reused next frame */
     }
     free(own_depth);
     return drawn;
