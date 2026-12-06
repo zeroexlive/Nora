@@ -11,7 +11,10 @@
 #include <pxr/base/tf/type.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/value.h>
+#include <pxr/imaging/hd/basisCurves.h>
+#include <pxr/imaging/hd/basisCurvesTopology.h>
 #include <pxr/imaging/hd/camera.h>
+#include <pxr/imaging/hd/volume.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/enums.h>
 #include <pxr/imaging/hd/instancer.h>
@@ -164,6 +167,14 @@ struct HdNoraMaterial final : public HdMaterial {
                 resource.UncheckedGet<HdMaterialNetworkMap>();
             for (auto const &entry : map.map) {
                 for (HdMaterialNode const &node : entry.second.nodes) {
+                    if (node.identifier == TfToken("UsdUVTexture")) {
+                        for (auto const &param : node.parameters)
+                            if (param.first == TfToken("file") &&
+                                param.second.IsHolding<SdfAssetPath>())
+                                diffuse_texture =
+                                    param.second.UncheckedGet<SdfAssetPath>().GetAssetPath();
+                        continue;
+                    }
                     if (node.identifier != TfToken("UsdPreviewSurface") &&
                         node.identifier != TfToken("ND_standard_surface_surfaceshader"))
                         continue;
@@ -206,6 +217,7 @@ struct HdNoraMaterial final : public HdMaterial {
     float ior = 1.5f;
     float opacity = 1.0f;
     bool has_diffuse = false;
+    std::string diffuse_texture;
 };
 
 /* ----------------------------------------------------------------- light */
@@ -247,6 +259,68 @@ struct HdNoraLight final : public HdLight {
     float height = 1.0f;
     float radius = 0.5f;
     float angle = 0.53f;
+    bool visible = true;
+};
+
+/* ----------------------------------------------------------- basis curves */
+struct HdNoraCurves final : public HdBasisCurves {
+    explicit HdNoraCurves(SdfPath const &id) : HdBasisCurves(id) {}
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::AllDirty;
+    }
+    void Sync(HdSceneDelegate *delegate, HdRenderParam *,
+              HdDirtyBits *dirtyBits, TfToken const &) override {
+        SdfPath const &id = GetId();
+        topology = delegate->GetBasisCurvesTopology(id);
+        VtValue points = GetPrimvar(delegate, HdTokens->points);
+        if (points.IsHolding<VtVec3fArray>())
+            this->points = points.UncheckedGet<VtVec3fArray>();
+        VtValue widths = GetPrimvar(delegate, HdTokens->widths);
+        if (widths.IsHolding<VtFloatArray>())
+            this->widths = widths.UncheckedGet<VtFloatArray>();
+        VtValue color = GetPrimvar(delegate, HdTokens->displayColor);
+        if (color.IsHolding<VtVec3fArray>() &&
+            !color.UncheckedGet<VtVec3fArray>().empty())
+            display_color = color.UncheckedGet<VtVec3fArray>()[0];
+        transform = delegate->GetTransform(id);
+        material_id = delegate->GetMaterialId(id);
+        visible = delegate->GetVisible(id);
+        *dirtyBits = HdChangeTracker::Clean;
+    }
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const &, HdDirtyBits *dirtyBits) override {
+        *dirtyBits |= HdChangeTracker::AllDirty;
+    }
+public:
+    HdBasisCurvesTopology topology;
+    VtVec3fArray points;
+    VtFloatArray widths;
+    GfMatrix4d transform{1.0};
+    SdfPath material_id;
+    GfVec3f display_color{0.8f, 0.8f, 0.8f};
+    bool visible = true;
+};
+
+/* ----------------------------------------------------------------- volume */
+struct HdNoraVolume final : public HdVolume {
+    explicit HdNoraVolume(SdfPath const &id) : HdVolume(id) {}
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::AllDirty;
+    }
+    void Sync(HdSceneDelegate *delegate, HdRenderParam *,
+              HdDirtyBits *dirtyBits, TfToken const &) override {
+        transform = delegate->GetTransform(GetId());
+        visible = delegate->GetVisible(GetId());
+        *dirtyBits = HdChangeTracker::Clean;
+    }
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const &, HdDirtyBits *dirtyBits) override {
+        *dirtyBits |= HdChangeTracker::AllDirty;
+    }
+public:
+    GfMatrix4d transform{1.0};
     bool visible = true;
 };
 
@@ -322,6 +396,8 @@ struct HdNoraRenderDelegate::Impl {
     std::map<SdfPath, HdNoraMaterial *> materials;
     std::map<SdfPath, HdNoraLight *> lights;
     std::map<SdfPath, HdCamera *> cameras;
+    std::map<SdfPath, HdNoraCurves *> curves;
+    std::map<SdfPath, HdNoraVolume *> volumes;
 };
 
 namespace {
@@ -347,6 +423,9 @@ int add_material(nora_scene *scene, HdNoraMesh const *mesh,
             mat.type = NORA_MAT_DIELECTRIC;
         }
     }
+    if (material && !material->diffuse_texture.empty())
+        mat.color_tex = nora_scene_load_texture(
+            scene, material->diffuse_texture.c_str());
     return nora_scene_add_material(scene, &mat);
 }
 
@@ -470,6 +549,66 @@ nora_scene *build_scene(HdNoraRenderDelegate::Impl *impl,
         } else {
             for (GfMatrix4d const &instance : mesh->instance_transforms)
                 add_mesh_instance(scene, mesh, mat, instance * mesh->transform);
+        }
+    }
+    for (auto const &entry : impl->curves) {
+        HdNoraCurves const *curves = entry.second;
+        if (!curves->visible || curves->points.size() < 2) continue;
+        nora_material mat;
+        nora_material_default(&mat, curves->GetId().GetName().c_str());
+        mat.type = NORA_MAT_HAIR;
+        mat.color = to_v3(curves->display_color);
+        auto found = impl->materials.find(curves->material_id);
+        if (found != impl->materials.end() && found->second->has_diffuse)
+            mat.color = to_v3(found->second->diffuse);
+        int mat_index = nora_scene_add_material(scene, &mat);
+        int mesh_index = nora_scene_add_mesh(
+            scene, curves->GetId().GetName().c_str(), scene->ntris, 0);
+        VtIntArray const &counts = curves->topology.GetCurveVertexCounts();
+        size_t base = 0;
+        for (int count : counts) {
+            for (int i = 0; i + 1 < count &&
+                            base + i + 1 < curves->points.size(); i++) {
+                GfVec3f pa = curves->points[base + i];
+                GfVec3f pb = curves->points[base + i + 1];
+                v3 a = to_v3(curves->transform.Transform(GfVec3d(pa[0], pa[1], pa[2])));
+                v3 b = to_v3(curves->transform.Transform(GfVec3d(pb[0], pb[1], pb[2])));
+                float w = curves->widths.empty() ? 0.01f
+                    : curves->widths[std::min(base + i, curves->widths.size() - 1)] * 0.5f;
+                v3 axis = v3_norm(v3_sub(b, a));
+                v3 side = v3_norm(v3_cross(axis, v3_make(0, 1, 0)));
+                if (v3_len(side) < 0.1f) side = v3_make(1, 0, 0);
+                side = v3_scale(side, w);
+                int p0 = scene->npos;
+                nora_scene_add_pos(scene, v3_sub(a, side));
+                nora_scene_add_pos(scene, v3_add(a, side));
+                nora_scene_add_pos(scene, v3_add(b, side));
+                nora_scene_add_pos(scene, v3_sub(b, side));
+                for (int tri_i = 0; tri_i < 2; tri_i++) {
+                    nora_tri tri{};
+                    tri.v[0] = p0; tri.v[1] = p0 + 1 + tri_i; tri.v[2] = p0 + 2 + tri_i > p0 + 3 ? p0 : p0 + 2 + tri_i;
+                    if (tri_i == 1) { tri.v[0] = p0; tri.v[1] = p0 + 2; tri.v[2] = p0 + 3; }
+                    tri.n[0] = tri.n[1] = tri.n[2] = -1;
+                    tri.t[0] = tri.t[1] = tri.t[2] = -1;
+                    tri.mat = mat_index;
+                    tri.mesh = mesh_index;
+                    nora_scene_add_tri(scene, &tri);
+                }
+            }
+            base += static_cast<size_t>(count);
+        }
+        if (mesh_index >= 0)
+            scene->meshes[mesh_index].tri_count =
+                scene->ntris - scene->meshes[mesh_index].first_tri;
+    }
+    for (auto const &entry : impl->volumes) {
+        if (!entry.second->visible) continue;
+        /* Volume prim -> homogeneous participating medium (density field
+         * sampling stays with OpenVDB import in the standalone renderer). */
+        if (scene->medium_ss <= 0.0f) {
+            scene->medium_ss = 0.35f;
+            scene->medium_sa = 0.05f;
+            scene->medium_g = 0.2f;
         }
     }
     for (auto const &entry : impl->lights) add_light(scene, entry.second);
@@ -676,9 +815,19 @@ void HdNoraRenderDelegate::DestroyInstancer(HdInstancer *instancer) {
 
 HdRprim *HdNoraRenderDelegate::CreateRprim(TfToken const &typeId,
                                            SdfPath const &rprimId) {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    if (typeId == HdPrimTypeTokens->basisCurves) {
+        auto *curves = new HdNoraCurves(rprimId);
+        _impl->curves[rprimId] = curves;
+        return curves;
+    }
+    if (typeId == HdPrimTypeTokens->volume) {
+        auto *volume = new HdNoraVolume(rprimId);
+        _impl->volumes[rprimId] = volume;
+        return volume;
+    }
     if (typeId != HdPrimTypeTokens->mesh) return nullptr;
     auto *mesh = new HdNoraMesh(rprimId);
-    std::lock_guard<std::mutex> lock(_impl->mutex);
     _impl->meshes[rprimId] = mesh;
     return mesh;
 }
@@ -687,6 +836,8 @@ void HdNoraRenderDelegate::DestroyRprim(HdRprim *rprim) {
     {
         std::lock_guard<std::mutex> lock(_impl->mutex);
         _impl->meshes.erase(rprim->GetId());
+        _impl->curves.erase(rprim->GetId());
+        _impl->volumes.erase(rprim->GetId());
     }
     delete rprim;
 }
@@ -748,7 +899,9 @@ void HdNoraRenderDelegate::DestroyBprim(HdBprim *bprim) { delete bprim; }
 void HdNoraRenderDelegate::CommitResources(HdChangeTracker *) {}
 
 TfTokenVector const &HdNoraRenderDelegate::GetSupportedRprimTypes() const {
-    static TfTokenVector types = {HdPrimTypeTokens->mesh};
+    static TfTokenVector types = {HdPrimTypeTokens->mesh,
+                                  HdPrimTypeTokens->basisCurves,
+                                  HdPrimTypeTokens->volume};
     return types;
 }
 
