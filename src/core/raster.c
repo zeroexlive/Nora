@@ -450,14 +450,14 @@ static void ssr_rows(void *ctx, int y0, int y1) {
                 int s2, hit = 0;
                 size_t hit_i = 0;
                 float fade = 1.0f;
-                for (s2 = 0; s2 < 56 && travelled < r->diag * 1.5f; s2++) {
+                for (s2 = 0; s2 < 28 && travelled < r->diag * 1.5f; s2++) {
                     v3 q;
                     float px, py;
                     int sx, sy;
                     size_t j;
                     p = v3_add(p, v3_scale(dir, step));
                     travelled += step;
-                    step *= 1.16f;
+                    step *= 1.28f;
                     q = to_cam(&r->c, p);
                     if (q.z <= 1e-4f) break;
                     to_screen(&r->c, q, &px, &py);
