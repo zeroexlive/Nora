@@ -322,8 +322,8 @@ static void compute_ao(rctx *r) {
                 float ang = (float)dir * (NORA_PI / 3.0f);
                 float bx = cosf(ang), by = sinf(ang);
                 float dx = bx * cr - by * sr, dy = bx * sr + by * cr, horizon = 0.0f;
-                for (step = 1; step <= 4; step++) {
-                    float f = (float)step / 4.0f;
+                for (step = 1; step <= 3; step++) {
+                    float f = (float)step / 3.0f;
                     int sx = fx + (int)(dx * rpx * f), sy = fy + (int)(dy * rpx * f);
                     size_t j;
                     v3 q, dv;
@@ -408,6 +408,116 @@ static void shade_rows(void *ctx, int y0, int y1) {
         }
 }
 static void shade_pass(rctx *r) { parallel_rows(shade_rows, r, r->h); }
+
+
+/* ------------------------------------------------- screen-space GI (SSGI)
+ * Efficient realtime GI for the LookDev viewport, in the family of
+ * screen-space techniques used by game engines (SSGI / GTAO-style horizon
+ * gathering) rather than DDGI probe grids or voxel cone tracing, which
+ * need scene voxelisation/probe updates this software rasterizer cannot
+ * amortise. Quarter resolution, 6 directions x 3 steps, gathering the shaded
+ * radiance of neighbouring surfaces weighted by the geometry term
+ * (receiver cosine, emitter facing, distance falloff, horizon occlusion),
+ * then a bilateral-ish upsample adds albedo * irradiance. Colour bleeding
+ * (e.g. Cornell red/green walls) appears in one bounce; off-screen light
+ * is approximated by the environment probe already in the shade pass. */
+typedef struct gi_ctx { rctx *r; float *gi; int gw, gh; const float *base; } gi_ctx;
+static void gi_rows(void *ctx, int y0, int y1) {
+    gi_ctx *c = (gi_ctx *)ctx;
+    rctx *r = c->r;
+    int x, y, dir, step;
+    float radius = fmaxf(r->diag * 0.35f, 1e-4f);
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < c->gw; x++) {
+            int fx = x * 4 < r->w ? x * 4 : r->w - 1;
+            int fy = y * 4 < r->h ? y * 4 : r->h - 1;
+            size_t i = (size_t)fy * r->w + fx;
+            const float *g = r->gbuf + i * GB_STRIDE;
+            v3 p, n, acc = v3_make(0, 0, 0);
+            float z, rpx, rot, cr, sr, wsum = 0.0f;
+            float *out = c->gi + ((size_t)y * c->gw + x) * 3;
+            out[0] = out[1] = out[2] = 0.0f;
+            if (r->depth[i] <= 0.0f || g[GB_DIFF] <= 0.01f) continue;
+            p = v3_make(g[GB_WORLD], g[GB_WORLD + 1], g[GB_WORLD + 2]);
+            n = v3_make(g[GB_NRM], g[GB_NRM + 1], g[GB_NRM + 2]);
+            if (v3_dot(n, v3_sub(r->c.o, p)) < 0.0f) n = v3_neg(n);
+            z = 1.0f / r->depth[i];
+            rpx = nclampf(radius * r->c.sy * 0.5f * (float)r->h / z, 4.0f, 96.0f);
+            rot = (float)(((unsigned)fx * 73856093u ^ (unsigned)fy * 19349663u) & 1023u) * (2.0f * NORA_PI / 1024.0f);
+            cr = cosf(rot); sr = sinf(rot);
+            for (dir = 0; dir < 6; dir++) {
+                float ang = (float)dir * (NORA_PI / 3.0f);
+                float bx = cosf(ang), by = sinf(ang);
+                float dx = bx * cr - by * sr, dy = bx * sr + by * cr, horizon = 0.0f;
+                for (step = 1; step <= 3; step++) {
+                    float f = (float)step / 3.0f;
+                    int sx = fx + (int)(dx * rpx * f), sy = fy + (int)(dy * rpx * f);
+                    size_t j;
+                    v3 q, dv, qn, rad;
+                    float dist, hgt, wgt;
+                    if (sx < 0 || sy < 0 || sx >= r->w || sy >= r->h) break;
+                    j = (size_t)sy * r->w + sx;
+                    if (r->depth[j] <= 0.0f) continue;
+                    q = v3_make(r->gbuf[j * GB_STRIDE + GB_WORLD], r->gbuf[j * GB_STRIDE + GB_WORLD + 1],
+                                r->gbuf[j * GB_STRIDE + GB_WORLD + 2]);
+                    dv = v3_sub(q, p);
+                    dist = v3_len(dv);
+                    if (dist < 1e-5f || dist > radius) continue;
+                    hgt = v3_dot(dv, n) / dist;
+                    if (hgt <= horizon) continue;      /* occluded by nearer surface */
+                    horizon = hgt;
+                    qn = v3_make(r->gbuf[j * GB_STRIDE + GB_NRM], r->gbuf[j * GB_STRIDE + GB_NRM + 1],
+                                 r->gbuf[j * GB_STRIDE + GB_NRM + 2]);
+                    /* geometry term: receiver cosine x emitter facing x falloff */
+                    wgt = fmaxf(hgt, 0.0f) * fmaxf(-v3_dot(qn, v3_scale(dv, 1.0f / dist)), 0.0f);
+                    wgt *= 1.0f - dist / radius;
+                    if (wgt <= 0.0f) continue;
+                    rad = v3_make(c->base[j * 3], c->base[j * 3 + 1], c->base[j * 3 + 2]);
+                    acc = v3_add(acc, v3_scale(rad, wgt));
+                    wsum += wgt;
+                }
+            }
+            if (wsum > 0.0f) {
+                /* normalise by sampled weight, scale to a one-bounce term */
+                float k = 0.85f / fmaxf(wsum, 0.35f);
+                out[0] = acc.x * k; out[1] = acc.y * k; out[2] = acc.z * k;
+            }
+        }
+}
+static void gi_apply_rows(void *ctx, int y0, int y1) {
+    gi_ctx *c = (gi_ctx *)ctx;
+    rctx *r = c->r;
+    int x, y;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < r->w; x++) {
+            size_t i = (size_t)y * r->w + x;
+            const float *g = r->gbuf + i * GB_STRIDE;
+            int gx = x / 4, gy = y / 4;
+            const float *irr;
+            if (r->depth[i] <= 0.0f || g[GB_DIFF] <= 0.01f) continue;
+            if (gx >= c->gw) gx = c->gw - 1;
+            if (gy >= c->gh) gy = c->gh - 1;
+            irr = c->gi + ((size_t)gy * c->gw + gx) * 3;
+            r->color[i * 3]     += g[GB_ALB]     * g[GB_DIFF] * irr[0];
+            r->color[i * 3 + 1] += g[GB_ALB + 1] * g[GB_DIFF] * irr[1];
+            r->color[i * 3 + 2] += g[GB_ALB + 2] * g[GB_DIFF] * irr[2];
+        }
+}
+static void gi_pass(rctx *r) {
+    gi_ctx c;
+    size_t npix = (size_t)r->w * r->h;
+    float *base = (float *)malloc(sizeof(float) * npix * 3);
+    if (!base) return;
+    memcpy(base, r->color, sizeof(float) * npix * 3);
+    c.r = r; c.base = base;
+    c.gw = (r->w + 3) / 4; c.gh = (r->h + 3) / 4;
+    c.gi = (float *)calloc((size_t)c.gw * c.gh * 3, sizeof(float));
+    if (!c.gi) { free(base); return; }
+    parallel_rows(gi_rows, &c, c.gh);
+    parallel_rows(gi_apply_rows, &c, r->h);
+    free(c.gi);
+    free(base);
+}
 
 /* ------------------------------------------- screen-space reflections */
 
@@ -705,6 +815,7 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     if (r.effects & NORA_FX_SHADOW) shadow_build(&r);
     if (r.effects & NORA_FX_AO) compute_ao(&r);
     shade_pass(&r);
+    if (r.effects & NORA_FX_GI) gi_pass(&r);
     if (r.effects & NORA_FX_SSR) ssr_pass(&r);
     /* wireframe / selection edges are drawn by the caller over the
      * finalised image, using this depth buffer */

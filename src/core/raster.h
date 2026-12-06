@@ -20,7 +20,8 @@ enum {
     NORA_FX_SSR = 4,
     NORA_FX_BLOOM = 8,
     NORA_FX_TAA = 16,
-    NORA_FX_ALL = 31,
+    NORA_FX_GI = 64,            /* screen-space global illumination (SSGI) */
+    NORA_FX_ALL = 31 | 64,
     NORA_FX_NONE = 32           /* explicit: no effects (0 means all) */
 };
 

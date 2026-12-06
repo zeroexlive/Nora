@@ -1383,7 +1383,7 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
     o.wireframe = g->wireframe || g->shading_mode == 0;
     o.selected = g->sel_mesh;
     o.effects = g->shading_mode == 2
-        ? (NORA_FX_SHADOW | NORA_FX_AO | NORA_FX_SSR | NORA_FX_BLOOM | NORA_FX_TAA)
+        ? (NORA_FX_SHADOW | NORA_FX_AO | NORA_FX_SSR | NORA_FX_BLOOM | NORA_FX_TAA | NORA_FX_GI)
         : (g->fx_shadow ? NORA_FX_SHADOW : 0) | (g->fx_ao ? NORA_FX_AO : 0) |
           (g->fx_ssr ? NORA_FX_SSR : 0) | (g->fx_bloom ? NORA_FX_BLOOM : 0) |
           (g->fx_taa ? NORA_FX_TAA : 0);
@@ -1721,6 +1721,7 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Solid", .checked = g->shading_mode == 1)) { g->shading_mode = 1; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "LookDev (realtime)", .checked = g->shading_mode == 2)) { g->shading_mode = 2; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "Grid", .checked = g->show_grid)) { g->show_grid = !g->show_grid; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Global illumination (SSGI)", .checked = g->shading_mode == 2)) { g->shading_mode = g->shading_mode == 2 ? 1 : 2; g->ed_dirty = 1; }
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Move gizmo", .shortcut = "W", .checked = g->gizmo_mode == GIZMO_MOVE)) g->gizmo_mode = GIZMO_MOVE;
             if (cui_menu_item(ui, "Rotate gizmo", .shortcut = "E", .checked = g->gizmo_mode == GIZMO_ROTATE)) g->gizmo_mode = GIZMO_ROTATE;
