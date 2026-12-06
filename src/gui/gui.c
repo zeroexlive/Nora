@@ -1574,7 +1574,7 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strcmp(cmd, "maximize")) { toggle_maximize(g); return 0; }
     if (!strcmp(cmd, "shading wireframe")) { g->shading_mode = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "shading solid")) { g->shading_mode = 1; g->ed_dirty = 1; return 0; }
-    if (!strcmp(cmd, "shading material")) { g->shading_mode = 2; g->ed_dirty = 1; return 0; }
+    if (!strcmp(cmd, "shading material") || !strcmp(cmd, "shading lookdev")) { g->shading_mode = 2; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "grid on") || !strcmp(cmd, "grid off")) { g->show_grid = !strcmp(cmd, "grid on"); g->ed_dirty = 1; return 0; }
     if (sscanf(cmd, "panel %511[^\n]", a) == 1) {
         char *sp = strrchr(a, ' ');
@@ -1655,36 +1655,19 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Edit mode", .shortcut = "Tab", .checked = g->view_mode == VIEW_EDIT)) set_view_mode(g, VIEW_EDIT);
             if (cui_menu_item(ui, "Render mode", .shortcut = "Tab", .checked = g->view_mode == VIEW_RENDER)) set_view_mode(g, VIEW_RENDER);
             cui_menu_separator(ui);
-            if (cui_menu_item(ui, "Wireframe", .checked = g->wireframe)) { g->wireframe = !g->wireframe; g->ed_dirty = 1; }
-            if (cui_menu_item(ui, "Viewport shadows", .checked = g->fx_shadow)) { g->fx_shadow = !g->fx_shadow; g->ed_dirty = 1; }
-            if (cui_menu_item(ui, "Viewport AO", .checked = g->fx_ao)) { g->fx_ao = !g->fx_ao; g->ed_dirty = 1; }
-            if (cui_menu_item(ui, "Viewport reflections", .checked = g->fx_ssr)) { g->fx_ssr = !g->fx_ssr; g->ed_dirty = 1; }
-            if (cui_menu_item(ui, "Viewport bloom", .checked = g->fx_bloom)) { g->fx_bloom = !g->fx_bloom; g->ed_dirty = 1; }
-            if (cui_menu_item(ui, "Viewport TAA", .checked = g->fx_taa)) { g->fx_taa = !g->fx_taa; g->ed_dirty = 1; }
+            cui_menu_label(ui, "Shading");
+            if (cui_menu_item(ui, "Wireframe", .checked = g->shading_mode == 0)) { g->shading_mode = 0; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Solid", .checked = g->shading_mode == 1)) { g->shading_mode = 1; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "LookDev (realtime)", .checked = g->shading_mode == 2)) { g->shading_mode = 2; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Grid", .checked = g->show_grid)) { g->show_grid = !g->show_grid; g->ed_dirty = 1; }
+            cui_menu_separator(ui);
             if (cui_menu_item(ui, "Move gizmo", .shortcut = "W", .checked = g->gizmo_mode == GIZMO_MOVE)) g->gizmo_mode = GIZMO_MOVE;
             if (cui_menu_item(ui, "Rotate gizmo", .shortcut = "E", .checked = g->gizmo_mode == GIZMO_ROTATE)) g->gizmo_mode = GIZMO_ROTATE;
             if (cui_menu_item(ui, "Scale gizmo", .shortcut = "R", .checked = g->gizmo_mode == GIZMO_SCALE)) g->gizmo_mode = GIZMO_SCALE;
             cui_menu_separator(ui);
-            cui_menu_label(ui, "Panels");
-            {
-                int pi;
-                for (pi = 0; pi < PANEL_COUNT; pi++)
-                    if (cui_menu_item(ui, k_panels[pi], .checked = g->open[pi])) g->open[pi] = !g->open[pi];
-            }
-            cui_menu_separator(ui);
-            cui_menu_label(ui, "Layouts");
-            {
-                int li;
-                for (li = 0; li < g->nlayouts; li++)
-                    if (cui_menu_item(ui, g->layouts[li].name, .checked = li == g->active_layout))
-                        layout_apply(g, g->layouts[li].name);
-            }
-            if (cui_menu_item(ui, "Add Current Layout...", .icon = CUI_ICON_PLUS)) {
-                g->open[panel_index("Layouts")] = true;
-            }
-            if (cui_menu_item(ui, "Reset Layout")) layout_apply(g, "Default");
-            cui_menu_separator(ui);
+            if (cui_menu_item(ui, g->maximized ? "Restore panels" : "Maximize viewport")) toggle_maximize(g);
             if (cui_menu_item(ui, "Frame scene", .shortcut = "F")) { nora_scene_frame_camera(g->scene); cam_from_scene(g); camera_changed(g); }
+            if (cui_menu_item(ui, "Layouts panel...")) g->open[panel_index("Layouts")] = true;
         }
         cui_menu_bar_menu(ui, "Render") {
             if (cui_menu_item(ui, "Render", .icon = CUI_ICON_PLAY, .shortcut = "F12")) nora_gui_command(g, "render");
@@ -1758,7 +1741,7 @@ static void paint_viewport(cui_ctx *ui, cui_rect r, void *user) {
 static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
     static const char *const modes[] = { "Edit", "Render" };
     static const char *const gizmos[] = { "Move (W)", "Rotate (E)", "Scale (R)" };
-    static const char *const shading[] = { "Wireframe", "Solid", "Material" };
+    static const char *const shading[] = { "Wireframe", "Solid", "LookDev" };
     int mode = g->view_mode;
     cui_row(ui, .gap = 8, .pad = 4, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
         if (cui_segmented(ui, "viewmode", modes, 2, &mode)) set_view_mode(g, mode);
@@ -1984,6 +1967,7 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
     }
 }
 
+static void gui_assign_material(nora_gui *g, int mat);
 static void outliner_panel(nora_gui *g, cui_ctx *ui) {
     int i;
     cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "outliner_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 2 });
@@ -2004,8 +1988,10 @@ static void outliner_panel(nora_gui *g, cui_ctx *ui) {
         const nora_material *m = &g->scene->mats[i];
         cui_push_id_int(ui, 10000 + i);
         if (cui_list_item(ui, m->name, .icon = m->shader >= 0 ? CUI_ICON_CODE : CUI_ICON_PALETTE,
-                          .trailing = m->shader >= 0 ? "OSL" : nora_mat_type_names[m->type], .selected = g->sel_mat == i))
+                          .trailing = m->shader >= 0 ? "OSL" : nora_mat_type_names[m->type], .selected = g->sel_mat == i)) {
             select_material(g, i);
+            if (g->sel_mesh >= 0) gui_assign_material(g, i);
+        }
         cui_pop_id(ui);
     }
     cui_gap(ui, 6);
@@ -2111,10 +2097,34 @@ static void transform_fields(nora_gui *g, cui_ctx *ui) {
 }
 
 static int vec3_fields(cui_ctx *ui, const char *prefix, v3 *value);
+static void gui_assign_material(nora_gui *g, int mat) {
+    int i;
+    if (g->sel_mesh < 0 || mat < 0 || mat >= g->scene->nmats) return;
+    for (i = 0; i < g->scene->ntris; i++)
+        if (g->scene->tris[i].mesh == g->sel_mesh) g->scene->tris[i].mat = mat;
+    g->sel_mat = mat;
+    scene_changed(g);
+    logf_(g, "assigned material %s to %s", g->scene->mats[mat].name,
+          g->scene->meshes[g->sel_mesh].name);
+}
+
 static void properties_panel(nora_gui *g, cui_ctx *ui) {
     nora_material *m;
     int changed = 0, type;
     cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "props_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 10 });
+    if (g->sel_mesh >= 0 && g->sel_mesh < g->scene->nmeshes) {
+        static const char *mat_names[256];
+        int cur = -1, i;
+        for (i = 0; i < g->scene->ntris && cur < 0; i++)
+            if (g->scene->tris[i].mesh == g->sel_mesh) cur = g->scene->tris[i].mat;
+        for (i = 0; i < g->scene->nmats && i < 256; i++) mat_names[i] = g->scene->mats[i].name;
+        cui_heading(ui, g->scene->meshes[g->sel_mesh].name, 4);
+        cui_label(ui, "Material (assign to this model)");
+        if (cur >= 0 && cui_select(ui, "mesh_material", mat_names,
+                                   g->scene->nmats < 256 ? g->scene->nmats : 256, &cur))
+            gui_assign_material(g, cur);
+        cui_separator(ui);
+    }
     if (g->sel_light >= 0 && g->sel_light < g->scene->nalights) {
         nora_light *l = &g->scene->alights[g->sel_light];
         static const char *const ltypes[] = { "Point", "Spot", "Distant", "Rect", "Disk", "Cylinder" };
@@ -2727,6 +2737,17 @@ static void node_editor_panel(nora_gui *g, cui_ctx *ui) {
             regenerate_source(g);
             assign_source(g);
         }
+    }
+    {
+        /* Blender-style: hold middle mouse and move to pan the graph */
+        static cui_vec2 last_m;
+        static int mmb_pan;
+        cui_vec2 m = cui_mouse_pos(ui);
+        if (cui_mouse_down(ui, CUI_MOUSE_MIDDLE)) {
+            if (mmb_pan) { g->view.x += m.x - last_m.x; g->view.y += m.y - last_m.y; }
+            mmb_pan = 1;
+        } else mmb_pan = 0;
+        last_m = m;
     }
     if (cui_node_editor_begin(ui, "graph", &g->view, .height = CUI_FILL, .minimap = true)) {
         for (i = 0; i < gr->nnodes; i++) {
