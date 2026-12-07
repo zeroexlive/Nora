@@ -12,6 +12,7 @@
 #include "osl.h"
 #include "nthread.h"
 #include "tilenet.h"
+#include "camanim.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,7 @@ static void usage(void) {
         "  --lightmix PREFIX     write PREFIX-base.pfm + PREFIX-groupN.pfm LightMix passes\n"
         "  --frames START,END    render animation sequence; -o pattern may contain %%04d\n"
         "  --temporal ALPHA      temporal accumulation blend for sequences (0..1)\n"
+        "  --cam-key FRAME:PX,PY,PZ;TX,TY,TZ;FOV  camera keyframe (repeatable)\n"
         "  --tile-server PORT    serve tile renders over TCP (distributed worker)\n"
         "  --tile-client H:P     render frame via remote tile server\n"
         "  --exposure EV         exposure for PNG output, in stops (default 0)\n"
@@ -159,6 +161,7 @@ int main(int argc, char **argv) {
     const char *lightmix = NULL;
     int frame_start = -1, frame_end = -1;
     float temporal = 0.0f;
+    const char *cam_keys[64]; int ncam_key_args = 0;
     int tile_server = 0;
     const char *tile_client = NULL;
     const char *display_filter = NULL;
@@ -265,6 +268,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--lightmix")) lightmix = NEXT();
         else if (!strcmp(a, "--frames")) sscanf(NEXT(), "%d,%d", &frame_start, &frame_end);
         else if (!strcmp(a, "--temporal")) temporal = (float)atof(NEXT());
+        else if (!strcmp(a, "--cam-key")) { if (ncam_key_args < 64) cam_keys[ncam_key_args++] = NEXT(); else NEXT(); }
         else if (!strcmp(a, "--tile-server")) tile_server = atoi(NEXT());
         else if (!strcmp(a, "--tile-client")) tile_client = NEXT();
         else if (!strcmp(a, "--medium-hetero")) { medium_hetero = (float)atof(NEXT()); have_hetero = 1; }
@@ -414,16 +418,38 @@ int main(int argc, char **argv) {
         if (!quiet) printf("nora: frame from tile server %s\n", tile_client);
         free(img); nora_scene_destroy(s); return 0;
     }
+    {
+        int ki;
+        for (ki = 0; ki < ncam_key_args; ki++) {
+            float fr, px, py, pz, tx, ty, tz, fov;
+            nora_camera kc = s->cam;
+            if (sscanf(cam_keys[ki], "%f:%f,%f,%f;%f,%f,%f;%f",
+                       &fr, &px, &py, &pz, &tx, &ty, &tz, &fov) != 8) {
+                fprintf(stderr, "nora-cli: --cam-key needs FRAME:PX,PY,PZ;TX,TY,TZ;FOV\n");
+                return 2;
+            }
+            kc.pos = v3_make(px, py, pz);
+            kc.target = v3_make(tx, ty, tz);
+            kc.vfov_deg = fov;
+            nora_cam_key_set(s, fr, &kc, 0);
+        }
+    }
     if (frame_start >= 0 && frame_end >= frame_start) {
         size_t npix = (size_t)st.width * st.height;
         float *accum = (float *)calloc(3 * npix, sizeof(float));
         float *frame = (float *)malloc(sizeof(float) * 3 * npix);
         int fr;
         if (!accum || !frame) return 1;
-        for (fr = frame_start; fr <= frame_end; fr++) {
+        {
+            nora_camera saved_cam = s->cam;
+            for (fr = frame_start; fr <= frame_end; fr++) {
             char path[1024];
             nora_settings fst = st;
             fst.seed = st.seed + (uint64_t)fr;
+            if (s->ncam_keys > 0) {
+                nora_camera fc;
+                if (nora_cam_eval(s, (float)fr, &saved_cam, &fc)) s->cam = fc;
+            }
             if (nora_render_blocking(s, &fst, frame, NULL) != 0) return 1;
             if (temporal > 0.0f && fr > frame_start) {
                 nora_temporal_blend(accum, frame, st.width, st.height, temporal);
@@ -438,6 +464,8 @@ int main(int argc, char **argv) {
                 snprintf(path, sizeof path, "nora_%04d.png", fr);
             nora_write_image(path, accum, st.width, st.height, exposure, tm);
             if (!quiet) printf("nora: frame %d -> %s\n", fr, path);
+            }
+            s->cam = saved_cam;
         }
         free(accum); free(frame); nora_scene_destroy(s); return 0;
     }

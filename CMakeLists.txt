@@ -94,7 +94,7 @@ add_library(nora_core STATIC
     src/core/edit.c
     src/core/watch.c
     src/core/raster.c
-    src/core/tilenet.c
+    src/core/tilenet.c src/core/camanim.c
     third_party/obj/obj.c)
 target_include_directories(nora_core PUBLIC src/core third_party/obj)
 target_include_directories(nora_core PRIVATE ${NORA_STB_DIR})

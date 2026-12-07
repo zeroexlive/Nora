@@ -68,7 +68,7 @@ void nora_scene_destroy(nora_scene *s) {
     int i;
     if (!s) return;
     free_built(s);
-    free(s->density); free(s->vel);
+    free(s->density); free(s->vel); free(s->cam_keys);
     free(s->pos); free(s->nrm); free(s->uv); free(s->tris); free(s->mats); free(s->meshes); free(s->alights); free(s->portals);
     free(s->sources); free(s->rest_pos); free(s->rest_nrm);
     for (i = 0; i < s->ntexs; i++) { int l; for (l = 1; l < s->texs[i].nmips; l++) free(s->texs[i].mip[l]); free(s->texs[i].rgb); }

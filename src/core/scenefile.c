@@ -1,4 +1,5 @@
 /* Nora - .nora scene files, OBJ export, scene dependencies. MIT License. */
+#include "camanim.h"
 #include "scenefile.h"
 #include "fsutil.h"
 #include "json.h"
@@ -146,7 +147,28 @@ char *nora_scenefile_write_string(nora_scene *s, const nora_settings *st, const 
     jb_puts(&b, ",\n    \"fov\": "); wf(&b, s->cam.vfov_deg);
     jb_puts(&b, ", \"aperture\": "); wf(&b, s->cam.aperture);
     jb_puts(&b, ", \"focus_distance\": "); wf(&b, s->cam.focus_dist);
-    jb_puts(&b, " },\n  \"environment\": "); wv3(&b, s->env_color);
+    jb_puts(&b, " }");
+    if (s->ncam_keys > 0) {
+        int ki;
+        jb_puts(&b, ",\n  \"camera_animation\": { \"fps\": ");
+        wf(&b, s->cam_fps > 0 ? s->cam_fps : 24.0f);
+        jb_puts(&b, ", \"keys\": [");
+        for (ki = 0; ki < s->ncam_keys; ki++) {
+            const nora_cam_key *k = &s->cam_keys[ki];
+            jb_puts(&b, ki ? ",\n    { \"frame\": " : "\n    { \"frame\": ");
+            wf(&b, k->frame);
+            jb_puts(&b, ", \"position\": "); wv3(&b, k->pos);
+            jb_puts(&b, ", \"target\": "); wv3(&b, k->target);
+            jb_puts(&b, ", \"up\": "); wv3(&b, k->up);
+            jb_puts(&b, ", \"fov\": "); wf(&b, k->vfov_deg);
+            jb_puts(&b, ", \"aperture\": "); wf(&b, k->aperture);
+            jb_puts(&b, ", \"focus_distance\": "); wf(&b, k->focus_dist);
+            jb_puts(&b, ", \"ease\": "); wf(&b, (float)k->ease);
+            jb_puts(&b, " }");
+        }
+        jb_puts(&b, "\n  ] }");
+    }
+    jb_puts(&b, ",\n  \"environment\": "); wv3(&b, s->env_color);
     if (s->medium_ss + s->medium_sa > 0.0f) {
         jb_puts(&b, ",\n  \"medium\": { \"sigma_s\": "); wf(&b, s->medium_ss);
         jb_puts(&b, ", \"sigma_a\": "); wf(&b, s->medium_sa);
@@ -460,6 +482,28 @@ nora_scene *nora_scenefile_read_string(const char *text, const char *dir, nora_s
     } else {
         nora_scene_apply_transforms(s);
         nora_scene_frame_camera(s);
+    }
+    {
+        const js_value *anim = js_get(root, "camera_animation");
+        if (anim && anim->kind == JS_OBJ) {
+            const js_value *keys = js_get(anim, "keys");
+            int ki;
+            s->cam_fps = rf(anim, "fps", 24.0f);
+            if (keys && keys->kind == JS_ARR)
+                for (ki = 0; ki < js_len(keys); ki++) {
+                    const js_value *k = js_at(keys, ki);
+                    nora_camera kc = s->cam;
+                    if (!k || k->kind != JS_OBJ) continue;
+                    kc.pos = rv3(js_get(k, "position"), kc.pos);
+                    kc.target = rv3(js_get(k, "target"), kc.target);
+                    kc.up = rv3(js_get(k, "up"), kc.up);
+                    kc.vfov_deg = rf(k, "fov", kc.vfov_deg);
+                    kc.aperture = rf(k, "aperture", 0);
+                    kc.focus_dist = rf(k, "focus_distance", 0);
+                    nora_cam_key_set(s, rf(k, "frame", (float)ki), &kc,
+                                     (int)rf(k, "ease", 0));
+                }
+        }
     }
     s->env_color = rv3(js_get(root, "environment"), v3_make(0, 0, 0));
     {
