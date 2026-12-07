@@ -123,6 +123,7 @@ struct nora_gui {
     double anim_last;
     nora_tile_server *tile_server;
     double subdiv_levels, subdiv_disp, scatter_count, scatter_radius;
+    double inst_count_x, inst_count_z, inst_spacing;
     int sel_light, add_light_type;
     int tonemap_idx;
 
@@ -1445,6 +1446,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->sky_elev = 45; g->sky_azim = 0; g->sky_turb = 2;
     g->tiles_nx = 2; g->tiles_ny = 2; g->frame_start = 1; g->frame_end = 1;
     g->subdiv_levels = 1; g->scatter_count = 100; g->scatter_radius = 5;
+    g->inst_count_x = 5; g->inst_count_z = 5; g->inst_spacing = 2;
     g->sel_light = -1;
     snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
     g->tile_port = 7357;
@@ -1610,6 +1612,14 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         gui_tile_client(g);
         return 0;
     }
+    {
+        int cx, cz; float sp;
+        if (sscanf(cmd, "distribute %d %d %f", &cx, &cz, &sp) == 3 && g->sel_mesh >= 0) {
+            nora_scene_distribute_instances(g->scene, g->sel_mesh, cx, cz, sp);
+            scene_changed(g);
+            return 0;
+        }
+    }
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -1764,6 +1774,11 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Redo", .icon = CUI_ICON_REDO_2, .shortcut = "Ctrl+Y", .disabled = !nora_history_can_redo(&g->hist))) do_redo(g);
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Duplicate", .icon = CUI_ICON_COPY, .shortcut = "Shift+D", .disabled = g->sel_mesh < 0)) do_duplicate(g);
+            if (cui_menu_item(ui, "Duplicate linked (instance)", .shortcut = "Alt+D", .disabled = g->sel_mesh < 0)) {
+                int ni = nora_scene_add_instance(g->scene, g->sel_mesh, v3_make(2, 0, 0),
+                                                 v3_make(1, 1, 1), v3_make(0, 0, 0), -1, NULL);
+                if (ni >= 0) { select_mesh(g, ni); scene_changed(g); }
+            }
             if (cui_menu_item(ui, "Delete", .icon = CUI_ICON_TRASH_2, .shortcut = "Del", .disabled = g->sel_mesh < 0, .danger = true)) do_delete(g);
         }
         cui_menu_bar_menu(ui, "View") {
@@ -2115,7 +2130,14 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
             if (cui_key_pressed(ui, CUI_KEY_DELETE) || cui_key_pressed(ui, CUI_KEY_X)) do_delete(g);
             if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) select_mesh(g, -1);
         }
-        if (cui_shortcut(ui, CUI_MOD_SHIFT, CUI_KEY_D) || cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_D)) do_duplicate(g);
+        if (cui_shortcut(ui, CUI_MOD_ALT, CUI_KEY_D)) {
+            if (g->sel_mesh >= 0) {
+                int ni = nora_scene_add_instance(g->scene, g->sel_mesh, v3_make(2, 0, 0),
+                                                 v3_make(1, 1, 1), v3_make(0, 0, 0), -1, NULL);
+                if (ni >= 0) { select_mesh(g, ni); scene_changed(g); }
+            }
+        }
+        else if (cui_shortcut(ui, CUI_MOD_SHIFT, CUI_KEY_D) || cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_D)) do_duplicate(g);
     }
 }
 
@@ -2335,6 +2357,28 @@ static void properties_panel(nora_gui *g, cui_ctx *ui) {
                                              v3_make(1, 1, 1), v3_make(0, 0, 0), -1, NULL);
             if (ni >= 0) { select_mesh(g, ni); scene_changed(g); }
             else logf_(g, "instance failed");
+        }
+        cui_heading(ui, "Distribute instances", 5);
+        cui_row(ui, .gap = 8) {
+            cui_number(ui, "inst_count_x", &g->inst_count_x, 1, 1000, .label = "Count X", .step = 1, .width = CUI_FILL);
+            cui_number(ui, "inst_count_z", &g->inst_count_z, 1, 1000, .label = "Count Z", .step = 1, .width = CUI_FILL);
+            cui_number(ui, "inst_spacing", &g->inst_spacing, 0.01, 10000, .label = "Spacing", .step = 0.5, .decimals = 2, .width = CUI_FILL);
+        }
+        if (cui_button(ui, "Distribute grid instances", .size = CUI_SIZE_SM)) {
+            int n = nora_scene_distribute_instances(g->scene, g->sel_mesh,
+                        (int)g->inst_count_x, (int)g->inst_count_z,
+                        (float)g->inst_spacing);
+            logf_(g, "distributed %d instances of %s", n,
+                  g->scene->meshes[g->sel_mesh].name);
+            scene_changed(g);
+        }
+        {
+            int inst = 0, inst_tris = 0, shared = 0, shared_tris = 0;
+            nora_scene_instance_stats(g->scene, &inst, &inst_tris);
+            nora_scene_embree_instance_stats(g->scene, &shared, NULL, &shared_tris);
+            cui_textf(ui, "Instances: %d (%d tris, %d shared in Embree)",
+                      inst, inst_tris, shared);
+            cui_muted(ui, "Instances share the original geometry when rendering; fast navigate shows the low-poly proxy.");
         }
         cui_separator(ui);
     }

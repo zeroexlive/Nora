@@ -2670,6 +2670,28 @@ int nora_scene_add_catmark(nora_scene *s, const v3 *verts, int nverts,
     return mesh;
 }
 
+int nora_scene_distribute_instances(nora_scene *s, int src_mesh, int count_x,
+                                    int count_z, float spacing) {
+    int i, j, placed = 0;
+    if (!s || src_mesh < 0 || src_mesh >= s->nmeshes) return -1;
+    if (count_x < 1) count_x = 1;
+    if (count_z < 1) count_z = 1;
+    if (count_x > 1000) count_x = 1000;
+    if (count_z > 1000) count_z = 1000;
+    for (j = 0; j < count_z; j++)
+        for (i = 0; i < count_x; i++) {
+            char name[128];
+            if (i == 0 && j == 0) continue;   /* original object */
+            snprintf(name, sizeof name, "%s instance %d,%d",
+                     s->meshes[src_mesh].name, i, j);
+            if (nora_scene_add_instance(s, src_mesh,
+                                        v3_make(i * spacing, 0.0f, j * spacing),
+                                        v3_make(1, 1, 1), v3_make(0, 0, 0),
+                                        -1, name) >= 0)
+                placed++;
+        }
+    return placed;
+}
 int nora_scene_scatter(nora_scene *s, int src_mesh, int count, v3 center, float radius,
                        float scale_min, float scale_max, uint32_t seed) {
     int i, placed = 0;
