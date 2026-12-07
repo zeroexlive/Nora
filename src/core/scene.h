@@ -288,6 +288,12 @@ void nora_scene_embree_instance_stats(const nora_scene *s, int *shared_instances
                                       int *shared_sources, int *shared_tris);
 int nora_scene_add_instance(nora_scene *s, int src_mesh, v3 translate, v3 scale,
                             v3 euler_deg, int mat_override, const char *name);
+/* Distribute instances of src_mesh in a count_x by count_z grid with the
+ * given spacing (the original stays at its place). Returns instances added.
+ * Instances share the source geometry in Embree renders and decimate to the
+ * fast-navigate proxy in the viewport. */
+int nora_scene_distribute_instances(nora_scene *s, int src_mesh, int count_x,
+                                    int count_z, float spacing);
 /* Deformation motion blur: per-vertex velocity over the shutter. */
 int nora_scene_set_vertex_velocity(nora_scene *s, int vertex, v3 vel);
 /* Catmull-Clark subdivision of a quad mesh (quads = nquads*4 indices).
