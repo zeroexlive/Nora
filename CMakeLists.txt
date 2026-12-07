@@ -88,6 +88,7 @@ add_library(nora_core STATIC
     src/core/materialx.c
     src/core/usd.c
     src/core/alembic.c
+    src/core/cad.c
     src/core/nthread.c
     src/core/fsutil.c
     src/core/scenefile.c
@@ -129,6 +130,23 @@ if(NORA_WITH_ALEMBIC)
         target_link_libraries(nora_core PUBLIC nora_alembic)
     else()
         message(STATUS "Nora: Alembic not found, .abc import unavailable")
+    endif()
+endif()
+
+option(NORA_WITH_CAD "STEP/IGES import via OpenCascade" ON)
+if(NORA_WITH_CAD)
+    enable_language(CXX)
+    find_package(OpenCASCADE QUIET)
+    if(OpenCASCADE_FOUND)
+        message(STATUS "Nora: OpenCascade found, enabling STEP/IGES import")
+        set(CMAKE_CXX_STANDARD 17)
+        add_library(nora_cad STATIC src/core/cad_shim.cpp)
+        target_include_directories(nora_cad PUBLIC ${OpenCASCADE_INCLUDE_DIR})
+        target_link_libraries(nora_cad PUBLIC TKSTEP TKIGES TKMesh TKTopAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
+        target_compile_definitions(nora_core PUBLIC NORA_WITH_CAD=1)
+        target_link_libraries(nora_core PUBLIC nora_cad)
+    else()
+        message(STATUS "Nora: OpenCascade not found, STEP/IGES unavailable")
     endif()
 endif()
 

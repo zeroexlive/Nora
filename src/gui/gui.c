@@ -2942,7 +2942,7 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
     if (cui_switch(ui, "Hot reload (watch the scene's files)", &g->hot_reload) && g->hot_reload) watch_update(g);
     cui_textf(ui, "%d watched file%s, polled every 0.5 s", g->ndeps, g->ndeps == 1 ? "" : "s");
     cui_input(ui, "scene_path", g->scene_path, sizeof g->scene_path, .label = "Scene / model file");
-    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import model (.obj/.stl/.ply/.off/.gltf/.glb/.usda/.usd/.usdc/.abc)");
+    cui_input(ui, "import_path", g->import_path, sizeof g->import_path, .label = "Import model (.obj/.stl/.ply/.off/.gltf/.glb/.usda/.usd/.usdc/.abc/.step/.iges)");
     cui_input(ui, "export_path", g->export_path, sizeof g->export_path, .label = "Export model (.obj/.stl/.ply/.off/.gltf/.glb)");
     cui_scroll_end(ui);
 }
