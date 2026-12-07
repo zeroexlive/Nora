@@ -29,6 +29,8 @@ typedef struct nora_raster_opts {
     int wireframe;              /* draw triangle edges over the shading */
     int selected;               /* mesh to highlight, -1 = none */
     int effects;                /* NORA_FX_* mask; 0 = all */
+    int fast_navigate;          /* low-poly proxy while navigating */
+    int navigating;             /* camera is moving this frame */
 } nora_raster_opts;
 
 /* Renders the live meshes (with their current pos/nrm, so call
@@ -47,6 +49,7 @@ nora_viewport *nora_viewport_create(void);
 void nora_viewport_destroy(nora_viewport *vp);
 void nora_viewport_reset(nora_viewport *vp);
 int nora_viewport_frames(const nora_viewport *vp);   /* accumulated TAA frames */
+int nora_viewport_proxy_tris(const nora_viewport *vp); /* fast-nav proxy size, 0 = none */
 int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_camera *cam, int w, int h,
                          const nora_raster_opts *o, unsigned char *rgba, float *depth, int *ids);
 

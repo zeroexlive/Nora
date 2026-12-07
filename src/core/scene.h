@@ -219,6 +219,7 @@ typedef struct nora_scene {
     int *prim_idx;                       /* triangle order in leaves */
     nora_tri_accel accel;                /* SoA per-triangle in leaf order */
     v3 bmin, bmax;
+    int bounds_ntris;           /* ntris when bmin/bmax were cached, -1 = stale */
     int *light_tris; int nlights;
     float *light_cdf;                    /* nlights + 1 */
     float *tri_light_prob;               /* per triangle power-proportional prob (fallback) */
