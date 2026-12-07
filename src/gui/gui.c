@@ -143,6 +143,7 @@ struct nora_gui {
     int shading_mode;           /* 0 wireframe, 1 solid, 2 material preview */
     bool wireframe;
     bool show_grid, orbit_selection;
+    int fast_navigate;
     float ed_scale;             /* adaptive viewport resolution while navigating */
     double ed_ms;               /* last raster frame time */
     int maximized;
@@ -1395,6 +1396,8 @@ static void update_raster(nora_gui *g, cui_ctx *ui) {
     if (g->ed_dirty == 1 && g->vp) nora_viewport_reset(g->vp);
     memset(&o, 0, sizeof o);
     o.wireframe = g->wireframe || g->shading_mode == 0;
+    o.fast_navigate = g->fast_navigate;
+    o.navigating = g->dragging || g->view_anim || g->anim_playing;
     o.selected = g->sel_mesh;
     o.effects = g->shading_mode == 2
         ? (NORA_FX_SHADOW | NORA_FX_AO | NORA_FX_SSR | NORA_FX_BLOOM | NORA_FX_TAA | NORA_FX_GI)
@@ -1454,6 +1457,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->shading_mode = 1;
     g->show_grid = true;
     g->orbit_selection = true;
+    g->fast_navigate = 1;
     g->ed_scale = 1.0f;   /* solid editor by default; realtime/render is opt-in */
     g->gizmo_mode = GIZMO_MOVE;
     g->giz_drag = -1;
@@ -1606,6 +1610,8 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         gui_tile_client(g);
         return 0;
     }
+    if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
+    if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
         nora_cam_key_set(g->scene, (float)g->anim_frame, &g->scene->cam, g->anim_ease);
         return 0;
@@ -1769,6 +1775,7 @@ static void menu_bar(nora_gui *g, cui_ctx *ui) {
             if (cui_menu_item(ui, "Solid", .checked = g->shading_mode == 1)) { g->shading_mode = 1; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "LookDev (realtime)", .checked = g->shading_mode == 2)) { g->shading_mode = 2; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "Grid", .checked = g->show_grid)) { g->show_grid = !g->show_grid; g->ed_dirty = 1; }
+            if (cui_menu_item(ui, "Fast navigate (low-poly proxy)", .checked = g->fast_navigate)) { g->fast_navigate = !g->fast_navigate; g->ed_dirty = 1; }
             if (cui_menu_item(ui, "Global illumination (SSGI)", .checked = g->shading_mode == 2)) { g->shading_mode = g->shading_mode == 2 ? 1 : 2; g->ed_dirty = 1; }
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Move gizmo", .shortcut = "W", .checked = g->gizmo_mode == GIZMO_MOVE)) g->gizmo_mode = GIZMO_MOVE;
@@ -1858,6 +1865,7 @@ static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
         if (g->view_mode == VIEW_EDIT) {
             if (cui_segmented(ui, "shading", shading, 3, &g->shading_mode)) g->ed_dirty = 1;
             if (cui_switch(ui, "Grid", &g->show_grid)) g->ed_dirty = 1;
+            if (cui_switch(ui, "Fast Nav", &g->fast_navigate)) g->ed_dirty = 1;
             cui_segmented(ui, "gizmo", gizmos, 3, &g->gizmo_mode);
         } else if (g->render && g->render_kind == 2) {
             if (nora_render_is_running(g->render)) {
@@ -1936,6 +1944,8 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         snprintf(vp.overlay, sizeof vp.overlay, "%sedit  %d objects  %.1f ms%s%s%s",
                  g->modal ? (g->modal == 1 ? "GRAB (X/Y/Z axis, click confirm, Esc cancel)  " : g->modal == 2 ? "ROTATE (X/Y/Z axis, click confirm, Esc cancel)  " : "SCALE (X/Y/Z axis, click confirm, Esc cancel)  ") : "",
                  nora_scene_live_mesh_count(g->scene), g->ed_ms,
+                 (g->fast_navigate && (g->dragging || g->view_anim) && g->vp &&
+                  nora_viewport_proxy_tris(g->vp) > 0) ? "  (fast nav proxy)" :
                  g->ed_scale < 1.0f ? "  (adaptive res)" : "",
                  g->sel_mesh >= 0 ? "  selected: " : "", g->sel_mesh >= 0 ? g->scene->meshes[g->sel_mesh].name : "");
         if (g->show_grid && g->vp_rect.w > 10) {

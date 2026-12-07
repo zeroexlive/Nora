@@ -36,6 +36,7 @@ nora_scene *nora_scene_create(void) {
     s->cam.up = v3_make(0, 1, 0);
     s->cam.vfov_deg = 40.0f;
     s->env_tex = -1;
+    s->bounds_ntris = -1;
     s->use_embree = 1;
     s->env_intensity = 1.0f;
     strcpy(s->name, "scene");

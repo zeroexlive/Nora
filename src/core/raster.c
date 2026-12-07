@@ -14,6 +14,8 @@
 #include "nthread.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+static double rt_now(void){return ntime_now();}
 
 void nora_camera_basis(const nora_camera *c, v3 *f, v3 *r, v3 *u) {
     *f = v3_norm(v3_sub(c->target, c->pos));
@@ -88,8 +90,14 @@ typedef struct rctx {
 
 static float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (by - ay) * (px - ax); }
 static void scene_bounds_cached(const nora_scene *s, v3 *bmn, v3 *bmx) {
-    if (s->built) { *bmn = s->bmin; *bmx = s->bmax; }
-    else nora_scene_bounds(s, bmn, bmx);
+    /* million-triangle scenes: never rescan bounds per frame */
+    if (s->built || s->bounds_ntris == s->ntris) { *bmn = s->bmin; *bmx = s->bmax; }
+    else {
+        nora_scene *mut = (nora_scene *)s;   /* bounds cache only */
+        nora_scene_bounds(s, &mut->bmin, &mut->bmax);
+        mut->bounds_ntris = s->ntris;
+        *bmn = s->bmin; *bmx = s->bmax;
+    }
 }
 
 /* Row-band parallelism for the per-pixel passes (shade/SSR/finalize/AO).
@@ -831,9 +839,115 @@ static void bg_rows(void *ctx_, int y0, int y1) {
 }
 
 /* Renders one linear HDR frame; caller frees *out_color. */
+/* Fast-navigate proxy: vertex-clustered low-poly stand-in shown while the
+ * camera moves; the full geometry returns when navigation stops. */
+typedef struct proxy_tri { v3 pos[3]; v3 nrm; int mat, mesh; } proxy_tri;
+typedef struct proxy_cache {
+    proxy_tri *tris; int n, cap;
+    const nora_scene *scene; int ntris, npos;
+    float checksum;
+} proxy_cache;
+
+static unsigned proxy_hash(int x, int y, int z) {
+    unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(y * 19349663) ^ (unsigned)(z * 83492791);
+    return h;
+}
+static int proxy_build(const nora_scene *s, proxy_cache *pc) {
+    v3 bmn, bmx;
+    float diag, cell;
+    int attempt;
+    scene_bounds_cached(s, &bmn, &bmx);
+    diag = fmaxf(v3_len(v3_sub(bmx, bmn)), 1e-4f);
+    for (attempt = 0; attempt < 6; attempt++) {
+        int grid = 96 >> attempt;      /* coarser until under the budget */
+        int hcap = 1, i, nrep = 0, nout = 0;
+        int *htable;
+        v3 *rep_pos, *rep_nrm;
+        int *rep_cnt;
+        if (grid < 12) grid = 12;
+        cell = diag / (float)grid;
+        while (hcap < s->npos * 2 && hcap < (1 << 22)) hcap <<= 1;
+        htable = (int *)malloc(sizeof(int) * (size_t)hcap);
+        rep_pos = (v3 *)malloc(sizeof(v3) * (size_t)(s->npos + 1));
+        rep_nrm = (v3 *)malloc(sizeof(v3) * (size_t)(s->npos + 1));
+        rep_cnt = (int *)calloc((size_t)(s->npos + 1), sizeof(int));
+        if (!htable || !rep_pos || !rep_nrm || !rep_cnt) {
+            free(htable); free(rep_pos); free(rep_nrm); free(rep_cnt);
+            return -1;
+        }
+        for (i = 0; i < hcap; i++) htable[i] = -1;
+        {
+            int *vrep = (int *)malloc(sizeof(int) * (size_t)(s->npos + 1));
+            if (!vrep) { free(htable); free(rep_pos); free(rep_nrm); free(rep_cnt); return -1; }
+            for (i = 0; i < s->npos; i++) {
+                int cx = (int)floorf((s->pos[i].x - bmn.x) / cell);
+                int cy = (int)floorf((s->pos[i].y - bmn.y) / cell);
+                int cz = (int)floorf((s->pos[i].z - bmn.z) / cell);
+                unsigned h = proxy_hash(cx, cy, cz) & (unsigned)(hcap - 1);
+                int found = -1;
+                while (htable[h] >= 0) {
+                    int r = htable[h];
+                    int rx = (int)floorf((rep_pos[r].x / (float)rep_cnt[r] - bmn.x) / cell);
+                    int ry = (int)floorf((rep_pos[r].y / (float)rep_cnt[r] - bmn.y) / cell);
+                    int rz = (int)floorf((rep_pos[r].z / (float)rep_cnt[r] - bmn.z) / cell);
+                    if (rx == cx && ry == cy && rz == cz) { found = r; break; }
+                    h = (h + 1) & (unsigned)(hcap - 1);
+                }
+                if (found < 0) {
+                    found = nrep++;
+                    htable[h] = found;
+                    rep_pos[found] = v3_make(0, 0, 0);
+                    rep_nrm[found] = v3_make(0, 0, 0);
+                }
+                rep_pos[found] = v3_add(rep_pos[found], s->pos[i]);
+                rep_cnt[found]++;
+                vrep[i] = found;
+            }
+            for (i = 0; i < nrep; i++)
+                rep_pos[i] = v3_scale(rep_pos[i], 1.0f / (float)rep_cnt[i]);
+            if (pc->cap < s->ntris) {
+                free(pc->tris);
+                pc->tris = (proxy_tri *)malloc(sizeof(proxy_tri) * (size_t)s->ntris);
+                pc->cap = pc->tris ? s->ntris : 0;
+                if (!pc->tris) { free(vrep); free(htable); free(rep_pos); free(rep_nrm); free(rep_cnt); return -1; }
+            }
+            for (i = 0; i < s->ntris; i++) {
+                const nora_tri *tr = &s->tris[i];
+                int a = vrep[tr->v[0]], b = vrep[tr->v[1]], c = vrep[tr->v[2]];
+                proxy_tri *pt;
+                if (a == b || b == c || a == c) continue;
+                pt = &pc->tris[nout++];
+                pt->pos[0] = rep_pos[a]; pt->pos[1] = rep_pos[b]; pt->pos[2] = rep_pos[c];
+                pt->nrm = v3_norm(v3_cross(v3_sub(pt->pos[1], pt->pos[0]),
+                                           v3_sub(pt->pos[2], pt->pos[0])));
+                pt->mat = tr->mat; pt->mesh = tr->mesh;
+            }
+            free(vrep);
+        }
+        free(htable); free(rep_pos); free(rep_nrm); free(rep_cnt);
+        pc->n = nout;
+        if (nout <= 12000 || attempt == 5) break;
+    }
+    pc->scene = s; pc->ntris = s->ntris; pc->npos = s->npos;
+    pc->checksum = s->npos ? s->pos[0].x + s->pos[s->npos - 1].y +
+                             s->pos[s->npos / 2].z : 0.0f;
+    return pc->n;
+}
+static const proxy_tri *proxy_get(const nora_scene *s, proxy_cache *pc, int *n_out) {
+    float cs = s->npos ? s->pos[0].x + s->pos[s->npos - 1].y + s->pos[s->npos / 2].z : 0.0f;
+    if (!pc) { *n_out = 0; return NULL; }
+    if (pc->scene != s || pc->ntris != s->ntris || pc->npos != s->npos ||
+        pc->checksum != cs) {
+        if (proxy_build(s, pc) < 0) { *n_out = 0; return NULL; }
+    }
+    *n_out = pc->n;
+    return pc->tris;
+}
+
 static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int h,
                          const nora_raster_opts *o, float jx, float jy,
-                         float *depth, int *ids, float **out_color, raster_scratch *scratch) {
+                         float *depth, int *ids, float **out_color, raster_scratch *scratch,
+                         proxy_cache *proxy) {
     rctx r;
     int t, k, drawn = 0, sel = o ? o->selected : -1;
     float nearz;
@@ -876,14 +990,20 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     {
         bg_ctx bc; bc.r = &r; bc.jx = jx; bc.jy = jy;
         bc.has_env = nora_scene_has_env(s);
-        parallel_rows(bg_rows, &bc, h);
+        double _t0=rt_now(); parallel_rows(bg_rows, &bc, h); if(getenv("NORA_RASTER_TIMING"))fprintf(stderr,"bg %.1f\n",(rt_now()-_t0)*1000);
     }
     {
         /* prepare clipped triangles, then fill row bands in parallel
          * (each band owns its rows, so depth writes never race) */
         prep_tri *prep;
+        const proxy_tri *ptris = NULL;
+        int nptris = 0, use_proxy = 0;
+        if (o && o->fast_navigate && o->navigating && proxy && s->ntris > 20000) {
+            ptris = proxy_get(s, proxy, &nptris);
+            use_proxy = ptris && nptris > 0 && nptris < s->ntris;
+        }
         if (scratch) {
-            size_t need = (size_t)(s->ntris * 2 + 1);
+            size_t need = (size_t)((use_proxy ? nptris : s->ntris) * 2 + 1);
             if (scratch->prep_cap < need) {
                 free(scratch->prep);
                 scratch->prep = malloc(sizeof(prep_tri) * need);
@@ -892,33 +1012,54 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
             prep = (prep_tri *)scratch->prep;
         } else {
             prep = (prep_tri *)malloc(sizeof(prep_tri) *
-                                      (size_t)(s->ntris * 2 + 1));
+                                      (size_t)((use_proxy ? nptris : s->ntris) * 2 + 1));
         }
         int nprep = 0;
         if (!prep) return 0;
-        for (t = 0; t < s->ntris; t++) {
-            const nora_tri *tr = &s->tris[t];
+        for (t = 0; t < (use_proxy ? nptris : s->ntris); t++) {
+            const nora_tri *tr = use_proxy ? NULL : &s->tris[t];
+            const proxy_tri *ptri = use_proxy ? &ptris[t] : NULL;
             rvert v[3], poly[4];
             v3 fn;
-            int m = tr->mesh, nv, has_uv = 1;
+            int m = use_proxy ? ptri->mesh : tr->mesh, nv, has_uv = 1;
             if (m >= 0 && m < s->nmeshes && s->meshes[m].hidden) continue;
-            fn = v3_norm(v3_cross(v3_sub(s->pos[tr->v[1]], s->pos[tr->v[0]]),
-                                  v3_sub(s->pos[tr->v[2]], s->pos[tr->v[0]])));
-            for (k = 0; k < 3; k++) {
-                v[k].world = s->pos[tr->v[k]];
-                v[k].cam = to_cam(&r.c, v[k].world);
-                v[k].nrm = (tr->n[k] >= 0 && tr->n[k] < s->nnrm) ? s->nrm[tr->n[k]] : fn;
-                if (tr->t[k] >= 0 && tr->t[k] < s->nuv) {
-                    v[k].u = s->uv[tr->t[k] * 2];
-                    v[k].v = s->uv[tr->t[k] * 2 + 1];
-                } else { v[k].u = v[k].v = 0.0f; has_uv = 0; }
+            if (use_proxy) {
+                fn = ptri->nrm;
+                for (k = 0; k < 3; k++) {
+                    v[k].world = ptri->pos[k];
+                    v[k].cam = to_cam(&r.c, v[k].world);
+                    v[k].nrm = fn;
+                    v[k].u = v[k].v = 0.0f;
+                }
+                has_uv = 0;
+            } else {
+                fn = v3_norm(v3_cross(v3_sub(s->pos[tr->v[1]], s->pos[tr->v[0]]),
+                                      v3_sub(s->pos[tr->v[2]], s->pos[tr->v[0]])));
+                for (k = 0; k < 3; k++) {
+                    v[k].world = s->pos[tr->v[k]];
+                    v[k].cam = to_cam(&r.c, v[k].world);
+                    v[k].nrm = (tr->n[k] >= 0 && tr->n[k] < s->nnrm) ? s->nrm[tr->n[k]] : fn;
+                    if (tr->t[k] >= 0 && tr->t[k] < s->nuv) {
+                        v[k].u = s->uv[tr->t[k] * 2];
+                        v[k].v = s->uv[tr->t[k] * 2 + 1];
+                    } else { v[k].u = v[k].v = 0.0f; has_uv = 0; }
+                }
             }
             if (v[0].cam.z < nearz && v[1].cam.z < nearz && v[2].cam.z < nearz) continue;
+            /* frustum cull: all vertices in front and bbox off-screen */
+            if (v[0].cam.z >= nearz && v[1].cam.z >= nearz && v[2].cam.z >= nearz) {
+                float sx[3], sy[3];
+                for (k = 0; k < 3; k++) to_screen(&r.c, v[k].cam, &sx[k], &sy[k]);
+                if ((sx[0] < 0 && sx[1] < 0 && sx[2] < 0) ||
+                    (sx[0] >= w && sx[1] >= w && sx[2] >= w) ||
+                    (sy[0] < 0 && sy[1] < 0 && sy[2] < 0) ||
+                    (sy[0] >= h && sy[1] >= h && sy[2] >= h)) continue;
+            }
             nv = clip_near(v, poly, nearz);
             for (k = 1; k + 1 < nv; k++) {
                 prep_tri *pt = &prep[nprep++];
                 pt->v[0] = poly[0]; pt->v[1] = poly[k]; pt->v[2] = poly[k + 1];
-                pt->mat = tr->mat; pt->has_uv = has_uv;
+                pt->mat = use_proxy ? ptri->mat : tr->mat; pt->has_uv = has_uv;
                 pt->id = m; pt->selected = (m == sel);
             }
             drawn++;
@@ -927,13 +1068,13 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
             fill_ctx fc;
             fc.r = &r; fc.tris = prep; fc.n = nprep;
             r.clip_y0 = 0; r.clip_y1 = h;
-            parallel_rows(fill_rows, &fc, h);
+            double _t1=rt_now(); parallel_rows(fill_rows, &fc, h); if(getenv("NORA_RASTER_TIMING"))fprintf(stderr,"fill %.1f nprep=%d\n",(rt_now()-_t1)*1000,nprep);
         }
         if (!scratch) free(prep);
     }
     if (r.effects & NORA_FX_SHADOW) shadow_build(&r);
     if (r.effects & NORA_FX_AO) compute_ao(&r);
-    shade_pass(&r);
+    { double _t2=rt_now(); shade_pass(&r); if(getenv("NORA_RASTER_TIMING"))fprintf(stderr,"shade %.1f\n",(rt_now()-_t2)*1000); }
     if (r.effects & NORA_FX_GI) gi_pass(&r);
     if (r.effects & NORA_FX_SSR) ssr_pass(&r);
     /* wireframe / selection edges are drawn by the caller over the
@@ -987,7 +1128,7 @@ int nora_raster(const nora_scene *s, const nora_camera *cam, int w, int h, const
         depth = own_depth;
         if (!depth) return 0;
     }
-    drawn = render_linear(s, cam, w, h, o, 0.0f, 0.0f, depth, ids, &color, NULL);
+    drawn = render_linear(s, cam, w, h, o, 0.0f, 0.0f, depth, ids, &color, NULL, NULL);
     if (color) {
         finalize(color, w, h, effects, rgba);
         draw_edges(s, cam, w, h, o, rgba, depth);
@@ -1011,6 +1152,7 @@ struct nora_viewport {
     int selected, wireframe, effects, ntris;
     v3 bmn, bmx;
     const nora_scene *scene;
+    proxy_cache proxy;
 };
 
 nora_viewport *nora_viewport_create(void) { return (nora_viewport *)calloc(1, sizeof(nora_viewport)); }
@@ -1020,10 +1162,15 @@ void nora_viewport_destroy(nora_viewport *vp) {
     free(vp->history);
     free(vp->scratch.gbuf); free(vp->scratch.color); free(vp->scratch.ao);
     free(vp->scratch.aux); free(vp->scratch.shadow); free(vp->scratch.prep);
+    free(vp->proxy.tris);
     free(vp);
 }
 
-void nora_viewport_reset(nora_viewport *vp) { if (vp) vp->frames = 0; }
+void nora_viewport_reset(nora_viewport *vp) {
+    if (!vp) return;
+    vp->frames = 0;
+}
+int nora_viewport_proxy_tris(const nora_viewport *vp) { return vp ? vp->proxy.n : 0; }
 int nora_viewport_frames(const nora_viewport *vp) { return vp ? vp->frames : 0; }
 
 static float halton(int index, int base) {
@@ -1076,7 +1223,7 @@ int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_came
         jx = halton(vp->frames + 1, 2) - 0.5f;
         jy = halton(vp->frames + 1, 3) - 0.5f;
     }
-    drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color, &vp->scratch);
+    drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color, &vp->scratch, &vp->proxy);
     if (color) {
         npix = (size_t)w * h; (void)npix;
         if ((effects & NORA_FX_TAA) && vp->history) {
