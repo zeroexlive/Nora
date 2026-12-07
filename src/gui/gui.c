@@ -234,6 +234,11 @@ struct nora_gui {
     } studios[16];
     int nstudios;
     char studio_name[64];
+    /* Phase 5: object + environment keyframes */
+    struct { int mesh; float frame; nora_xform x; } obj_keys[512];
+    int nobj_keys;
+    struct { float frame; float env_intensity; } env_keys[128];
+    int nenv_keys;
 
     /* dock state and named layouts */
     bool open[PANEL_COUNT];
@@ -549,6 +554,8 @@ static int lib_apply_preset(nora_gui *g, int idx);
 static int lib_apply_env(nora_gui *g, int kind);
 static int studio_save(nora_gui *g, const char *name);
 static int studio_apply(nora_gui *g, int idx);
+static int obj_key_insert(nora_gui *g);
+static int turntable_create(nora_gui *g, float frames);
 static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
@@ -1673,6 +1680,8 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         int si;
         if (sscanf(cmd, "studio apply %d", &si) == 1) return studio_apply(g, si);
     }
+    if (!strcmp(cmd, "objkey")) return obj_key_insert(g);
+    if (!strcmp(cmd, "turntable")) return turntable_create(g, 96);
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -1963,17 +1972,105 @@ static void view_animate_to(nora_gui *g, float yaw, float pitch, float dist, v3 
     g->anim_yaw1 = yaw; g->anim_pitch1 = pitch; g->anim_dist1 = dist;
     g->anim_target1 = target;
 }
+static void obj_anim_apply(nora_gui *g) {
+    int i, j, changed = 0;
+    float f = (float)g->anim_frame;
+    for (i = 0; i < g->scene->nmeshes; i++) {
+        int a = -1, b = -1;
+        for (j = 0; j < g->nobj_keys; j++) {
+            if (g->obj_keys[j].mesh != i) continue;
+            if (g->obj_keys[j].frame <= f && (a < 0 || g->obj_keys[j].frame > g->obj_keys[a].frame)) a = j;
+            if (g->obj_keys[j].frame >= f && (b < 0 || g->obj_keys[j].frame < g->obj_keys[b].frame)) b = j;
+        }
+        if (a < 0 && b < 0) continue;
+        if (a < 0) a = b;
+        if (b < 0) b = a;
+        {
+            float span = g->obj_keys[b].frame - g->obj_keys[a].frame;
+            float k = span > 1e-6f ? (f - g->obj_keys[a].frame) / span : 0.0f;
+            nora_xform x;
+            x.translate = v3_lerp(g->obj_keys[a].x.translate, g->obj_keys[b].x.translate, k);
+            x.scale = v3_lerp(g->obj_keys[a].x.scale, g->obj_keys[b].x.scale, k);
+            x.euler_deg = v3_lerp(g->obj_keys[a].x.euler_deg, g->obj_keys[b].x.euler_deg, k);
+            x.rot = g->obj_keys[a].x.rot;
+            nora_xform_set(&g->scene->meshes[i], &x);
+            changed = 1;
+        }
+    }
+    /* environment intensity keys */
+    {
+        int a = -1, b = -1;
+        for (j = 0; j < g->nenv_keys; j++) {
+            if (g->env_keys[j].frame <= f && (a < 0 || g->env_keys[j].frame > g->env_keys[a].frame)) a = j;
+            if (g->env_keys[j].frame >= f && (b < 0 || g->env_keys[j].frame < g->env_keys[b].frame)) b = j;
+        }
+        if (a >= 0 || b >= 0) {
+            if (a < 0) a = b;
+            if (b < 0) b = a;
+            {
+                float span = g->env_keys[b].frame - g->env_keys[a].frame;
+                float k = span > 1e-6f ? (f - g->env_keys[a].frame) / span : 0.0f;
+                g->scene->env_intensity = g->env_keys[a].env_intensity +
+                    (g->env_keys[b].env_intensity - g->env_keys[a].env_intensity) * k;
+                changed = 1;
+            }
+        }
+    }
+    if (changed) scene_changed(g);
+}
 static void cam_anim_apply(nora_gui *g) {
     nora_camera out;
+    obj_anim_apply(g);
     if (nora_cam_eval(g->scene, (float)g->anim_frame, &g->scene->cam, &out)) {
         g->scene->cam = out;
         cam_from_scene(g);
         camera_changed(g);
     }
 }
+static int obj_key_insert(nora_gui *g) {
+    int i;
+    if (g->sel_mesh < 0) { logf_(g, "object key: select a model first"); return -1; }
+    for (i = 0; i < g->nobj_keys; i++)
+        if (g->obj_keys[i].mesh == g->sel_mesh &&
+            fabsf(g->obj_keys[i].frame - (float)g->anim_frame) < 1e-4f) break;
+    if (i >= g->nobj_keys) {
+        if (g->nobj_keys >= 512) return -1;
+        i = g->nobj_keys++;
+    }
+    g->obj_keys[i].mesh = g->sel_mesh;
+    g->obj_keys[i].frame = (float)g->anim_frame;
+    nora_xform_get(&g->scene->meshes[g->sel_mesh], &g->obj_keys[i].x);
+    logf_(g, "object keyframe: %s at frame %.1f (%d keys)",
+          g->scene->meshes[g->sel_mesh].name, g->anim_frame, g->nobj_keys);
+    return 0;
+}
+static int turntable_create(nora_gui *g, float frames) {
+    int i, n = 9;
+    v3 target = g->scene->cam.target;
+    v3 off = v3_sub(g->scene->cam.pos, target);
+    float dist = v3_len(off);
+    float yaw0 = atan2f(off.x, off.z);
+    if (frames < 2) frames = 96;
+    nora_cam_keys_clear(g->scene);
+    for (i = 0; i < n; i++) {
+        float k = (float)i / (n - 1);
+        float yaw = yaw0 + k * 6.2831853f;
+        nora_camera c = g->scene->cam;
+        c.pos = v3_make(target.x + sinf(yaw) * dist * cosf(0.0f),
+                        g->scene->cam.pos.y,
+                        target.z + cosf(yaw) * dist);
+        /* keep height, orbit in XZ plane */
+        c.pos.y = g->scene->cam.pos.y;
+        nora_cam_key_set(g->scene, k * frames, &c, 0);
+    }
+    g->anim_frame = 0;
+    logf_(g, "turntable: %.0f frames, %d camera keys", (double)frames, g->scene->ncam_keys);
+    cam_anim_apply(g);
+    return 0;
+}
 static void cam_anim_step(nora_gui *g) {
     double now;
-    if (!g->anim_playing || g->scene->ncam_keys == 0) return;
+    if (!g->anim_playing || (g->scene->ncam_keys == 0 && g->nobj_keys == 0)) return;
     now = ntime_now();
     if (g->anim_last > 0.0) {
         float last = g->scene->cam_keys[g->scene->ncam_keys - 1].frame;
@@ -3078,6 +3175,20 @@ static void camera_panel(nora_gui *g, cui_ctx *ui) {
                 g->anim_playing = 0;
             }
         }
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Insert object key", .size = CUI_SIZE_SM)) obj_key_insert(g);
+            if (cui_button(ui, "Insert env key", .size = CUI_SIZE_SM)) {
+                if (g->nenv_keys < 128) {
+                    g->env_keys[g->nenv_keys].frame = (float)g->anim_frame;
+                    g->env_keys[g->nenv_keys].env_intensity = g->scene->env_intensity;
+                    g->nenv_keys++;
+                    logf_(g, "env keyframe at %.1f", g->anim_frame);
+                }
+            }
+            if (cui_button(ui, "Turntable 360", .size = CUI_SIZE_SM)) turntable_create(g, 96);
+        }
+        if (g->nobj_keys > 0)
+            cui_textf(ui, "Object keys: %d, env keys: %d", g->nobj_keys, g->nenv_keys);
         for (ki = 0; ki < g->scene->ncam_keys; ki++) {
             char label[96];
             snprintf(label, sizeof label, "Key %.1f  pos %.2f %.2f %.2f  fov %.1f%s",
