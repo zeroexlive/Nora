@@ -115,6 +115,8 @@ struct nora_gui {
     double tiles_nx, tiles_ny, frame_start, frame_end, temporal;
     double tile_port;
     char tile_host[512];
+    bool profile;
+    char lpe_expr[512], lpe_file[512];
     nora_tile_server *tile_server;
     double subdiv_levels, subdiv_disp, scatter_count, scatter_radius;
     int sel_light, add_light_type;
@@ -524,6 +526,7 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
 }
 
 static void gui_tile_server_toggle(nora_gui *g);
+static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
 static int ensure_built(nora_gui *g) {
     if (g->scene->built) return 0;
@@ -1438,6 +1441,8 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
     g->tile_port = 7357;
     snprintf(g->tile_host, sizeof g->tile_host, "127.0.0.1:7357");
+    snprintf(g->lpe_expr, sizeof g->lpe_expr, "C<RD>.*L");
+    snprintf(g->lpe_file, sizeof g->lpe_file, "nora_lpe.pfm");
     g->exposure = 0.0f;
     g->view_mode = VIEW_EDIT;
     g->shading_mode = 1;
@@ -1593,6 +1598,13 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (sscanf(cmd, "tileclient %511s", a) == 1) {
         snprintf(g->tile_host, sizeof g->tile_host, "%s", a);
         gui_tile_client(g);
+        return 0;
+    }
+    if (!strcmp(cmd, "profile on")) { g->profile = true; return 0; }
+    if (!strcmp(cmd, "profile off")) { g->profile = false; return 0; }
+    if (sscanf(cmd, "lpepass %511s %511s", a, g->lpe_file) == 2) {
+        snprintf(g->lpe_expr, sizeof g->lpe_expr, "%s", a);
+        gui_write_lpe_expr(g);
         return 0;
     }
     if (!strcmp(cmd, "denoise oidn on")) { g->denoise_oidn = true; g->tex_dirty = 1; return 0; }
@@ -2399,6 +2411,46 @@ static void gui_write_lpe(nora_gui *g) {
     }
     free(direct); free(beauty);
 }
+static void gui_write_lpe_expr(nora_gui *g) {
+    nora_lpe_kind kind = nora_lpe_parse(g->lpe_expr);
+    nora_settings st, dst;
+    size_t np, k;
+    float *direct = NULL, *beauty = NULL;
+    if (kind == NORA_LPE_INVALID) {
+        logf_(g, "unsupported LPE expression %s (try C.*L, C<RD>L, C<RD>.*L)", g->lpe_expr);
+        return;
+    }
+    if (ensure_built(g) != 0) return;
+    base_settings(g, &st);
+    np = (size_t)st.width * st.height;
+    beauty = (float *)malloc(sizeof(float) * 3 * np);
+    if (!beauty || nora_render_blocking(g->scene, &st, beauty, NULL) != 0) {
+        logf_(g, "LPE render failed");
+        free(beauty);
+        return;
+    }
+    if (kind == NORA_LPE_BEAUTY) {
+        nora_write_image(g->lpe_file, beauty, st.width, st.height,
+                         g->exposure, (nora_tonemap)g->tonemap_idx);
+    } else {
+        direct = (float *)malloc(sizeof(float) * 3 * np);
+        dst = st; dst.max_depth = 1; dst.integrator = NORA_INT_PT;
+        if (!direct || nora_render_blocking(g->scene, &dst, direct, NULL) != 0) {
+            logf_(g, "LPE render failed");
+            free(direct); free(beauty);
+            return;
+        }
+        if (kind == NORA_LPE_INDIRECT)
+            for (k = 0; k < 3 * np; k++) {
+                direct[k] = beauty[k] - direct[k];
+                if (direct[k] < 0) direct[k] = 0;
+            }
+        nora_write_image(g->lpe_file, direct, st.width, st.height,
+                         g->exposure, (nora_tonemap)g->tonemap_idx);
+    }
+    logf_(g, "wrote LPE pass %s -> %s", g->lpe_expr, g->lpe_file);
+    free(direct); free(beauty);
+}
 static void gui_write_exr(nora_gui *g, int deep) {
     nora_settings st; size_t np; float *img, *bufs[7]; nora_aov_set set; int bi, rc;
     if (!nora_exr_available()) { logf_(g, "EXR: OpenEXR not compiled in"); return; }
@@ -2568,6 +2620,13 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
                   nora_render_settings(g->render)->integrator == NORA_INT_MMLT) && g->render_kind == 2)
             cui_textf(ui, "%.1f s  -  %lld mutations  -  acceptance %.0f%%%s", rs.elapsed, (long long)rs.samples, 100.0 * rs.acceptance, rs.phase == 4 ? "  -  paused" : "");
         else cui_textf(ui, "%.1f s  -  %lld samples%s", rs.elapsed, (long long)rs.samples, rs.phase == 4 ? "  -  paused" : "");
+        if (g->profile) {
+            const nora_settings *st = nora_render_settings(g->render);
+            cui_textf(ui, "profile: %s %dx%d spp=%d threads=%d elapsed=%.3fs samples=%lld samples/s=%.0f",
+                      nora_integrator_name(st->integrator), st->width, st->height,
+                      st->spp, st->threads, rs.elapsed, (long long)rs.samples,
+                      rs.elapsed > 0.0 ? (double)rs.samples / rs.elapsed : 0.0);
+        }
     }
     cui_row(ui, .gap = 8) {
         if (cui_button(ui, "Save checkpoint", .icon = CUI_ICON_SAVE, .size = CUI_SIZE_SM, .disabled = !g->render || g->render_kind != 2)) menu_checkpoint(g, 0);
@@ -2591,6 +2650,7 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         cui_number(ui, "h", &g->height, 16, 8192, .label = "Height", .step = 64, .width = CUI_FILL);
     }
     cui_switch(ui, "Switch to MLT when the camera stops", &g->auto_mlt);
+    cui_switch(ui, "Profiling summary", &g->profile);
     cui_label(ui, "Sampling");
     cui_switch(ui, "Path guiding (PT)", &g->guiding);
     cui_switch(ui, "SMS caustics (biased)", &g->sms);
@@ -2625,6 +2685,11 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         if (cui_button(ui, "Write AOVs", .size = CUI_SIZE_SM)) gui_write_aovs(g);
         if (cui_button(ui, "Write LPE", .size = CUI_SIZE_SM)) gui_write_lpe(g);
         if (cui_button(ui, "LightMix", .size = CUI_SIZE_SM)) gui_lightmix(g);
+    }
+    cui_row(ui, .gap = 8) {
+        cui_input(ui, "lpe_expr", g->lpe_expr, sizeof g->lpe_expr, .label = "LPE expression");
+        cui_input(ui, "lpe_file", g->lpe_file, sizeof g->lpe_file, .label = "LPE output file");
+        if (cui_button(ui, "Write LPE pass", .size = CUI_SIZE_SM)) gui_write_lpe_expr(g);
     }
     cui_row(ui, .gap = 8) {
         if (cui_button(ui, "Multi-layer EXR", .size = CUI_SIZE_SM)) gui_write_exr(g, 0);
