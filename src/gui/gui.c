@@ -556,6 +556,7 @@ static int studio_save(nora_gui *g, const char *name);
 static int studio_apply(nora_gui *g, int idx);
 static int obj_key_insert(nora_gui *g);
 static int turntable_create(nora_gui *g, float frames);
+static int bake_maps(nora_gui *g, int size, float cage);
 static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
@@ -1682,6 +1683,7 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     }
     if (!strcmp(cmd, "objkey")) return obj_key_insert(g);
     if (!strcmp(cmd, "turntable")) return turntable_create(g, 96);
+    if (!strcmp(cmd, "bake maps")) return bake_maps(g, 512, 0.5f);
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -3385,6 +3387,100 @@ static int studio_apply(nora_gui *g, int idx) {
     logf_(g, "studio applied: %s", g->studios[idx].name);
     scene_changed(g);
     return 0;
+}
+
+
+/* ---- Phase 6: texture baking (high -> low) ---- */
+static int bake_maps(nora_gui *g, int size, float cage) {
+    int W = size, H = size, i, x, y, covered = 0;
+    float *normal_map, *ao_map, *id_map;
+    char path[600];
+    if (g->sel_mesh < 0) { logf_(g, "bake: select the low-poly model first"); return -1; }
+    if (ensure_built(g) != 0) return -1;
+    normal_map = (float *)calloc((size_t)W * H * 3, sizeof(float));
+    ao_map = (float *)calloc((size_t)W * H * 3, sizeof(float));
+    id_map = (float *)calloc((size_t)W * H * 3, sizeof(float));
+    if (!normal_map || !ao_map || !id_map) { free(normal_map); free(ao_map); free(id_map); return -1; }
+    for (i = 0; i < g->scene->ntris; i++) {
+        nora_tri *tr = &g->scene->tris[i];
+        float u[3], v[3];
+        v3 p[3], nrm;
+        int k, minx, maxx, miny, maxy;
+        if (tr->mesh != g->sel_mesh) continue;
+        for (k = 0; k < 3; k++) {
+            if (tr->t[k] < 0) { u[k] = 0; v[k] = 0; }
+            else { u[k] = g->scene->uv[tr->t[k] * 2]; v[k] = g->scene->uv[tr->t[k] * 2 + 1]; }
+            p[k] = g->scene->pos[tr->v[k]];
+        }
+        nrm = v3_norm(v3_cross(v3_sub(p[1], p[0]), v3_sub(p[2], p[0])));
+        minx = (int)(fminf(u[0], fminf(u[1], u[2])) * W); maxx = (int)(fmaxf(u[0], fmaxf(u[1], u[2])) * W);
+        miny = (int)(fminf(v[0], fminf(v[1], v[2])) * H); maxy = (int)(fmaxf(v[0], fmaxf(v[1], v[2])) * H);
+        if (minx < 0) minx = 0; if (miny < 0) miny = 0;
+        if (maxx >= W) maxx = W - 1; if (maxy >= H) maxy = H - 1;
+        for (y = miny; y <= maxy; y++) for (x = minx; x <= maxx; x++) {
+            float pu = (x + 0.5f) / W, pv = (y + 0.5f) / H;
+            float d = (u[1] - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (v[1] - v[0]);
+            float b1, b2, b0;
+            v3 pos, hn;
+            ray3 r;
+            nora_hit hit;
+            size_t o;
+            if (fabsf(d) < 1e-12f) continue;
+            b1 = ((pu - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (pv - v[0])) / d;
+            b2 = ((u[1] - u[0]) * (pv - v[0]) - (pu - u[0]) * (v[1] - v[0])) / d;
+            b0 = 1.0f - b1 - b2;
+            if (b0 < 0 || b1 < 0 || b2 < 0) continue;
+            pos = v3_add(v3_add(v3_scale(p[0], b0), v3_scale(p[1], b1)), v3_scale(p[2], b2));
+            /* cast from cage offset toward low surface, hit high poly */
+            r.o = v3_add(pos, v3_scale(nrm, cage));
+            r.d = v3_scale(nrm, -1.0f);
+            r.tmin = 1e-5f; r.tmax = cage * 2.0f + 1.0f; r.time = 0; r.vis = 0;
+            hn = nrm;
+            if (nora_intersect(g->scene, &r, &hit) && hit.tri >= 0 &&
+                g->scene->tris[hit.tri].mesh != g->sel_mesh) {
+                nora_tri *ht = &g->scene->tris[hit.tri];
+                v3 hp0 = g->scene->pos[ht->v[0]], hp1 = g->scene->pos[ht->v[1]], hp2 = g->scene->pos[ht->v[2]];
+                hn = v3_norm(v3_cross(v3_sub(hp1, hp0), v3_sub(hp2, hp0)));
+                if (v3_dot(hn, nrm) < 0) hn = v3_scale(hn, -1.0f);
+                pos = v3_add(r.o, v3_scale(r.d, hit.t));
+            }
+            o = ((size_t)(H - 1 - y) * W + x) * 3;
+            normal_map[o] = hn.x * 0.5f + 0.5f;
+            normal_map[o + 1] = hn.y * 0.5f + 0.5f;
+            normal_map[o + 2] = hn.z * 0.5f + 0.5f;
+            /* AO: hemisphere occlusion rays */
+            {
+                int s, occ = 0, ns = 16;
+                v3 tang = fabsf(hn.y) < 0.9f ? v3_norm(v3_cross(v3_make(0,1,0), hn))
+                                              : v3_norm(v3_cross(v3_make(1,0,0), hn));
+                v3 bit = v3_cross(hn, tang);
+                for (s = 0; s < ns; s++) {
+                    float a = s * 2.399963f;
+                    float rr = sqrtf((s + 0.5f) / ns);
+                    v3 dir = v3_norm(v3_add(v3_add(v3_scale(tang, cosf(a) * rr),
+                                                    v3_scale(bit, sinf(a) * rr)),
+                                             v3_scale(hn, sqrtf(1.0f - rr * rr * 0.9f))));
+                    ray3 ar;
+                    ar.o = v3_add(pos, v3_scale(hn, 1e-4f));
+                    ar.d = dir; ar.tmin = 1e-4f; ar.tmax = 2.0f; ar.time = 0; ar.vis = 0;
+                    if (nora_occluded(g->scene, &ar)) occ++;
+                }
+                ao_map[o] = ao_map[o + 1] = ao_map[o + 2] = 1.0f - (float)occ / ns;
+            }
+            id_map[o] = (float)((g->sel_mesh * 37) % 256) / 255.0f;
+            id_map[o + 1] = (float)((g->sel_mesh * 91 + 40) % 256) / 255.0f;
+            id_map[o + 2] = (float)((g->sel_mesh * 53 + 120) % 256) / 255.0f;
+            covered++;
+        }
+    }
+    snprintf(path, sizeof path, "bake_normal.png");
+    nora_write_image(path, normal_map, W, H, 1.0f, (nora_tonemap)0);
+    nora_write_image("bake_ao.png", ao_map, W, H, 1.0f, (nora_tonemap)0);
+    nora_write_image("bake_id.png", id_map, W, H, 1.0f, (nora_tonemap)0);
+    logf_(g, "baked %dx%d normal/AO/ID (%d texels) to bake_normal.png bake_ao.png bake_id.png",
+          W, H, covered);
+    free(normal_map); free(ao_map); free(id_map);
+    return covered > 0 ? 0 : -1;
 }
 
 static void library_panel(nora_gui *g, cui_ctx *ui) {
