@@ -49,7 +49,7 @@
 #define SRC_CAP (64 * 1024)
 #define MAX_DEPS 64
 #define RING_PTS 48
-#define PANEL_COUNT 9
+#define PANEL_COUNT 10
 #define MAX_LAYOUTS 32
 
 enum { VIEW_EDIT = 0, VIEW_RENDER = 1 };
@@ -71,7 +71,7 @@ typedef struct gui_layout {
 
 static const char *const k_panels[PANEL_COUNT] = {
     "Viewport", "Node Editor", "Outliner", "Properties", "Render Settings",
-    "OSL Source", "Log", "Camera", "Layouts"
+    "OSL Source", "Log", "Camera", "Layouts", "Library"
 };
 static const char *const k_layout_default =
     "dock1 h0.19(v0.5([*Outliner],[*Properties]),h0.7(v0.6([*Viewport],[*Node Editor]),"
@@ -535,6 +535,8 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
 }
 
 static void gui_tile_server_toggle(nora_gui *g);
+static int lib_apply_preset(nora_gui *g, int idx);
+static int lib_apply_env(nora_gui *g, int kind);
 static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
@@ -1649,6 +1651,11 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     }
     if (!strcmp(cmd, "preview denoise on")) { g->preview_denoise = 1; g->tex_dirty = 1; return 0; }
     if (!strcmp(cmd, "preview denoise off")) { g->preview_denoise = 0; g->tex_dirty = 1; return 0; }
+    {
+        int pi;
+        if (sscanf(cmd, "preset %d", &pi) == 1) return lib_apply_preset(g, pi);
+        if (sscanf(cmd, "envpreset %d", &pi) == 1) return lib_apply_env(g, pi);
+    }
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -3075,6 +3082,171 @@ static void camera_panel(nora_gui *g, cui_ctx *ui) {
     if (changed) camera_changed(g);
     cui_scroll_end(ui);
 }
+
+/* ---- Phase 2: material + HDRI library (KeyShot/Marmoset style) ---- */
+typedef struct lib_preset {
+    const char *cat, *name;
+    nora_mat_type type;
+    float r, g, b, roughness, metallic, clearcoat, ior, transmission, sheen, sss;
+} lib_preset;
+static const lib_preset k_presets[] = {
+    {"Metals","Polished chrome",NORA_MAT_CONDUCTOR,0.95f,0.95f,0.96f,0.03f,1,0,1.5f,0,0,0},
+    {"Metals","Brushed aluminium",NORA_MAT_CONDUCTOR,0.91f,0.92f,0.92f,0.35f,1,0,1.5f,0,0,0},
+    {"Metals","Gold",NORA_MAT_CONDUCTOR,1.0f,0.71f,0.29f,0.08f,1,0,1.5f,0,0,0},
+    {"Metals","Copper",NORA_MAT_CONDUCTOR,0.95f,0.64f,0.54f,0.12f,1,0,1.5f,0,0,0},
+    {"Metals","Blackened steel",NORA_MAT_CONDUCTOR,0.35f,0.35f,0.37f,0.4f,1,0,1.5f,0,0,0},
+    {"Metals","Titanium",NORA_MAT_CONDUCTOR,0.62f,0.60f,0.58f,0.25f,1,0,1.5f,0,0,0},
+    {"Plastics","Glossy white plastic",NORA_MAT_DISNEY,0.95f,0.95f,0.95f,0.15f,0,0.3f,1.46f,0,0,0},
+    {"Plastics","Matte black plastic",NORA_MAT_DISNEY,0.03f,0.03f,0.03f,0.6f,0,0,1.46f,0,0,0},
+    {"Plastics","Red plastic",NORA_MAT_DISNEY,0.7f,0.02f,0.02f,0.25f,0,0.5f,1.46f,0,0,0},
+    {"Plastics","Blue plastic",NORA_MAT_DISNEY,0.02f,0.1f,0.7f,0.25f,0,0.5f,1.46f,0,0,0},
+    {"Paint","Car paint red",NORA_MAT_DISNEY,0.6f,0.01f,0.01f,0.3f,0.6f,1.0f,1.5f,0,0,0},
+    {"Paint","Car paint pearl white",NORA_MAT_DISNEY,0.95f,0.94f,0.92f,0.25f,0.3f,1.0f,1.5f,0,0,0},
+    {"Paint","Matte paint grey",NORA_MAT_DISNEY,0.4f,0.4f,0.42f,0.7f,0,0,1.5f,0,0,0},
+    {"Glass","Clear glass",NORA_MAT_DIELECTRIC,1,1,1,0.0f,0,0,1.52f,0,0,0},
+    {"Glass","Frosted glass",NORA_MAT_DIELECTRIC,1,1,1,0.35f,0,0,1.52f,0,0,0},
+    {"Glass","Tinted glass",NORA_MAT_DIELECTRIC,0.6f,0.8f,0.7f,0.05f,0,0,1.52f,0,0,0},
+    {"Glass","Diamond",NORA_MAT_DIELECTRIC,1,1,1,0.0f,0,0,2.42f,0,0,0},
+    {"Fabric","Cotton white",NORA_MAT_OPENPBR,0.9f,0.88f,0.85f,0.9f,0,0,1.4f,0,0.8f,0},
+    {"Fabric","Denim blue",NORA_MAT_OPENPBR,0.08f,0.15f,0.35f,0.85f,0,0,1.4f,0,0.6f,0},
+    {"Fabric","Velvet red",NORA_MAT_OPENPBR,0.35f,0.01f,0.03f,0.8f,0,0,1.4f,0,1.0f,0},
+    {"Fabric","Leather brown",NORA_MAT_DISNEY,0.25f,0.12f,0.05f,0.55f,0,0.2f,1.45f,0,0,0},
+    {"Wood","Oak",NORA_MAT_DISNEY,0.55f,0.38f,0.2f,0.6f,0,0.1f,1.45f,0,0,0},
+    {"Wood","Walnut",NORA_MAT_DISNEY,0.3f,0.18f,0.1f,0.5f,0,0.2f,1.45f,0,0,0},
+    {"Wood","Ebony",NORA_MAT_DISNEY,0.08f,0.05f,0.04f,0.4f,0,0.3f,1.45f,0,0,0},
+    {"Stone","Marble white",NORA_MAT_DISNEY,0.92f,0.92f,0.9f,0.2f,0,0.4f,1.5f,0,0,0.2f},
+    {"Stone","Concrete",NORA_MAT_DIFFUSE,0.5f,0.5f,0.48f,0.95f,0,0,1.5f,0,0,0},
+    {"Stone","Granite dark",NORA_MAT_DISNEY,0.15f,0.15f,0.16f,0.35f,0,0.2f,1.5f,0,0,0},
+    {"Skin","Skin",NORA_MAT_DISNEY,0.85f,0.6f,0.5f,0.5f,0,0,1.4f,0,0,0.7f},
+    {"Skin","Wax",NORA_MAT_DISNEY,0.95f,0.9f,0.8f,0.4f,0,0,1.4f,0,0,0.9f},
+    {"Rubber","Rubber black",NORA_MAT_DIFFUSE,0.02f,0.02f,0.02f,0.9f,0,0,1.5f,0,0,0},
+    {"Ceramic","Glazed ceramic",NORA_MAT_DISNEY,0.95f,0.95f,0.96f,0.08f,0,0.8f,1.5f,0,0,0},
+    {"Ceramic","Porcelain blue",NORA_MAT_DISNEY,0.2f,0.35f,0.8f,0.1f,0,0.8f,1.5f,0,0,0},
+};
+static int lib_apply_preset(nora_gui *g, int idx) {
+    const lib_preset *pr;
+    nora_material m;
+    int mi, i;
+    if (idx < 0 || idx >= (int)(sizeof k_presets / sizeof k_presets[0])) return -1;
+    if (g->sel_mesh < 0 || g->sel_mesh >= g->scene->nmeshes) {
+        logf_(g, "library: select a model first");
+        return -1;
+    }
+    pr = &k_presets[idx];
+    nora_material_default(&m, pr->name);
+    m.type = pr->type;
+    m.color = v3_make(pr->r, pr->g, pr->b);
+    m.edge_tint = m.color;
+    m.roughness = pr->roughness;
+    m.metallic = pr->metallic;
+    m.clearcoat = pr->clearcoat;
+    m.ior = pr->ior;
+    m.transmission = pr->transmission;
+    m.sheen = pr->sheen;
+    m.sss_weight = pr->sss;
+    if (pr->sss > 0) { m.sss_color = m.color; m.sss_radius = 0.5f; }
+    mi = nora_scene_add_material(g->scene, &m);
+    if (mi < 0) return -1;
+    for (i = 0; i < g->scene->ntris; i++)
+        if (g->scene->tris[i].mesh == g->sel_mesh) g->scene->tris[i].mat = mi;
+    g->sel_mat = mi;
+    logf_(g, "library: %s applied to %s", pr->name, g->scene->meshes[g->sel_mesh].name);
+    scene_changed(g);
+    return 0;
+}
+/* Procedural studio HDRI: gradient + softbox pins, equirect 512x256. */
+static int lib_apply_env(nora_gui *g, int kind) {
+    static const char *names[] = {"Studio softbox", "Studio dark", "Outdoor sky", "Sunset", "Warehouse"};
+    int W = 512, H = 256, x, y, ti;
+    float *rgb = (float *)malloc(sizeof(float) * 3 * (size_t)W * H);
+    nora_texture *nt;
+    if (!rgb || kind < 0 || kind > 4) { free(rgb); return -1; }
+    for (y = 0; y < H; y++) {
+        float v = (float)y / (H - 1);          /* 0 top .. 1 bottom */
+        for (x = 0; x < W; x++) {
+            float u = (float)x / (W - 1);
+            float r, gg, b;
+            if (kind == 0) { r = gg = b = 0.25f + 0.75f * (1.0f - v); }
+            else if (kind == 1) { r = gg = b = 0.02f + 0.1f * (1.0f - v); }
+            else if (kind == 2) { r = 0.3f + 0.5f * (1 - v); gg = 0.5f + 0.4f * (1 - v); b = 0.9f; if (v > 0.55f) { r = gg = b = 0.3f; } }
+            else if (kind == 3) { r = 0.9f; gg = 0.45f + 0.3f * (1 - v); b = 0.25f + 0.4f * (1 - v); if (v > 0.55f) { r = 0.15f; gg = 0.1f; b = 0.1f; } }
+            else { r = gg = b = 0.15f + 0.3f * (1 - v); }
+            /* softbox pins */
+            {
+                static const float pins[3][4] = {{0.25f,0.3f,0.18f,6.0f},{0.7f,0.35f,0.12f,4.0f},{0.5f,0.15f,0.3f,3.0f}};
+                int k;
+                for (k = 0; k < 3; k++) {
+                    float du = fabsf(u - pins[k][0]); if (du > 0.5f) du = 1.0f - du;
+                    float dv = v - pins[k][1];
+                    float d = sqrtf(du * du * 4.0f + dv * dv);
+                    float s = pins[k][3] * expf(-d * d / (pins[k][2] * pins[k][2]));
+                    r += s; gg += s; b += s;
+                }
+            }
+            rgb[((size_t)y * W + x) * 3 + 0] = r;
+            rgb[((size_t)y * W + x) * 3 + 1] = gg;
+            rgb[((size_t)y * W + x) * 3 + 2] = b;
+        }
+    }
+    if (g->scene->ntexs >= g->scene->cap_texs) {
+        int nc = g->scene->cap_texs ? g->scene->cap_texs * 2 : 16;
+        nt = (nora_texture *)realloc(g->scene->texs, sizeof(nora_texture) * (size_t)nc);
+        if (!nt) { free(rgb); return -1; }
+        g->scene->texs = nt; g->scene->cap_texs = nc;
+    }
+    ti = g->scene->ntexs++;
+    memset(&g->scene->texs[ti], 0, sizeof(nora_texture));
+    snprintf(g->scene->texs[ti].path, sizeof g->scene->texs[ti].path, "library:%s", names[kind]);
+    g->scene->texs[ti].w = W; g->scene->texs[ti].h = H;
+    g->scene->texs[ti].rgb = rgb;
+    g->scene->texs[ti].nmips = 1;
+    g->scene->texs[ti].mip[0] = rgb;
+    g->scene->texs[ti].mip_w[0] = W; g->scene->texs[ti].mip_h[0] = H;
+    g->scene->env_tex = ti;
+    g->scene->env_color = v3_make(0, 0, 0);
+    if (g->scene->env_intensity <= 0) g->scene->env_intensity = 1.0f;
+    logf_(g, "library: environment %s", names[kind]);
+    scene_changed(g);
+    return 0;
+}
+static void library_panel(nora_gui *g, cui_ctx *ui) {
+    int i;
+    const char *cat = "";
+    cui_scroll_begin(ui, "library");
+    cui_heading(ui, "Material library", 4);
+    cui_muted(ui, "Select a model, then click a preset to apply it.");
+    for (i = 0; i < (int)(sizeof k_presets / sizeof k_presets[0]); i++) {
+        if (strcmp(cat, k_presets[i].cat)) {
+            cat = k_presets[i].cat;
+            cui_label(ui, cat);
+        }
+        cui_push_id(ui, i);
+        if (cui_button(ui, k_presets[i].name, .size = CUI_SIZE_SM)) lib_apply_preset(g, i);
+        cui_pop_id(ui);
+    }
+    cui_separator(ui);
+    cui_heading(ui, "Environment library (HDRI)", 4);
+    {
+        static const char *envs[] = {"Studio softbox", "Studio dark", "Outdoor sky", "Sunset", "Warehouse"};
+        for (i = 0; i < 5; i++) {
+            cui_push_id(ui, 1000 + i);
+            if (cui_button(ui, envs[i], .size = CUI_SIZE_SM)) lib_apply_env(g, i);
+            cui_pop_id(ui);
+        }
+    }
+    cui_label(ui, "HDRI editor");
+    {
+        double inten = g->scene->env_intensity, rot = g->scene->env_rotation;
+        if (cui_number(ui, "env_inten", &inten, 0, 100, .label = "Intensity", .step = 0.1, .decimals = 2, .width = CUI_FILL)) {
+            g->scene->env_intensity = (float)inten; scene_changed(g);
+        }
+        if (cui_number(ui, "env_rot", &rot, -360, 360, .label = "Rotation", .step = 5, .decimals = 0, .width = CUI_FILL)) {
+            g->scene->env_rotation = (float)rot; scene_changed(g);
+        }
+    }
+    cui_scroll_end(ui);
+}
+
 static void layouts_panel(nora_gui *g, cui_ctx *ui) {
     int i;
     cui_scroll_begin(ui, &(cui_scroll_opts){ ._ = 0, .id = "layouts_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8 });
@@ -3330,7 +3502,8 @@ void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
             case 5: source_panel(g, ui); break;
             case 6: log_panel(g, ui); break;
             case 7: camera_panel(g, ui); break;
-            default: layouts_panel(g, ui); break;
+            case 8: layouts_panel(g, ui); break;
+            default: library_panel(g, ui); break;
             }
             cui_dock_panel_end(ui);
         }
