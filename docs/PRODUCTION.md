@@ -60,7 +60,7 @@ automatically when installed.
   against OpenUSD (imaging for Hydra); without it, USDA subset import is the
   supported USD path. Alembic import requires building against Alembic.
 - HdNora translates mesh/camera/material/light prims and renders color/depth
-  AOVs; curves, volumes, and textured material networks are not yet mapped.
+  AOVs; basis curves (hair material), volumes (homogeneous medium), and UsdUVTexture diffuse maps are mapped.
 - MaterialX covers standard_surface/open_pbr_surface plus the documented
   base-colour node graph, not the full MaterialX specification.
 - OCIO uses OpenColorIO when available and otherwise falls back to a
