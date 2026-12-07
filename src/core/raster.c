@@ -60,7 +60,11 @@ enum { GB_ALB = 0, GB_NRM = 3, GB_WORLD = 6, GB_F0 = 9, GB_EMIS = 12,
 
 #define SHADOW_RES 512
 
-typedef struct raster_scratch { float *gbuf, *color, *ao; size_t cap; } raster_scratch;
+typedef struct raster_scratch {
+    float *gbuf, *color, *ao, *aux, *shadow;
+    void *prep;
+    size_t cap, prep_cap;
+} raster_scratch;
 typedef struct rctx {
     const nora_scene *s;
     cam_xf c;
@@ -78,9 +82,15 @@ typedef struct rctx {
     v3 sh_center, sh_r, sh_u;
     float sh_radius;
     int clip_y0, clip_y1;       /* row band for parallel fill */
+    raster_scratch *scratch;
+    v3 bmn, bmx;
 } rctx;
 
 static float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (by - ay) * (px - ax); }
+static void scene_bounds_cached(const nora_scene *s, v3 *bmn, v3 *bmx) {
+    if (s->built) { *bmn = s->bmin; *bmx = s->bmax; }
+    else nora_scene_bounds(s, bmn, bmx);
+}
 
 /* Row-band parallelism for the per-pixel passes (shade/SSR/finalize/AO).
  * The triangle fill stays serial (depth races); everything after it is
@@ -131,10 +141,11 @@ static v3 ggx_spec(v3 n, v3 v, v3 l, v3 f0, float roughness) {
 static void shadow_build(rctx *r) {
     v3 bmn, bmx, up;
     int t, k;
-    r->shadow = (float *)malloc(sizeof(float) * SHADOW_RES * SHADOW_RES);
+    r->shadow = (r->scratch && r->scratch->shadow) ? r->scratch->shadow
+        : (float *)malloc(sizeof(float) * SHADOW_RES * SHADOW_RES);
     if (!r->shadow) return;
     for (t = 0; t < SHADOW_RES * SHADOW_RES; t++) r->shadow[t] = -1e30f;
-    nora_scene_bounds(r->s, &bmn, &bmx);
+    bmn = r->bmn; bmx = r->bmx;
     r->sh_center = v3_scale(v3_add(bmn, bmx), 0.5f);
     r->sh_radius = fmaxf(0.5f * v3_len(v3_sub(bmx, bmn)), 1e-4f);
     up = fabsf(r->key.y) > 0.95f ? v3_make(1, 0, 0) : v3_make(0, 1, 0);
@@ -157,18 +168,24 @@ static void shadow_build(rctx *r) {
         x1 = (int)ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2]))); if (x1 > SHADOW_RES - 1) x1 = SHADOW_RES - 1;
         y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2]))); if (y0 < 0) y0 = 0;
         y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))); if (y1 > SHADOW_RES - 1) y1 = SHADOW_RES - 1;
-        for (y = y0; y <= y1; y++)
-            for (x = x0; x <= x1; x++) {
-                float px = (float)x + 0.5f, py = (float)y + 0.5f;
-                float w0 = edge(sx[1], sy[1], sx[2], sy[2], px, py) / area;
-                float w1 = edge(sx[2], sy[2], sx[0], sy[0], px, py) / area;
-                float w2 = 1.0f - w0 - w1, d;
-                size_t i;
-                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-                d = w0 * sd[0] + w1 * sd[1] + w2 * sd[2];
-                i = (size_t)y * SHADOW_RES + x;
-                if (d > r->shadow[i]) r->shadow[i] = d;
+        {
+            float inv_area = 1.0f / area;
+            float dw0 = -(sy[2] - sy[1]) * inv_area;
+            float dw1 = -(sy[0] - sy[2]) * inv_area;
+            for (y = y0; y <= y1; y++) {
+                float py = (float)y + 0.5f, px0 = (float)x0 + 0.5f;
+                float w0 = edge(sx[1], sy[1], sx[2], sy[2], px0, py) * inv_area;
+                float w1 = edge(sx[2], sy[2], sx[0], sy[0], px0, py) * inv_area;
+                for (x = x0; x <= x1; x++, w0 += dw0, w1 += dw1) {
+                    float w2 = 1.0f - w0 - w1, d;
+                    size_t i;
+                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                    d = w0 * sd[0] + w1 * sd[1] + w2 * sd[2];
+                    i = (size_t)y * SHADOW_RES + x;
+                    if (d > r->shadow[i]) r->shadow[i] = d;
+                }
             }
+        }
     }
 }
 
@@ -555,17 +572,18 @@ static void gi_apply_rows(void *ctx, int y0, int y1) {
 static void gi_pass(rctx *r) {
     gi_ctx c;
     size_t npix = (size_t)r->w * r->h;
-    float *base = (float *)malloc(sizeof(float) * npix * 3);
+    float *base = (r->scratch && r->scratch->aux) ? r->scratch->aux
+        : (float *)malloc(sizeof(float) * npix * 3);
     if (!base) return;
     memcpy(base, r->color, sizeof(float) * npix * 3);
     c.r = r; c.base = base;
     c.gw = (r->w + 3) / 4; c.gh = (r->h + 3) / 4;
     c.gi = (float *)calloc((size_t)c.gw * c.gh * 3, sizeof(float));
-    if (!c.gi) { free(base); return; }
+    if (!c.gi) { if (!r->scratch || base != r->scratch->aux) free(base); return; }
     parallel_rows(gi_rows, &c, c.gh);
     parallel_rows(gi_apply_rows, &c, r->h);
     free(c.gi);
-    free(base);
+    if (!r->scratch || base != r->scratch->aux) free(base);
 }
 
 /* ------------------------------------------- screen-space reflections */
@@ -646,11 +664,12 @@ static void ssr_rows(void *ctx, int y0, int y1) {
 }
 static void ssr_pass(rctx *r) {
     size_t npix = (size_t)r->w * r->h;
-    r->ssr_base = (float *)malloc(sizeof(float) * npix * 3);
+    r->ssr_base = (r->scratch && r->scratch->aux) ? r->scratch->aux
+        : (float *)malloc(sizeof(float) * npix * 3);
     if (!r->ssr_base) return;
     memcpy(r->ssr_base, r->color, sizeof(float) * npix * 3);
     parallel_rows(ssr_rows, r, r->h);
-    free(r->ssr_base);
+    if (!r->scratch || r->ssr_base != r->scratch->aux) free(r->ssr_base);
     r->ssr_base = NULL;
 }
 
@@ -826,12 +845,16 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     r.effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
     if (scratch) {
         if (scratch->cap < npix) {
-            free(scratch->gbuf); free(scratch->color); free(scratch->ao);
+            free(scratch->gbuf); free(scratch->color); free(scratch->ao); free(scratch->aux);
             scratch->gbuf = (float *)malloc(sizeof(float) * npix * GB_STRIDE);
             scratch->color = (float *)malloc(sizeof(float) * npix * 3);
             scratch->ao = (float *)malloc(sizeof(float) * npix);
-            scratch->cap = (scratch->gbuf && scratch->color && scratch->ao) ? npix : 0;
+            scratch->aux = (float *)malloc(sizeof(float) * npix * 3);
+            scratch->cap = (scratch->gbuf && scratch->color && scratch->ao && scratch->aux) ? npix : 0;
         }
+        if (!scratch->shadow)
+            scratch->shadow = (float *)malloc(sizeof(float) * SHADOW_RES * SHADOW_RES);
+        r.scratch = scratch;
         r.gbuf = scratch->gbuf; r.color = scratch->color; r.ao = scratch->ao;
     } else {
         r.gbuf = (float *)malloc(sizeof(float) * npix * GB_STRIDE); /* depth-gated reads */
@@ -845,7 +868,8 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     cam_setup(&r.c, cam, w, h);
     r.c.jx = jx; r.c.jy = jy;
     r.key = v3_norm(v3_add(v3_add(v3_scale(r.c.f, -0.55f), v3_scale(r.c.u, 0.75f)), v3_scale(r.c.r, -0.35f)));
-    nora_scene_bounds(s, &bmn, &bmx);
+    scene_bounds_cached(s, &bmn, &bmx);
+    r.bmn = bmn; r.bmx = bmx;
     r.diag = fmaxf(v3_len(v3_sub(bmx, bmn)), 1e-4f);
     nearz = fmaxf(NEAR_Z, 1e-5f * r.diag);
     /* background in linear HDR + buffer init, row-parallel */
@@ -857,8 +881,19 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     {
         /* prepare clipped triangles, then fill row bands in parallel
          * (each band owns its rows, so depth writes never race) */
-        prep_tri *prep = (prep_tri *)malloc(sizeof(prep_tri) *
-                                            (size_t)(s->ntris * 2 + 1));
+        prep_tri *prep;
+        if (scratch) {
+            size_t need = (size_t)(s->ntris * 2 + 1);
+            if (scratch->prep_cap < need) {
+                free(scratch->prep);
+                scratch->prep = malloc(sizeof(prep_tri) * need);
+                scratch->prep_cap = scratch->prep ? need : 0;
+            }
+            prep = (prep_tri *)scratch->prep;
+        } else {
+            prep = (prep_tri *)malloc(sizeof(prep_tri) *
+                                      (size_t)(s->ntris * 2 + 1));
+        }
         int nprep = 0;
         if (!prep) return 0;
         for (t = 0; t < s->ntris; t++) {
@@ -894,7 +929,7 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
             r.clip_y0 = 0; r.clip_y1 = h;
             parallel_rows(fill_rows, &fc, h);
         }
-        free(prep);
+        if (!scratch) free(prep);
     }
     if (r.effects & NORA_FX_SHADOW) shadow_build(&r);
     if (r.effects & NORA_FX_AO) compute_ao(&r);
@@ -903,8 +938,7 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     if (r.effects & NORA_FX_SSR) ssr_pass(&r);
     /* wireframe / selection edges are drawn by the caller over the
      * finalised image, using this depth buffer */
-    if (!scratch) { free(r.gbuf); free(r.ao); }
-    free(r.shadow);
+    if (!scratch) { free(r.gbuf); free(r.ao); free(r.shadow); }
     *out_color = r.color;
     (void)nearz;
     return drawn;
@@ -921,7 +955,7 @@ static void draw_edges(const nora_scene *s, const nora_camera *cam, int w, int h
     memset(&r, 0, sizeof r);
     r.s = s; r.w = w; r.h = h; r.depth = depth;
     cam_setup(&r.c, cam, w, h);
-    nora_scene_bounds(s, &bmn, &bmx);
+    scene_bounds_cached(s, &bmn, &bmx);
     nearz = fmaxf(NEAR_Z, 1e-5f * v3_len(v3_sub(bmx, bmn)));
     for (t = 0; t < s->ntris; t++) {
         const nora_tri *tr = &s->tris[t];
@@ -985,6 +1019,7 @@ void nora_viewport_destroy(nora_viewport *vp) {
     if (!vp) return;
     free(vp->history);
     free(vp->scratch.gbuf); free(vp->scratch.color); free(vp->scratch.ao);
+    free(vp->scratch.aux); free(vp->scratch.shadow); free(vp->scratch.prep);
     free(vp);
 }
 
@@ -1018,7 +1053,7 @@ int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_came
         depth = own_depth;
         if (!depth) return 0;
     }
-    nora_scene_bounds(s, &bmn, &bmx);
+    scene_bounds_cached(s, &bmn, &bmx);
     if (vp->w != w || vp->h != h || vp->scene != s || vp->ntris != s->ntris ||
         vp->selected != (o ? o->selected : -1) || vp->wireframe != (o ? o->wireframe : 0) ||
         vp->effects != effects || vp->vfov != cam->vfov_deg ||
