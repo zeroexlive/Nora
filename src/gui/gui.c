@@ -2892,9 +2892,14 @@ static void camera_panel(nora_gui *g, cui_ctx *ui) {
             g->scene->cam_keys[g->scene->ncam_keys - 1].frame > max_frame)
             max_frame = g->scene->cam_keys[g->scene->ncam_keys - 1].frame;
         if (max_frame < 1.0) max_frame = 1.0;
-        if (cui_slider(ui, "Frame", &g->anim_frame, 0.0, max_frame,
-                       .show_value = true, .format = "%.1f"))
-            cam_anim_apply(g);
+        {
+            float frame_f = (float)g->anim_frame;
+            if (cui_slider(ui, "Frame", &frame_f, 0.0f, (float)max_frame,
+                           .show_value = true, .format = "%.1f")) {
+                g->anim_frame = frame_f;
+                cam_anim_apply(g);
+            }
+        }
         cui_row(ui, .gap = 6) {
             cui_number(ui, "anim_frame", &g->anim_frame, 0, 1e6, .label = "Frame", .step = 1, .decimals = 1);
             cui_number(ui, "anim_fps", &g->anim_fps, 1, 240, .label = "FPS", .step = 1, .decimals = 0);
