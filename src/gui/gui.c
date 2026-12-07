@@ -224,6 +224,16 @@ struct nora_gui {
     char ckpt_path[512];
     char err[512];
     gui_log log;
+    /* Phase 4: studios / configurator variants */
+    struct {
+        char name[64];
+        nora_camera cam;
+        int env_tex; float env_intensity, env_rotation, exposure;
+        v3 env_color;
+        int *mesh_mat; int *mesh_hidden; int nmeshes;
+    } studios[16];
+    int nstudios;
+    char studio_name[64];
 
     /* dock state and named layouts */
     bool open[PANEL_COUNT];
@@ -537,6 +547,8 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
 static void gui_tile_server_toggle(nora_gui *g);
 static int lib_apply_preset(nora_gui *g, int idx);
 static int lib_apply_env(nora_gui *g, int kind);
+static int studio_save(nora_gui *g, const char *name);
+static int studio_apply(nora_gui *g, int idx);
 static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
@@ -1655,6 +1667,11 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         int pi;
         if (sscanf(cmd, "preset %d", &pi) == 1) return lib_apply_preset(g, pi);
         if (sscanf(cmd, "envpreset %d", &pi) == 1) return lib_apply_env(g, pi);
+    }
+    if (!strncmp(cmd, "studio save", 11)) return studio_save(g, cmd[11] == ' ' ? cmd + 12 : "");
+    {
+        int si;
+        if (sscanf(cmd, "studio apply %d", &si) == 1) return studio_apply(g, si);
     }
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
@@ -3209,6 +3226,56 @@ static int lib_apply_env(nora_gui *g, int kind) {
     scene_changed(g);
     return 0;
 }
+
+/* ---- Phase 4: studios + configurator ---- */
+static int studio_save(nora_gui *g, const char *name) {
+    int i;
+    if (g->nstudios >= 16) { logf_(g, "studios: limit 16"); return -1; }
+    i = g->nstudios++;
+    snprintf(g->studios[i].name, sizeof g->studios[i].name, "%s",
+             name && name[0] ? name : "Studio");
+    if (!name || !name[0])
+        snprintf(g->studios[i].name, sizeof g->studios[i].name, "Studio %d", i + 1);
+    g->studios[i].cam = g->scene->cam;
+    g->studios[i].env_tex = g->scene->env_tex;
+    g->studios[i].env_intensity = g->scene->env_intensity;
+    g->studios[i].env_rotation = g->scene->env_rotation;
+    g->studios[i].env_color = g->scene->env_color;
+    g->studios[i].exposure = g->exposure;
+    g->studios[i].nmeshes = g->scene->nmeshes;
+    g->studios[i].mesh_mat = (int *)malloc(sizeof(int) * (size_t)(g->scene->nmeshes > 0 ? g->scene->nmeshes : 1));
+    g->studios[i].mesh_hidden = (int *)malloc(sizeof(int) * (size_t)(g->scene->nmeshes > 0 ? g->scene->nmeshes : 1));
+    for (i = 0; i < g->scene->nmeshes; i++) {
+        int m = g->scene->meshes[i].first_tri;
+        g->studios[g->nstudios - 1].mesh_mat[i] =
+            (m >= 0 && m < g->scene->ntris) ? g->scene->tris[m].mat : -1;
+        g->studios[g->nstudios - 1].mesh_hidden[i] = g->scene->meshes[i].hidden;
+    }
+    logf_(g, "studio saved: %s", g->studios[g->nstudios - 1].name);
+    return 0;
+}
+static int studio_apply(nora_gui *g, int idx) {
+    int i, j;
+    if (idx < 0 || idx >= g->nstudios) return -1;
+    g->scene->cam = g->studios[idx].cam;
+    cam_from_scene(g);
+    g->scene->env_tex = g->studios[idx].env_tex;
+    g->scene->env_intensity = g->studios[idx].env_intensity;
+    g->scene->env_rotation = g->studios[idx].env_rotation;
+    g->scene->env_color = g->studios[idx].env_color;
+    g->exposure = g->studios[idx].exposure;
+    for (i = 0; i < g->studios[idx].nmeshes && i < g->scene->nmeshes; i++) {
+        g->scene->meshes[i].hidden = g->studios[idx].mesh_hidden[i];
+        if (g->studios[idx].mesh_mat[i] >= 0)
+            for (j = 0; j < g->scene->ntris; j++)
+                if (g->scene->tris[j].mesh == i)
+                    g->scene->tris[j].mat = g->studios[idx].mesh_mat[i];
+    }
+    logf_(g, "studio applied: %s", g->studios[idx].name);
+    scene_changed(g);
+    return 0;
+}
+
 static void library_panel(nora_gui *g, cui_ctx *ui) {
     int i;
     const char *cat = "";
