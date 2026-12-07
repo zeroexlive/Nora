@@ -77,6 +77,7 @@ typedef struct rctx {
     float *shadow;
     v3 sh_center, sh_r, sh_u;
     float sh_radius;
+    int clip_y0, clip_y1;       /* row band for parallel fill */
 } rctx;
 
 static float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (by - ay) * (px - ax); }
@@ -225,8 +226,9 @@ static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has
     inv_area = 1.0f / area;
     x0 = (int)floorf(fminf(sx[0], fminf(sx[1], sx[2]))); if (x0 < 0) x0 = 0;
     x1 = (int)ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2]))); if (x1 > r->w - 1) x1 = r->w - 1;
-    y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2]))); if (y0 < 0) y0 = 0;
-    y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))); if (y1 > r->h - 1) y1 = r->h - 1;
+    y0 = (int)floorf(fminf(sy[0], fminf(sy[1], sy[2]))); if (y0 < r->clip_y0) y0 = r->clip_y0;
+    y1 = (int)ceilf(fmaxf(sy[0], fmaxf(sy[1], sy[2]))); if (y1 > r->clip_y1 - 1) y1 = r->clip_y1 - 1;
+    if (y0 > y1 || x0 > x1) return;
     /* incremental edge functions: w_i(x+1) = w_i(x) + dw_i */
     {
         float dw0 = -(sy[2] - sy[1]) * inv_area;
@@ -271,6 +273,22 @@ static void fill_tri(rctx *r, const rvert v[3], const nora_material *mt, int has
                 g[GB_ENV] = g[GB_ENV + 1] = g[GB_ENV + 2] = 0.0f; g[GB_REFLW] = 0.0f;
             }
         }
+    }
+}
+
+typedef struct prep_tri { rvert v[3]; int mat, has_uv, id, selected; } prep_tri;
+typedef struct fill_ctx { rctx *r; const prep_tri *tris; int n; } fill_ctx;
+static void fill_rows(void *ctx_, int y0, int y1) {
+    fill_ctx *c = (fill_ctx *)ctx_;
+    rctx local = *c->r;
+    int i;
+    local.clip_y0 = y0;
+    local.clip_y1 = y1;
+    for (i = 0; i < c->n; i++) {
+        const prep_tri *pt = &c->tris[i];
+        const nora_material *mt = (pt->mat >= 0 && pt->mat < local.s->nmats)
+                                      ? &local.s->mats[pt->mat] : NULL;
+        fill_tri(&local, pt->v, mt, pt->has_uv, pt->id, pt->selected);
     }
 }
 
@@ -681,45 +699,59 @@ static void finalize_rows(void *ctx, int y0, int y1) {
         }
 }
 
+typedef struct bloom_ctx { const float *color; float *bloom; float *tmp; int w, bw, bh; } bloom_ctx;
+static void bloom_bright_rows(void *ctx_, int y0, int y1) {
+    bloom_ctx *c = (bloom_ctx *)ctx_;
+    int x, y;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < c->bw; x++) {
+            float acc[3] = { 0, 0, 0 };
+            int dx, dy;
+            for (dy = 0; dy < 4; dy++)
+                for (dx = 0; dx < 4; dx++) {
+                    const float *col = c->color + ((size_t)(y * 4 + dy) * c->w + (x * 4 + dx)) * 3;
+                    float lum = 0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2];
+                    float k = nclampf((lum - 0.85f) / 0.6f, 0.0f, 1.0f) / 16.0f;
+                    acc[0] += col[0] * k; acc[1] += col[1] * k; acc[2] += col[2] * k;
+                }
+            memcpy(c->bloom + ((size_t)y * c->bw + x) * 3, acc, sizeof acc);
+        }
+}
+static void bloom_blur_rows(void *ctx_, int y0, int y1) {
+    bloom_ctx *c = (bloom_ctx *)ctx_;
+    int x, y;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < c->bw; x++) {
+            float acc[3] = { 0, 0, 0 };
+            int dx, dy, cnt = 0;
+            for (dy = -1; dy <= 1; dy++)
+                for (dx = -1; dx <= 1; dx++) {
+                    int sx = x + dx, sy = y + dy;
+                    const float *col;
+                    if (sx < 0 || sy < 0 || sx >= c->bw || sy >= c->bh) continue;
+                    col = c->bloom + ((size_t)sy * c->bw + sx) * 3;
+                    acc[0] += col[0]; acc[1] += col[1]; acc[2] += col[2]; cnt++;
+                }
+            c->tmp[((size_t)y * c->bw + x) * 3] = acc[0] / cnt;
+            c->tmp[((size_t)y * c->bw + x) * 3 + 1] = acc[1] / cnt;
+            c->tmp[((size_t)y * c->bw + x) * 3 + 2] = acc[2] / cnt;
+        }
+}
+
 /* bloom (bright-pass, quarter-res blur) + ACES + sRGB into rgba */
 static void finalize(const float *color, int w, int h, int effects, unsigned char *rgba) {
-    size_t npix = (size_t)w * h, i;
     float *bloom = NULL;
-    int bw = w / 4, bh = h / 4, x, y, pass;
+    int bw = w / 4, bh = h / 4, pass;
     if ((effects & NORA_FX_BLOOM) && bw > 2 && bh > 2) {
         float *tmp = (float *)malloc(sizeof(float) * (size_t)bw * bh * 3);
-        bloom = (float *)calloc((size_t)bw * bh * 3, sizeof(float));
+        bloom = (float *)malloc(sizeof(float) * (size_t)bw * bh * 3);
         if (tmp && bloom) {
-            for (y = 0; y < bh; y++)
-                for (x = 0; x < bw; x++) {
-                    float acc[3] = { 0, 0, 0 };
-                    int dx, dy;
-                    for (dy = 0; dy < 4; dy++)
-                        for (dx = 0; dx < 4; dx++) {
-                            const float *c = color + ((size_t)(y * 4 + dy) * w + (x * 4 + dx)) * 3;
-                            float lum = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
-                            float k = nclampf((lum - 0.85f) / 0.6f, 0.0f, 1.0f) / 16.0f;
-                            acc[0] += c[0] * k; acc[1] += c[1] * k; acc[2] += c[2] * k;
-                        }
-                    memcpy(bloom + ((size_t)y * bw + x) * 3, acc, sizeof acc);
-                }
+            bloom_ctx bc;
+            bc.color = color; bc.bloom = bloom; bc.tmp = tmp;
+            bc.w = w; bc.bw = bw; bc.bh = bh;
+            parallel_rows(bloom_bright_rows, &bc, bh);
             for (pass = 0; pass < 3; pass++) {
-                for (y = 0; y < bh; y++)
-                    for (x = 0; x < bw; x++) {
-                        float acc[3] = { 0, 0, 0 };
-                        int dx, dy, cnt = 0;
-                        for (dy = -1; dy <= 1; dy++)
-                            for (dx = -1; dx <= 1; dx++) {
-                                int sx = x + dx, sy = y + dy;
-                                const float *c;
-                                if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) continue;
-                                c = bloom + ((size_t)sy * bw + sx) * 3;
-                                acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; cnt++;
-                            }
-                        tmp[((size_t)y * bw + x) * 3] = acc[0] / cnt;
-                        tmp[((size_t)y * bw + x) * 3 + 1] = acc[1] / cnt;
-                        tmp[((size_t)y * bw + x) * 3 + 2] = acc[2] / cnt;
-                    }
+                parallel_rows(bloom_blur_rows, &bc, bh);
                 memcpy(bloom, tmp, sizeof(float) * (size_t)bw * bh * 3);
             }
         }
@@ -730,7 +762,6 @@ static void finalize(const float *color, int w, int h, int effects, unsigned cha
         fc.color = color; fc.bloom = bloom; fc.w = w; fc.bw = bw; fc.bh = bh; fc.rgba = rgba;
         parallel_rows(finalize_rows, &fc, h);
     }
-    (void)npix; (void)i;
     free(bloom);
 }
 
@@ -787,7 +818,7 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
     rctx r;
     int t, k, drawn = 0, sel = o ? o->selected : -1;
     float nearz;
-    size_t npix = (size_t)w * h, i;
+    size_t npix = (size_t)w * h;
     v3 bmn, bmx;
     *out_color = NULL;
     memset(&r, 0, sizeof r);
@@ -823,32 +854,47 @@ static int render_linear(const nora_scene *s, const nora_camera *cam, int w, int
         bc.has_env = nora_scene_has_env(s);
         parallel_rows(bg_rows, &bc, h);
     }
-    for (t = 0; t < s->ntris; t++) {
-        const nora_tri *tr = &s->tris[t];
-        rvert v[3], poly[4];
-        v3 fn;
-        const nora_material *mt = (tr->mat >= 0 && tr->mat < s->nmats) ? &s->mats[tr->mat] : NULL;
-        int m = tr->mesh, nv, has_uv = 1;
-        if (m >= 0 && m < s->nmeshes && s->meshes[m].hidden) continue;
-        fn = v3_norm(v3_cross(v3_sub(s->pos[tr->v[1]], s->pos[tr->v[0]]),
-                              v3_sub(s->pos[tr->v[2]], s->pos[tr->v[0]])));
-        for (k = 0; k < 3; k++) {
-            v[k].world = s->pos[tr->v[k]];
-            v[k].cam = to_cam(&r.c, v[k].world);
-            v[k].nrm = (tr->n[k] >= 0 && tr->n[k] < s->nnrm) ? s->nrm[tr->n[k]] : fn;
-            if (tr->t[k] >= 0 && tr->t[k] < s->nuv) {
-                v[k].u = s->uv[tr->t[k] * 2];
-                v[k].v = s->uv[tr->t[k] * 2 + 1];
-            } else { v[k].u = v[k].v = 0.0f; has_uv = 0; }
+    {
+        /* prepare clipped triangles, then fill row bands in parallel
+         * (each band owns its rows, so depth writes never race) */
+        prep_tri *prep = (prep_tri *)malloc(sizeof(prep_tri) *
+                                            (size_t)(s->ntris * 2 + 1));
+        int nprep = 0;
+        if (!prep) return 0;
+        for (t = 0; t < s->ntris; t++) {
+            const nora_tri *tr = &s->tris[t];
+            rvert v[3], poly[4];
+            v3 fn;
+            int m = tr->mesh, nv, has_uv = 1;
+            if (m >= 0 && m < s->nmeshes && s->meshes[m].hidden) continue;
+            fn = v3_norm(v3_cross(v3_sub(s->pos[tr->v[1]], s->pos[tr->v[0]]),
+                                  v3_sub(s->pos[tr->v[2]], s->pos[tr->v[0]])));
+            for (k = 0; k < 3; k++) {
+                v[k].world = s->pos[tr->v[k]];
+                v[k].cam = to_cam(&r.c, v[k].world);
+                v[k].nrm = (tr->n[k] >= 0 && tr->n[k] < s->nnrm) ? s->nrm[tr->n[k]] : fn;
+                if (tr->t[k] >= 0 && tr->t[k] < s->nuv) {
+                    v[k].u = s->uv[tr->t[k] * 2];
+                    v[k].v = s->uv[tr->t[k] * 2 + 1];
+                } else { v[k].u = v[k].v = 0.0f; has_uv = 0; }
+            }
+            if (v[0].cam.z < nearz && v[1].cam.z < nearz && v[2].cam.z < nearz) continue;
+            nv = clip_near(v, poly, nearz);
+            for (k = 1; k + 1 < nv; k++) {
+                prep_tri *pt = &prep[nprep++];
+                pt->v[0] = poly[0]; pt->v[1] = poly[k]; pt->v[2] = poly[k + 1];
+                pt->mat = tr->mat; pt->has_uv = has_uv;
+                pt->id = m; pt->selected = (m == sel);
+            }
+            drawn++;
         }
-        if (v[0].cam.z < nearz && v[1].cam.z < nearz && v[2].cam.z < nearz) continue;
-        nv = clip_near(v, poly, nearz);
-        for (k = 1; k + 1 < nv; k++) {
-            rvert tri[3];
-            tri[0] = poly[0]; tri[1] = poly[k]; tri[2] = poly[k + 1];
-            fill_tri(&r, tri, mt, has_uv, m, m == sel);
+        {
+            fill_ctx fc;
+            fc.r = &r; fc.tris = prep; fc.n = nprep;
+            r.clip_y0 = 0; r.clip_y1 = h;
+            parallel_rows(fill_rows, &fc, h);
         }
-        drawn++;
+        free(prep);
     }
     if (r.effects & NORA_FX_SHADOW) shadow_build(&r);
     if (r.effects & NORA_FX_AO) compute_ao(&r);
@@ -951,11 +997,19 @@ static float halton(int index, int base) {
     return r;
 }
 
+typedef struct taa_ctx { float *history; const float *color; int w; float k; } taa_ctx;
+static void taa_rows(void *ctx_, int y0, int y1) {
+    taa_ctx *c = (taa_ctx *)ctx_;
+    size_t i, begin = (size_t)y0 * c->w * 3, end = (size_t)y1 * c->w * 3;
+    for (i = begin; i < end; i++)
+        c->history[i] += (c->color[i] - c->history[i]) * c->k;
+}
+
 int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_camera *cam, int w, int h,
                          const nora_raster_opts *o, unsigned char *rgba, float *depth, int *ids) {
     float *own_depth = NULL, *color = NULL, jx = 0.0f, jy = 0.0f;
     int drawn, effects = ((o && o->effects) ? o->effects : NORA_FX_ALL) & NORA_FX_ALL;
-    size_t npix, i;
+    size_t npix;
     v3 bmn, bmx;
     if (!vp) return nora_raster(s, cam, w, h, o, rgba, depth, ids);
     if (w <= 0 || h <= 0 || !rgba) return 0;
@@ -989,15 +1043,19 @@ int nora_viewport_render(nora_viewport *vp, const nora_scene *s, const nora_came
     }
     drawn = render_linear(s, cam, w, h, o, jx, jy, depth, ids, &color, &vp->scratch);
     if (color) {
-        npix = (size_t)w * h;
+        npix = (size_t)w * h; (void)npix;
         if ((effects & NORA_FX_TAA) && vp->history) {
             float k;
             if (vp->frames >= TAA_MAX_FRAMES) {
                 /* converged: keep showing the accumulated image */
             } else {
                 k = 1.0f / (float)(vp->frames + 1);
-                for (i = 0; i < npix * 3; i++)
-                    vp->history[i] += (color[i] - vp->history[i]) * k;
+                {
+                    taa_ctx tc;
+                    tc.history = vp->history; tc.color = color;
+                    tc.w = w; tc.k = k;
+                    parallel_rows(taa_rows, &tc, h);
+                }
                 vp->frames++;
             }
             finalize(vp->history, w, h, effects, rgba);
