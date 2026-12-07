@@ -239,6 +239,10 @@ struct nora_gui {
     int nobj_keys;
     struct { float frame; float env_intensity; } env_keys[128];
     int nenv_keys;
+    /* Phase 7: texture painting */
+    int paint_mode, paint_tex;
+    v3 brush_color;
+    double brush_size, brush_opacity;
 
     /* dock state and named layouts */
     bool open[PANEL_COUNT];
@@ -557,6 +561,7 @@ static int studio_apply(nora_gui *g, int idx);
 static int obj_key_insert(nora_gui *g);
 static int turntable_create(nora_gui *g, float frames);
 static int bake_maps(nora_gui *g, int size, float cage);
+static void paint_at(nora_gui *g, cui_vec2 p);
 static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
@@ -1488,6 +1493,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->sky_elev = 45; g->sky_azim = 0; g->sky_turb = 2;
     g->tiles_nx = 2; g->tiles_ny = 2; g->frame_start = 1; g->frame_end = 1;
     g->subdiv_levels = 1; g->scatter_count = 100; g->scatter_radius = 5;
+    g->paint_tex = -1; g->brush_color = v3_make(1,0,0); g->brush_size = 24; g->brush_opacity = 0.8;
     g->inst_count_x = 5; g->inst_count_z = 5; g->inst_spacing = 2;
     g->sel_light = -1;
     snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
@@ -1684,6 +1690,8 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
     if (!strcmp(cmd, "objkey")) return obj_key_insert(g);
     if (!strcmp(cmd, "turntable")) return turntable_create(g, 96);
     if (!strcmp(cmd, "bake maps")) return bake_maps(g, 512, 0.5f);
+    if (!strcmp(cmd, "paint on")) { g->paint_mode = 1; return 0; }
+    if (!strcmp(cmd, "paint off")) { g->paint_mode = 0; return 0; }
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -2200,6 +2208,7 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
         if (left) { if (m.x != g->giz_press.x || m.y != g->giz_press.y) gizmo_drag(g, m); }
         else { gizmo_end(g); scene_changed(g); }
     }
+    if (g->paint_mode && left && cr.hovered) paint_at(g, m);
     if (g->click_pending && left && (fabsf(m.x - g->press_pos.x) > 3 || fabsf(m.y - g->press_pos.y) > 3)) g->click_pending = 0;
     if (g->click_pending && !left) {
         int hit = pick_at(g, g->press_pos);
@@ -3481,6 +3490,74 @@ static int bake_maps(nora_gui *g, int size, float cage) {
           W, H, covered);
     free(normal_map); free(ao_map); free(id_map);
     return covered > 0 ? 0 : -1;
+}
+
+
+/* ---- Phase 7: 3D texture painting ---- */
+static int paint_ensure_texture(nora_gui *g) {
+    int W = 1024, H = 1024, i;
+    float *rgb;
+    nora_texture *nt;
+    if (g->paint_tex >= 0 && g->paint_tex < g->scene->ntexs) return g->paint_tex;
+    rgb = (float *)malloc(sizeof(float) * 3 * (size_t)W * H);
+    if (!rgb) return -1;
+    for (i = 0; i < W * H; i++) { rgb[i*3] = rgb[i*3+1] = rgb[i*3+2] = 0.8f; }
+    if (g->scene->ntexs >= g->scene->cap_texs) {
+        int nc = g->scene->cap_texs ? g->scene->cap_texs * 2 : 16;
+        nt = (nora_texture *)realloc(g->scene->texs, sizeof(nora_texture) * (size_t)nc);
+        if (!nt) { free(rgb); return -1; }
+        g->scene->texs = nt; g->scene->cap_texs = nc;
+    }
+    g->paint_tex = g->scene->ntexs++;
+    memset(&g->scene->texs[g->paint_tex], 0, sizeof(nora_texture));
+    snprintf(g->scene->texs[g->paint_tex].path, sizeof g->scene->texs[0].path, "paint:layer");
+    g->scene->texs[g->paint_tex].w = W; g->scene->texs[g->paint_tex].h = H;
+    g->scene->texs[g->paint_tex].rgb = rgb;
+    g->scene->texs[g->paint_tex].nmips = 1;
+    g->scene->texs[g->paint_tex].mip[0] = rgb;
+    g->scene->texs[g->paint_tex].mip_w[0] = W; g->scene->texs[g->paint_tex].mip_h[0] = H;
+    if (g->sel_mat >= 0 && g->sel_mat < g->scene->nmats)
+        g->scene->mats[g->sel_mat].color_tex = g->paint_tex;
+    return g->paint_tex;
+}
+static void paint_at(nora_gui *g, cui_vec2 p) {
+    int ti, W, H, cx, cy, r, x, y;
+    float u = (p.x - g->vp_rect.x) / (g->vp_rect.w > 0 ? g->vp_rect.w : 1);
+    float v = (p.y - g->vp_rect.y) / (g->vp_rect.h > 0 ? g->vp_rect.h : 1);
+    ray3 ray;
+    nora_hit hit;
+    nora_tri *tr;
+    float pu, pv, b0;
+    if (u < 0 || v < 0 || u >= 1 || v >= 1) return;
+    if (ensure_built(g) != 0) return;
+    ray = nora_camera_ray(&g->scene->cam, (int)g->vp_rect.w, (int)g->vp_rect.h,
+                          u * g->vp_rect.w, v * g->vp_rect.h, 0.5f, 0.5f);
+    if (!nora_intersect(g->scene, &ray, &hit) || hit.tri < 0) return;
+    tr = &g->scene->tris[hit.tri];
+    if (tr->t[0] < 0 || tr->t[1] < 0 || tr->t[2] < 0) return;
+    b0 = 1.0f - hit.b1 - hit.b2;
+    pu = b0 * g->scene->uv[tr->t[0]*2] + hit.b1 * g->scene->uv[tr->t[1]*2] + hit.b2 * g->scene->uv[tr->t[2]*2];
+    pv = b0 * g->scene->uv[tr->t[0]*2+1] + hit.b1 * g->scene->uv[tr->t[1]*2+1] + hit.b2 * g->scene->uv[tr->t[2]*2+1];
+    ti = paint_ensure_texture(g);
+    if (ti < 0) return;
+    if (tr->mat >= 0) g->scene->mats[tr->mat].color_tex = ti;
+    W = g->scene->texs[ti].w; H = g->scene->texs[ti].h;
+    cx = (int)(pu * W); cy = (int)((1.0f - pv) * H);
+    r = (int)(g->brush_size > 1 ? g->brush_size : 16);
+    for (y = cy - r; y <= cy + r; y++) for (x = cx - r; x <= cx + r; x++) {
+        float d = sqrtf((float)((x-cx)*(x-cx) + (y-cy)*(y-cy))) / (r > 0 ? r : 1);
+        float a;
+        size_t o;
+        int xx = ((x % W) + W) % W, yy = y;
+        if (d > 1.0f || yy < 0 || yy >= H) continue;
+        a = (float)g->brush_opacity * (1.0f - d * d);
+        if (a > 1) a = 1;
+        o = ((size_t)yy * W + xx) * 3;
+        g->scene->texs[ti].rgb[o]   += (g->brush_color.x - g->scene->texs[ti].rgb[o]) * a;
+        g->scene->texs[ti].rgb[o+1] += (g->brush_color.y - g->scene->texs[ti].rgb[o+1]) * a;
+        g->scene->texs[ti].rgb[o+2] += (g->brush_color.z - g->scene->texs[ti].rgb[o+2]) * a;
+    }
+    g->ed_dirty = 1;
 }
 
 static void library_panel(nora_gui *g, cui_ctx *ui) {
