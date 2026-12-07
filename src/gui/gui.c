@@ -33,6 +33,7 @@
 #include "graph.h"
 #include "osl.h"
 #include "nthread.h"
+#include "tilenet.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,9 @@ struct nora_gui {
     float display_filter_amt;
     double sky_elev, sky_azim, sky_turb;
     double tiles_nx, tiles_ny, frame_start, frame_end, temporal;
+    double tile_port;
+    char tile_host[512];
+    nora_tile_server *tile_server;
     double subdiv_levels, subdiv_disp, scatter_count, scatter_radius;
     int sel_light, add_light_type;
     int tonemap_idx;
@@ -519,6 +523,8 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
     g->embree = st->embree != 0;
 }
 
+static void gui_tile_server_toggle(nora_gui *g);
+static void gui_tile_client(nora_gui *g);
 static int ensure_built(nora_gui *g) {
     if (g->scene->built) return 0;
     if (nora_scene_build(g->scene) != 0) { logf_(g, "error: scene build failed"); return -1; }
@@ -1430,6 +1436,8 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     g->subdiv_levels = 1; g->scatter_count = 100; g->scatter_radius = 5;
     g->sel_light = -1;
     snprintf(g->aov_prefix, sizeof g->aov_prefix, "nora_aov");
+    g->tile_port = 7357;
+    snprintf(g->tile_host, sizeof g->tile_host, "127.0.0.1:7357");
     g->exposure = 0.0f;
     g->view_mode = VIEW_EDIT;
     g->shading_mode = 1;
@@ -1464,6 +1472,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
 void nora_gui_destroy(nora_gui *g) {
     if (!g) return;
     stop_render(g);
+    nora_tile_server_stop(g->tile_server);
     nora_set_log(NULL, NULL);
     if (g_log_target == g) g_log_target = NULL;
     graphs_reset(g);
@@ -1570,6 +1579,20 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         if (!slot) return -1;
         *slot = !strcmp(onoff, "on");
         g->tex_dirty = 1;
+        return 0;
+    }
+    if (!strncmp(cmd, "tileserver ", 11)) {
+        if (!strcmp(cmd + 11, "stop")) { if (g->tile_server) gui_tile_server_toggle(g); return 0; }
+        if (sscanf(cmd + 11, "%d", &x) == 1) {
+            g->tile_port = x;
+            if (!g->tile_server) gui_tile_server_toggle(g);
+            return g->tile_server ? 0 : -1;
+        }
+        return -1;
+    }
+    if (sscanf(cmd, "tileclient %511s", a) == 1) {
+        snprintf(g->tile_host, sizeof g->tile_host, "%s", a);
+        gui_tile_client(g);
         return 0;
     }
     if (!strcmp(cmd, "denoise oidn on")) { g->denoise_oidn = true; g->tex_dirty = 1; return 0; }
@@ -2455,6 +2478,46 @@ static void gui_tiles(nora_gui *g) {
     }
     free(img);
 }
+static void gui_tile_server_toggle(nora_gui *g) {
+    if (g->tile_server) {
+        int served = nora_tile_server_served(g->tile_server);
+        nora_tile_server_stop(g->tile_server);
+        g->tile_server = NULL;
+        logf_(g, "tile server stopped (%d frames served)", served);
+        return;
+    }
+    {
+        nora_settings st;
+        if (ensure_built(g) != 0) return;
+        base_settings(g, &st);
+        g->tile_server = nora_tile_server_start(g->scene, &st, (int)g->tile_port);
+        if (g->tile_server)
+            logf_(g, "tile server listening on port %d (scene/settings snapshot)",
+                  nora_tile_server_port(g->tile_server));
+        else
+            logf_(g, "tile server failed to bind port %d", (int)g->tile_port);
+    }
+}
+static void gui_tile_client(nora_gui *g) {
+    char host[256];
+    int port = 0;
+    nora_settings st;
+    float *img;
+    base_settings(g, &st);
+    if (sscanf(g->tile_host, "%255[^:]:%d", host, &port) != 2) {
+        logf_(g, "tile client: use host:port");
+        return;
+    }
+    img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
+    if (!img || nora_tile_client_fetch(host, port, st.width, st.height, img) != 0)
+        logf_(g, "tile client fetch from %s failed", g->tile_host);
+    else {
+        nora_write_image(g->save_path, img, st.width, st.height, g->exposure,
+                         (nora_tonemap)g->tonemap_idx);
+        logf_(g, "frame from tile server %s written to %s", g->tile_host, g->save_path);
+    }
+    free(img);
+}
 static void gui_frames(nora_gui *g) {
     nora_settings st; float *accum = NULL, *frame; int fr;
     if (ensure_built(g) != 0) return;
@@ -2580,6 +2643,18 @@ static void render_panel(nora_gui *g, cui_ctx *ui) {
         cui_number(ui, "temporal", &g->temporal, 0, 1, .label = "Temporal blend", .step = 0.05, .decimals = 2, .width = CUI_FILL);
     }
     if (cui_button(ui, "Render sequence (output may contain %04d)", .size = CUI_SIZE_SM)) gui_frames(g);
+    cui_label(ui, "Network tiles (distributed rendering)");
+    cui_row(ui, .gap = 8) {
+        cui_number(ui, "tile_port", &g->tile_port, 1, 65535, .label = "Server port", .step = 1, .width = CUI_FILL);
+        if (cui_button(ui, g->tile_server ? "Stop tile server" : "Start tile server", .size = CUI_SIZE_SM))
+            gui_tile_server_toggle(g);
+    }
+    if (g->tile_server)
+        cui_textf(ui, "Serving on port %d - %d frames served",
+                  nora_tile_server_port(g->tile_server),
+                  nora_tile_server_served(g->tile_server));
+    cui_input(ui, "tile_host", g->tile_host, sizeof g->tile_host, .label = "Tile server host:port");
+    if (cui_button(ui, "Render via tile server", .size = CUI_SIZE_SM)) gui_tile_client(g);
     cui_separator(ui);
     cui_label(ui, "Environment");
     cui_input(ui, "env_path", g->env_path, sizeof g->env_path, .label = "Environment map (.hdr, .png, .jpg)");

@@ -11,6 +11,7 @@
 #include "graph.h"
 #include "osl.h"
 #include "nthread.h"
+#include "tilenet.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -396,66 +397,19 @@ int main(int argc, char **argv) {
     if (nora_scene_build(s) != 0) { fprintf(stderr, "nora-cli: scene build failed\n"); return 1; }
     hash = nora_scene_hash(s);
     if (tile_server > 0) {
-        int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof addr);
-        addr.sin_family = AF_INET; addr.sin_port = htons((unsigned short)tile_server);
-        addr.sin_addr.s_addr = INADDR_ANY;
-        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        if (bind(ls, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(ls, 4) != 0) {
-            fprintf(stderr, "nora-cli: tile server bind failed\n"); return 1;
-        }
+        nora_tile_server *srv = nora_tile_server_start(s, &st, tile_server);
+        if (!srv) { fprintf(stderr, "nora-cli: tile server bind failed\n"); return 1; }
         if (!quiet) printf("nora: tile server on port %d\n", tile_server);
-        for (;;) {
-            int cs = accept(ls, NULL, NULL);
-            char buf[128];
-            int n, tx, ty, tw, th;
-            float *img;
-            nora_settings tst = st;
-            if (cs < 0) break;
-            n = (int)recv(cs, buf, sizeof buf - 1, 0);
-            if (n <= 0) { close(cs); continue; }
-            buf[n] = 0;
-            if (sscanf(buf, "%d %d %d %d", &tx, &ty, &tw, &th) != 4) { close(cs); continue; }
-            tst.crop_x0 = tx; tst.crop_y0 = ty; tst.crop_x1 = tx + tw; tst.crop_y1 = ty + th;
-            tst.integrator = NORA_INT_PT;
-            img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
-            if (img && nora_render_blocking(s, &tst, img, NULL) == 0) {
-                size_t total = sizeof(float) * 3 * (size_t)st.width * st.height, sent = 0;
-                while (sent < total) {
-                    ssize_t w = send(cs, (char *)img + sent, total - sent, 0);
-                    if (w <= 0) break;
-                    sent += (size_t)w;
-                }
-            }
-            free(img); close(cs);
-        }
-        return 0;
+        for (;;) sleep(3600);
     }
     if (tile_client) {
         char host[256];
-        int port = 0, cs, oi;
-        struct sockaddr_in addr;
-        char req[128];
+        int port = 0, oi;
         float *img = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
-        size_t total = sizeof(float) * 3 * (size_t)st.width * st.height, got = 0;
         if (sscanf(tile_client, "%255[^:]:%d", host, &port) != 2 || !img) return 1;
-        cs = socket(AF_INET, SOCK_STREAM, 0);
-        memset(&addr, 0, sizeof addr);
-        addr.sin_family = AF_INET; addr.sin_port = htons((unsigned short)port);
-        inet_pton(AF_INET, host, &addr.sin_addr);
-        if (connect(cs, (struct sockaddr *)&addr, sizeof addr) != 0) {
-            fprintf(stderr, "nora-cli: tile client connect failed\n"); return 1;
+        if (nora_tile_client_fetch(host, port, st.width, st.height, img) != 0) {
+            fprintf(stderr, "nora-cli: tile client fetch failed\n"); return 1;
         }
-        snprintf(req, sizeof req, "0 0 %d %d\n", st.width, st.height);
-        send(cs, req, strlen(req), 0);
-        while (got < total) {
-            ssize_t r = recv(cs, (char *)img + got, total - got, 0);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(cs);
-        if (got != total) { fprintf(stderr, "nora-cli: tile client short read\n"); return 1; }
         for (oi = 0; oi < nout; oi++) nora_write_image(outputs[oi], img, st.width, st.height, exposure, tm);
         if (!quiet) printf("nora: frame from tile server %s\n", tile_client);
         free(img); nora_scene_destroy(s); return 0;
