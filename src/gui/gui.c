@@ -108,6 +108,9 @@ struct nora_gui {
     double spp, time_limit, threads, max_depth, width, height;
     bool auto_mlt;
     bool denoise_guided, denoise_oidn;
+    int preview_scale_idx;      /* 0 = 1/3, 1 = 1/2, 2 = full resolution */
+    bool preview_denoise;
+    int region_drag; float region_x0, region_y0;
     bool guiding, sms, sobol, adaptive, restir, embree;
     double bootstrap, chains, seed, shutter, gradient;
     int display_filter_idx;
@@ -556,10 +559,11 @@ static void start_render(nora_gui *g, int kind) {
     if (g->view_mode == VIEW_EDIT) return;   /* the path tracer never runs in Edit mode */
     if (ensure_built(g) != 0) return;        /* rebuilds the BVH after edits */
     base_settings(g, &st);
-    if (kind == 1) {   /* fast preview: path tracing at a third of the resolution, progressive */
+    if (kind == 1) {   /* realtime ray-traced preview: progressive PT */
+        int div = g->preview_scale_idx == 2 ? 1 : g->preview_scale_idx == 1 ? 2 : 3;
         st.integrator = NORA_INT_PT;
-        st.width = st.width / 3 > 16 ? st.width / 3 : 16;
-        st.height = st.height / 3 > 16 ? st.height / 3 : 16;
+        st.width = st.width / div > 16 ? st.width / div : 16;
+        st.height = st.height / div > 16 ? st.height / div : 16;
         st.spp = 4096;
         st.time_limit = 0;
         st.max_depth = st.max_depth < 6 ? st.max_depth : 6;
@@ -667,7 +671,23 @@ static void camera_changed(nora_gui *g) {
 static void apply_denoise(nora_gui *g) {
     size_t np;
     float *alb, *nrm, *dep;
-    if (!g->render || g->render_kind != 2 || nora_render_is_running(g->render)) return;
+    if (!g->render) return;
+    if (g->render_kind == 1) {
+        /* realtime preview denoise: guided filter on the resolved frame */
+        size_t np;
+        float *alb, *nrm, *dep;
+        if (!g->preview_denoise) return;
+        np = (size_t)g->render_w * g->render_h;
+        alb = (float *)malloc(sizeof(float) * 3 * np);
+        nrm = (float *)malloc(sizeof(float) * 3 * np);
+        dep = (float *)malloc(sizeof(float) * 3 * np);
+        if (alb && nrm && dep &&
+            nora_render_aovs(g->scene, nora_render_settings(g->render), alb, nrm, dep) == 0)
+            nora_denoise_guided(g->rgb, alb, nrm, dep, g->render_w, g->render_h, 1.0f);
+        free(alb); free(nrm); free(dep);
+        return;
+    }
+    if (g->render_kind != 2 || nora_render_is_running(g->render)) return;
     if (!g->denoise_guided && !g->denoise_oidn && g->gradient <= 0 &&
         g->display_filter_idx == 0 && !g->ocio_path[0]) return;
     np = (size_t)g->render_w * g->render_h;
@@ -1620,6 +1640,15 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
             return 0;
         }
     }
+    if (!strncmp(cmd, "preview scale ", 14)) {
+        g->preview_scale_idx = atoi(cmd + 14);
+        if (g->preview_scale_idx < 0) g->preview_scale_idx = 0;
+        if (g->preview_scale_idx > 2) g->preview_scale_idx = 2;
+        restart_preview(g);
+        return 0;
+    }
+    if (!strcmp(cmd, "preview denoise on")) { g->preview_denoise = 1; g->tex_dirty = 1; return 0; }
+    if (!strcmp(cmd, "preview denoise off")) { g->preview_denoise = 0; g->tex_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav on")) { g->fast_navigate = 1; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "fastnav off")) { g->fast_navigate = 0; g->ed_dirty = 1; return 0; }
     if (!strcmp(cmd, "camkey")) {
@@ -1882,11 +1911,17 @@ static void viewport_toolbar(nora_gui *g, cui_ctx *ui) {
             if (cui_switch(ui, "Grid", &g->show_grid)) g->ed_dirty = 1;
             if (cui_switch(ui, "Fast Nav", &g->fast_navigate)) g->ed_dirty = 1;
             cui_segmented(ui, "gizmo", gizmos, 3, &g->gizmo_mode);
-        } else if (g->render && g->render_kind == 2) {
-            if (nora_render_is_running(g->render)) {
-                if (cui_button(ui, "Pause", .icon = CUI_ICON_PAUSE, .size = CUI_SIZE_SM)) pause_render(g);
-            } else if (nora_render_can_resume(g->render)) {
-                if (cui_button(ui, "Resume", .icon = CUI_ICON_PLAY, .size = CUI_SIZE_SM)) resume_render(g);
+        } else {
+            static const char *const scales[] = { "Preview 1/3", "1/2", "Full" };
+            if (cui_segmented(ui, "previewscale", scales, 3, &g->preview_scale_idx))
+                restart_preview(g);
+            if (cui_switch(ui, "Denoise", &g->preview_denoise)) g->tex_dirty = 1;
+            if (g->render) {
+                if (nora_render_is_running(g->render)) {
+                    if (cui_button(ui, "Pause", .icon = CUI_ICON_PAUSE, .size = CUI_SIZE_SM)) pause_render(g);
+                } else if (nora_render_can_resume(g->render)) {
+                    if (cui_button(ui, "Resume", .icon = CUI_ICON_PLAY, .size = CUI_SIZE_SM)) resume_render(g);
+                }
             }
         }
     }
@@ -2010,8 +2045,31 @@ static void viewport_panel(nora_gui *g, cui_ctx *ui) {
     g->vp_rect = cr.rect;
     if (edit) g->giz_hover = g->giz_drag < 0 && cr.hovered ? gizmo_hit(g, m) : -1;
 
+    /* Alt+drag in Render mode: re-render only that region */
+    if (!edit && pressed && cr.hovered && (mods & CUI_MOD_ALT) && g->render) {
+        g->region_drag = 1; g->region_x0 = m.x; g->region_y0 = m.y;
+    }
+    if (g->region_drag && !left) {
+        float rx0 = g->region_x0 < m.x ? g->region_x0 : m.x;
+        float ry0 = g->region_y0 < m.y ? g->region_y0 : m.y;
+        float rx1 = g->region_x0 < m.x ? m.x : g->region_x0;
+        float ry1 = g->region_y0 < m.y ? m.y : g->region_y0;
+        int x0, y0, x1, y1;
+        g->region_drag = 0;
+        if (g->vp_rect.w > 0 && g->vp_rect.h > 0 && rx1 - rx0 > 4 && ry1 - ry0 > 4) {
+            x0 = (int)((rx0 - g->vp_rect.x) / g->vp_rect.w * g->render_w);
+            y0 = (int)((ry0 - g->vp_rect.y) / g->vp_rect.h * g->render_h);
+            x1 = (int)((rx1 - g->vp_rect.x) / g->vp_rect.w * g->render_w);
+            y1 = (int)((ry1 - g->vp_rect.y) / g->vp_rect.h * g->render_h);
+            if (nora_render_invalidate_region(g->render, x0, y0, x1, y1) == 0) {
+                nora_render_resume(g->render);
+                g->tex_dirty = 1;
+                logf_(g, "region re-render %dx%d", x1 - x0, y1 - y0);
+            }
+        }
+    }
     /* left button: gizmo drag, pick (click) or orbit (drag) */
-    if (pressed && cr.hovered && !g->dragging && g->giz_drag < 0 && !g->modal) {
+    if (pressed && cr.hovered && !g->dragging && g->giz_drag < 0 && !g->modal && !g->region_drag) {
         if (edit && g->giz_hover >= 0) gizmo_begin(g, g->giz_hover, m);
         else if (!(mods & (CUI_MOD_SHIFT | CUI_MOD_CTRL))) { g->click_pending = 1; g->press_pos = m; g->dragging = 1; g->drag_last = m; }
     }
