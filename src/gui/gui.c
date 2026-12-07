@@ -29,6 +29,7 @@
 #include "edit.h"
 #include "watch.h"
 #include "raster.h"
+#include "camanim.h"
 #include "fsutil.h"
 #include "graph.h"
 #include "osl.h"
@@ -117,6 +118,9 @@ struct nora_gui {
     char tile_host[512];
     bool profile;
     char lpe_expr[512], lpe_file[512];
+    double anim_frame, anim_fps;
+    int anim_playing, anim_ease;
+    double anim_last;
     nora_tile_server *tile_server;
     double subdiv_levels, subdiv_disp, scatter_count, scatter_radius;
     int sel_light, add_light_type;
@@ -526,6 +530,7 @@ static void settings_to_ui(nora_gui *g, const nora_settings *st) {
 }
 
 static void gui_tile_server_toggle(nora_gui *g);
+static void cam_anim_apply(nora_gui *g);
 static void gui_write_lpe_expr(nora_gui *g);
 static void gui_tile_client(nora_gui *g);
 static int ensure_built(nora_gui *g) {
@@ -1443,6 +1448,7 @@ nora_gui *nora_gui_create(const char *scene, const nora_gui_host *host) {
     snprintf(g->tile_host, sizeof g->tile_host, "127.0.0.1:7357");
     snprintf(g->lpe_expr, sizeof g->lpe_expr, "C<RD>.*L");
     snprintf(g->lpe_file, sizeof g->lpe_file, "nora_lpe.pfm");
+    g->anim_fps = 24.0;
     g->exposure = 0.0f;
     g->view_mode = VIEW_EDIT;
     g->shading_mode = 1;
@@ -1600,6 +1606,13 @@ int nora_gui_command(nora_gui *g, const char *cmd) {
         gui_tile_client(g);
         return 0;
     }
+    if (!strcmp(cmd, "camkey")) {
+        nora_cam_key_set(g->scene, (float)g->anim_frame, &g->scene->cam, g->anim_ease);
+        return 0;
+    }
+    if (sscanf(cmd, "camframe %lf", &g->anim_frame) == 1) { cam_anim_apply(g); return 0; }
+    if (!strcmp(cmd, "camplay")) { g->anim_playing = 1; g->anim_last = 0.0; return 0; }
+    if (!strcmp(cmd, "campause")) { g->anim_playing = 0; return 0; }
     if (!strcmp(cmd, "profile on")) { g->profile = true; return 0; }
     if (!strcmp(cmd, "profile off")) { g->profile = false; return 0; }
     if (sscanf(cmd, "lpepass %511s %511s", a, g->lpe_file) == 2) {
@@ -1867,6 +1880,27 @@ static void view_animate_to(nora_gui *g, float yaw, float pitch, float dist, v3 
     while (yaw - g->yaw < -3.14159f) yaw += 6.28318f;
     g->anim_yaw1 = yaw; g->anim_pitch1 = pitch; g->anim_dist1 = dist;
     g->anim_target1 = target;
+}
+static void cam_anim_apply(nora_gui *g) {
+    nora_camera out;
+    if (nora_cam_eval(g->scene, (float)g->anim_frame, &g->scene->cam, &out)) {
+        g->scene->cam = out;
+        cam_from_scene(g);
+        camera_changed(g);
+    }
+}
+static void cam_anim_step(nora_gui *g) {
+    double now;
+    if (!g->anim_playing || g->scene->ncam_keys == 0) return;
+    now = ntime_now();
+    if (g->anim_last > 0.0) {
+        float last = g->scene->cam_keys[g->scene->ncam_keys - 1].frame;
+        float first = g->scene->cam_keys[0].frame;
+        g->anim_frame += (now - g->anim_last) * (g->anim_fps > 0 ? g->anim_fps : 24.0);
+        if (g->anim_frame > last) g->anim_frame = first;   /* loop */
+        cam_anim_apply(g);
+    }
+    g->anim_last = now;
 }
 static void view_anim_step(nora_gui *g) {
     double t;
@@ -2576,10 +2610,17 @@ static void gui_frames(nora_gui *g) {
     base_settings(g, &st);
     frame = (float *)malloc(sizeof(float) * 3 * (size_t)st.width * st.height);
     if (!frame) return;
-    for (fr = (int)g->frame_start; fr <= (int)g->frame_end; fr++) {
+    {
+        nora_camera saved_cam = g->scene->cam;
+        for (fr = (int)g->frame_start; fr <= (int)g->frame_end; fr++) {
         char path[1024];
         const char *pct = strstr(g->save_path, "%04d");
         st.seed = (uint64_t)g->seed + (uint64_t)fr;
+        if (g->scene->ncam_keys > 0) {
+            nora_camera fc;
+            if (nora_cam_eval(g->scene, (float)fr, &saved_cam, &fc))
+                g->scene->cam = fc;
+        }
         if (nora_render_blocking(g->scene, &st, frame, NULL) != 0) { logf_(g, "frame %d failed", fr); break; }
         if (g->temporal > 0 && accum) nora_temporal_blend(accum, frame, st.width, st.height, (float)g->temporal);
         else {
@@ -2590,6 +2631,9 @@ static void gui_frames(nora_gui *g) {
         else snprintf(path, sizeof path, "nora_%04d.png", fr);
         nora_write_image(path, accum, st.width, st.height, g->exposure, (nora_tonemap)g->tonemap_idx);
         logf_(g, "frame %d -> %s", fr, path);
+        }
+        g->scene->cam = saved_cam;
+        cam_from_scene(g);
     }
     free(accum); free(frame);
 }
@@ -2840,6 +2884,76 @@ static void camera_panel(nora_gui *g, cui_ctx *ui) {
             cam->up = v3_make(0, 1, 0); changed = 1;
         }
     }
+    cui_heading(ui, "Camera animation", 5);
+    {
+        double max_frame = g->frame_end > g->anim_frame ? g->frame_end : g->anim_frame;
+        int ki;
+        if (g->scene->ncam_keys > 0 &&
+            g->scene->cam_keys[g->scene->ncam_keys - 1].frame > max_frame)
+            max_frame = g->scene->cam_keys[g->scene->ncam_keys - 1].frame;
+        if (max_frame < 1.0) max_frame = 1.0;
+        if (cui_slider(ui, "Frame", &g->anim_frame, 0.0, max_frame,
+                       .show_value = true, .format = "%.1f"))
+            cam_anim_apply(g);
+        cui_row(ui, .gap = 6) {
+            cui_number(ui, "anim_frame", &g->anim_frame, 0, 1e6, .label = "Frame", .step = 1, .decimals = 1);
+            cui_number(ui, "anim_fps", &g->anim_fps, 1, 240, .label = "FPS", .step = 1, .decimals = 0);
+        }
+        cui_switch(ui, "Ease (smoothstep) new keys", &g->anim_ease);
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Insert keyframe (I)", .size = CUI_SIZE_SM)) {
+                g->scene->cam_fps = (float)g->anim_fps;
+                nora_cam_key_set(g->scene, (float)g->anim_frame, cam, g->anim_ease);
+                logf_(g, "camera keyframe at frame %.1f (%d keys)",
+                      g->anim_frame, g->scene->ncam_keys);
+            }
+            if (cui_button(ui, "Delete key", .size = CUI_SIZE_SM)) {
+                if (nora_cam_key_remove(g->scene, (float)g->anim_frame) == 0)
+                    logf_(g, "camera keyframe at frame %.1f deleted", g->anim_frame);
+            }
+            if (cui_button(ui, g->anim_playing ? "Pause" : "Play", .size = CUI_SIZE_SM)) {
+                g->anim_playing = !g->anim_playing;
+                g->anim_last = 0.0;
+            }
+        }
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Prev key", .size = CUI_SIZE_SM)) {
+                float best = -1.0f;
+                for (ki = 0; ki < g->scene->ncam_keys; ki++)
+                    if (g->scene->cam_keys[ki].frame < (float)g->anim_frame - 1e-4f)
+                        best = g->scene->cam_keys[ki].frame;
+                if (best >= 0.0f) { g->anim_frame = best; cam_anim_apply(g); }
+            }
+            if (cui_button(ui, "Next key", .size = CUI_SIZE_SM)) {
+                for (ki = 0; ki < g->scene->ncam_keys; ki++)
+                    if (g->scene->cam_keys[ki].frame > (float)g->anim_frame + 1e-4f) {
+                        g->anim_frame = g->scene->cam_keys[ki].frame;
+                        cam_anim_apply(g);
+                        break;
+                    }
+            }
+            if (cui_button(ui, "Clear keys", .size = CUI_SIZE_SM)) {
+                nora_cam_keys_clear(g->scene);
+                g->anim_playing = 0;
+            }
+        }
+        for (ki = 0; ki < g->scene->ncam_keys; ki++) {
+            char label[96];
+            snprintf(label, sizeof label, "Key %.1f  pos %.2f %.2f %.2f  fov %.1f%s",
+                     (double)g->scene->cam_keys[ki].frame,
+                     (double)g->scene->cam_keys[ki].pos.x,
+                     (double)g->scene->cam_keys[ki].pos.y,
+                     (double)g->scene->cam_keys[ki].pos.z,
+                     (double)g->scene->cam_keys[ki].vfov_deg,
+                     g->scene->cam_keys[ki].ease ? "  ease" : "");
+            if (cui_button(ui, label, .size = CUI_SIZE_SM)) {
+                g->anim_frame = g->scene->cam_keys[ki].frame;
+                cam_anim_apply(g);
+            }
+        }
+        if (g->scene->ncam_keys == 0)
+            cui_muted(ui, "No keyframes. Move the camera, set a frame, Insert keyframe. Sequence rendering follows the keys.");
+    }
     cui_muted(ui, "Drag in the viewport to orbit, pan and dolly. Camera settings are saved in .nora scenes and exported to glTF/GLB.");
     if (changed) camera_changed(g);
     cui_scroll_end(ui);
@@ -3053,6 +3167,7 @@ void nora_gui_frame(nora_gui *g, cui_ctx *ui) {
     else if (g->was_running) { update_texture(g, ui, 1); g->was_running = 0; }   /* final state of a finished or paused render */
     if (g->hot_reload) cui_request_wakeup(ui, 0.5f);
     view_anim_step(g);
+    cam_anim_step(g);
     if (g->dragging || g->giz_drag >= 0 || g->click_pending || g->view_anim) cui_request_wakeup(ui, 0.016f);
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
         menu_bar(g, ui);

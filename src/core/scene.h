@@ -208,6 +208,8 @@ typedef struct nora_scene {
     float density_scale; /* multiplier applied to grid values */
     /* overlapping second medium: sphere region wins over the base medium */
     v3 medium2_center; float medium2_radius, medium2_ss, medium2_sa;
+    struct nora_cam_key *cam_keys; int ncam_keys, cam_keys_cap;
+    float cam_fps;              /* camera animation frames per second (24) */
     char name[128];
     char base_dir[512];                  /* for relative texture paths */
 
